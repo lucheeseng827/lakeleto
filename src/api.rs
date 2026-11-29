@@ -164,6 +164,7 @@ const ENDPOINTS: &[&str] = &[
     "GET|PUT|DELETE /v1/workspaces/{id}",
     "GET|POST /v1/workspaces/{id}/history",
     "GET /v1/workspaces/{id}/export",
+    "GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=csv|tsv|json|ndjson|parquet",
     "POST /v1/workspaces/import",
     "POST /v1/workspaces/{id}/runs",
     "GET /v1/workspaces/{id}/runs/{run_id}?offset=&limit=",
@@ -515,6 +516,10 @@ fn routes(state: AppState) -> Router {
             get(ws_history).post(ws_history_append),
         )
         .route("/v1/workspaces/{id}/export", get(ws_export))
+        .route(
+            "/v1/workspaces/{id}/queries/{query_id}/export",
+            get(ws_query_export).head(ws_query_export_head),
+        )
         .route("/v1/workspaces/{id}/runs", post(ws_run))
         .route("/v1/workspaces/{id}/runs/{run_id}", get(ws_run_result))
         // Result sync: raw Parquet bytes of a cached result, up (PUT) and down (GET). This is
@@ -1165,14 +1170,20 @@ async fn engines(State(st): State<AppState>) -> Result<Json<EnginesResponse>, Ap
     }))
 }
 
-/// The endpoints this server answers: [`ENDPOINTS`], less `POST /v1/query` when it has no engine
-/// to run SQL on, which would answer every query with a 501, and less the [`WRITE_ENDPOINTS`]
-/// when it has no `--write-dir`, which would answer every write with a 403.
+/// Whether `endpoint` runs SQL, so a server with no SQL or database engine leaves it out.
+fn runs_sql(endpoint: &str) -> bool {
+    endpoint == "POST /v1/query" || endpoint.starts_with("GET /v1/workspaces/{id}/queries/")
+}
+
+/// The endpoints this server answers: [`ENDPOINTS`], less those that run SQL (`POST /v1/query`,
+/// a saved query's export) when it has no engine to run SQL on, which would answer each with a
+/// 501, and less the [`WRITE_ENDPOINTS`] when it has no `--write-dir`, which would answer every
+/// write with a 403.
 fn endpoints(engines: &EngineRegistry, writes: bool) -> Vec<&'static str> {
     ENDPOINTS
         .iter()
         .copied()
-        .filter(|endpoint| *endpoint != "POST /v1/query" || engines.can_query())
+        .filter(|endpoint| !runs_sql(endpoint) || engines.can_query())
         .filter(|endpoint| writes || !WRITE_ENDPOINTS.contains(endpoint))
         .collect()
 }
@@ -1668,38 +1679,7 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             })
             .flatten()
             .and_then(|p| p.header_value());
-        let out: (Vec<u8>, &'static str, &'static str) = match fmt.as_str() {
-            "parquet" => (
-                crate::render::to_parquet(&rb)?,
-                "application/vnd.apache.parquet",
-                "parquet",
-            ),
-            "json" => (
-                crate::render::rows(&rb, crate::render::Output::Json)?.into_bytes(),
-                "application/json",
-                "json",
-            ),
-            // Newline-delimited JSON: the shape every log/ETL pipeline already consumes, and the
-            // one JSON form that stays streamable when this handler eventually stops buffering.
-            "ndjson" | "jsonl" => (
-                crate::render::rows(&rb, crate::render::Output::Ndjson)?.into_bytes(),
-                "application/x-ndjson",
-                "ndjson",
-            ),
-            "tsv" => (
-                crate::render::rows(&rb, crate::render::Output::Tsv)?.into_bytes(),
-                "text/tab-separated-values",
-                "tsv",
-            ),
-            _ => (
-                crate::render::rows(&rb, crate::render::Output::Csv)?.into_bytes(),
-                "text/csv",
-                "csv",
-            ),
-        };
-        // Bound the response in bytes (not just rows): a wide view can exceed a sane budget
-        // well under EXPORT_CAP rows. Reject past the cap rather than ship a multi-GB body.
-        export_cap_check(out.0.len(), MAX_EXPORT_BYTES)?;
+        let out = export_body(&rb, &fmt)?;
         Ok::<_, EngineError>((out.0, out.1, out.2, provenance))
     })
     .await;
@@ -1728,6 +1708,269 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
         );
     }
     Ok(response)
+}
+
+/// The media type and file extension of an export in `fmt`, as [`export_body`] writes it.
+fn export_kind(fmt: &str) -> (&'static str, &'static str) {
+    match fmt {
+        "parquet" => ("application/vnd.apache.parquet", "parquet"),
+        "json" => ("application/json", "json"),
+        "ndjson" | "jsonl" => ("application/x-ndjson", "ndjson"),
+        "tsv" => ("text/tab-separated-values", "tsv"),
+        _ => ("text/csv", "csv"),
+    }
+}
+
+/// An export's body in `fmt` — `parquet`, `json`, `ndjson` (or `jsonl`), `tsv`, and `csv` for
+/// anything else — with its media type and file extension. Bounded in bytes as well as rows: a
+/// wide result can pass any sane budget well under [`EXPORT_CAP`] rows, and is refused past
+/// [`MAX_EXPORT_BYTES`] rather than sent as a multi-GB body.
+fn export_body(
+    rb: &RowBatch,
+    fmt: &str,
+) -> Result<(Vec<u8>, &'static str, &'static str), EngineError> {
+    use crate::render::Output;
+    let (mime, ext) = export_kind(fmt);
+    let bytes = match ext {
+        "parquet" => crate::render::to_parquet(rb)?,
+        "json" => crate::render::rows(rb, Output::Json)?.into_bytes(),
+        // Newline-delimited JSON: the shape every log/ETL pipeline already consumes, and the
+        // one JSON form that stays streamable when this handler eventually stops buffering.
+        "ndjson" => crate::render::rows(rb, Output::Ndjson)?.into_bytes(),
+        "tsv" => crate::render::rows(rb, Output::Tsv)?.into_bytes(),
+        _ => crate::render::rows(rb, Output::Csv)?.into_bytes(),
+    };
+    export_cap_check(bytes.len(), MAX_EXPORT_BYTES)?;
+    Ok((bytes, mime, ext))
+}
+
+/// The formats an export writes, by the names `fmt=` takes.
+const EXPORT_FORMATS: &[&str] = &["csv", "tsv", "json", "ndjson", "jsonl", "parquet"];
+
+/// `GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=` — a saved query's result, run now, as
+/// a download in the formats `/v1/export` writes. This is the URL a dashboard reads a saved query
+/// at: each request runs the query again, so the dashboard is live, and the query's SQL never
+/// appears in a URL or an access log; editing the saved query changes what the URL answers.
+///
+/// The query runs as its author ran it: over its connection's table as `t`, read with the
+/// query's flattening and records path and the connection's format, with the workspace's
+/// `{{variables}}` put into its SQL and the connection's path. A key no variable sets is a 400
+/// naming it, never a query sent with `{{key}}` in it. The SQL goes through the engine's read-only
+/// guard, as `POST /v1/query`'s does, and the source through the same `--root` confinement as
+/// every read. The result is whole or refused: past [`EXPORT_CAP`] rows it is a 413, never the
+/// first rows, since a dashboard showing part of an answer would not say so; and never from the
+/// remote engine, whose peer caps rows without saying.
+async fn ws_query_export(
+    State(st): State<AppState>,
+    UrlPath((id, query_id)): UrlPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let fmt = query_export_fmt(q)?;
+    let SavedQueryRun {
+        name,
+        sql,
+        path,
+        read,
+    } = saved_query_run(&st, &id, &query_id).await?;
+    let file_stem = export_stem(&name);
+
+    confine_entry(&st.root, &path)?;
+    let source = st.resolve(&path, &read)?;
+    confine_members(&st.root, &source)?;
+    let named = vec![NamedSource {
+        name: "t".to_string(),
+        source,
+    }];
+    let engine = st.engine(Need::Query(&named))?;
+    if !proves_whole(engine.as_ref()) {
+        return Err(ApiError(EngineError::UnsupportedOperation {
+            engine: engine.name().to_string(),
+            op: "export a saved query's result".to_string(),
+            hint: "this engine's peer caps the rows it returns without saying so, so the export \
+                   could be the first rows of the answer — read the query on that server instead"
+                .to_string(),
+        }));
+    }
+    let ctx = st.ctx();
+    let (body, mime, ext) = blocking(move || {
+        let rb = engine.query_capped(&ctx, &sql, &named, EXPORT_CAP + 1)?;
+        if rb.num_rows() > EXPORT_CAP {
+            return Err(EngineError::TooLarge(format!(
+                "the saved query's result has more than {EXPORT_CAP} rows, the most an export \
+                 holds — aggregate or filter it in the query"
+            )));
+        }
+        export_body(&rb, &fmt)
+    })
+    .await?;
+    let headers = [
+        (header::CONTENT_TYPE, mime.to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_stem}.{ext}\""),
+        ),
+        // Run anew on each request: a cache in between would serve an earlier answer.
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    Ok((headers, body).into_response())
+}
+
+/// `HEAD` of a saved query's export: its headers, without running it. A dashboard asks this
+/// before each refresh to learn whether the data moved; the answer carries no `ETag` or
+/// `Last-Modified`, which says it cannot tell, so the dashboard reads the export — once — rather
+/// than have this run the query only to send no body. Everything short of running it is checked
+/// as a `GET` checks it — the saved query, its connection, its variables, its SQL — so a `HEAD`
+/// does not answer 200 for an export the `GET` would refuse with a 400.
+async fn ws_query_export_head(
+    State(st): State<AppState>,
+    UrlPath((id, query_id)): UrlPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let fmt = query_export_fmt(q)?;
+    saved_query_run(&st, &id, &query_id).await?;
+    let (mime, _) = export_kind(&fmt);
+    let headers = [
+        (header::CONTENT_TYPE, mime.to_string()),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    Ok(headers.into_response())
+}
+
+/// The `fmt` a saved query's export was asked for (`csv` when none was), refusing any other
+/// parameter: the saved query decides what is read and how.
+fn query_export_fmt(q: Option<String>) -> Result<String, ApiError> {
+    let bad = |why: String| ApiError(EngineError::Other(why));
+    let mut fmt = "csv".to_string();
+    for (key, value) in decode_pairs(&q.unwrap_or_default())? {
+        match key.as_str() {
+            "fmt" if EXPORT_FORMATS.contains(&value.as_str()) => fmt = value,
+            "fmt" => {
+                return Err(bad(format!(
+                    "`fmt={value}` is not a format an export writes — one of {}",
+                    EXPORT_FORMATS.join(", ")
+                )))
+            }
+            // The loopback form of the credential, which the auth layer has already read.
+            "token" => {}
+            other => {
+                return Err(bad(format!(
+                    "`{other}` is not a parameter of a saved query's export, which takes only \
+                     `fmt`: the saved query decides what is read and how"
+                )))
+            }
+        }
+    }
+    Ok(fmt)
+}
+
+/// Workspace `id` and its saved query `query_id`; a 404 naming whichever is missing.
+async fn saved_query(
+    st: &AppState,
+    id: &str,
+    query_id: &str,
+) -> Result<(crate::workspace::Workspace, crate::workspace::SavedQuery), ApiError> {
+    let store = st.store.clone();
+    let ws_id = id.to_string();
+    let ws = blocking(move || store.get(&ws_id)).await?;
+    let query = ws
+        .saved_queries
+        .iter()
+        .find(|s| s.id == query_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no saved query `{query_id}` in workspace `{id}`"),
+            )))
+        })?;
+    Ok((ws, query))
+}
+
+/// What a saved query's export runs: the query's name, its SQL and its connection's path with
+/// the workspace's variables put in, and how the table is read.
+struct SavedQueryRun {
+    name: String,
+    sql: String,
+    path: String,
+    read: ReadAs,
+}
+
+/// Saved query `query_id` of workspace `id`, made ready to run as its author ran it: a 404 for a
+/// workspace or query that is not there; a 400 for a query with no connection, a connection the
+/// workspace no longer has, a `{{variable}}` none sets, or no SQL. Runs nothing.
+async fn saved_query_run(
+    st: &AppState,
+    id: &str,
+    query_id: &str,
+) -> Result<SavedQueryRun, ApiError> {
+    let bad = |why: String| ApiError(EngineError::Other(why));
+    let (ws, query) = saved_query(st, id, query_id).await?;
+    let connection = match &query.connection_id {
+        None => {
+            return Err(bad(format!(
+                "the saved query `{}` names no connection, so nothing says which table it reads \
+                 — save its source as a connection, open the source from it, and save the query \
+                 again from that tab",
+                query.name
+            )))
+        }
+        Some(cid) => ws
+            .connections
+            .iter()
+            .find(|c| &c.id == cid)
+            .ok_or_else(|| {
+                bad(format!(
+                "the saved query `{}` reads connection `{cid}`, which workspace `{id}` no longer \
+                 has",
+                query.name
+            ))
+            })?,
+    };
+    let unset = |keys: Vec<String>| {
+        bad(format!(
+            "the saved query `{}` uses {}, which no variable of workspace `{id}` sets",
+            query.name,
+            keys.iter()
+                .map(|k| format!("`{{{{{k}}}}}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    let vars = &ws.variables;
+    let sql = crate::workspace::resolve_vars(&query.sql, vars).map_err(unset)?;
+    let path = crate::workspace::resolve_vars(&connection.path, vars).map_err(unset)?;
+    if sql.trim().is_empty() {
+        return Err(bad(format!("the saved query `{}` has no SQL", query.name)));
+    }
+    Ok(SavedQueryRun {
+        name: query.name.clone(),
+        sql,
+        path,
+        read: ReadAs {
+            format: connection.format.clone(),
+            json_path: query.json_path.clone(),
+            flatten: query.flatten.clone(),
+        },
+    })
+}
+
+/// A download's file name for a saved query: its name with every run of characters other than
+/// letters, digits, `-` and `_` made one `-`, or `lakeleto-query` when nothing is left.
+fn export_stem(name: &str) -> String {
+    let mut stem = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            stem.push(c);
+        } else if !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    let stem = stem.trim_matches('-');
+    if stem.is_empty() {
+        "lakeleto-query".to_string()
+    } else {
+        stem.chars().take(80).collect()
+    }
 }
 
 /// Send an export as an OpenLineage run, on [`ExportLineage`]'s thread, off the response path:

@@ -39,6 +39,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the tab's flattening and JSON records path. Before, only a cached run could be saved, and only
   when it was whole.
 
+- **Open a saved query in dagpane** (protocol `1.4`). A saved query's row in the sidebar
+  downloads `<name>.dagpane.toml`: a dashboard of the query's chart that reads the query from
+  Lakeleto, run again each time it refreshes (every 5 minutes while viewed), so it stays live and
+  an edit to the query reaches it. dagpane draws bars, lines over numbers, dates and times, and
+  tables; the file says when a chart became one of those.
+  - **`GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=`** answers with a saved query's
+    result, run now, in `/v1/export`'s formats: over its connection's table, with its flattening
+    and records path and the workspace's `{{variables}}` (a key none sets is a 400 naming it).
+    Only `fmt` comes from the URL. The same read-only guard, `--root` and token as
+    `POST /v1/query`; whole or a 413, never cut; never cached. `HEAD` answers without running it.
+  - **A token is named, never written** (`LAKELETO_TOKEN`).
+
 ### Fixed
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and
   `POST /v1/tables` refused one: `a batch of the result does not have the result's columns`. When

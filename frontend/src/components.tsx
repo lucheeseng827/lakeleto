@@ -157,11 +157,12 @@ export function Tabs({ tabs = [], value, onChange, style }: {
 }
 
 /* ---------- Banner ---------- */
-export function Banner({ tone = "err", children, style }: { tone?: "err" | "warn"; children: ReactNode; style?: CSSProperties }) {
-  const err = tone === "err";
-  const s: CSSProperties = err
+export function Banner({ tone = "err", children, style }: { tone?: "err" | "warn" | "info"; children: ReactNode; style?: CSSProperties }) {
+  const s: CSSProperties = tone === "err"
     ? { background: "var(--err-bg)", color: "var(--err-fg)", padding: "10px 12px", borderRadius: "var(--radius-lg)", whiteSpace: "pre-wrap" }
-    : { background: "var(--warn-bg)", color: "var(--warn-fg)", padding: "6px 10px", borderRadius: "var(--radius-md)", fontSize: "var(--text-12)" };
+    : tone === "info"
+      ? { background: "var(--chip)", color: "var(--chip-fg)", padding: "10px 12px", borderRadius: "var(--radius-lg)", whiteSpace: "pre-wrap" }
+      : { background: "var(--warn-bg)", color: "var(--warn-fg)", padding: "6px 10px", borderRadius: "var(--radius-md)", fontSize: "var(--text-12)" };
   return <div style={{ ...s, ...style }}>{children}</div>;
 }
 

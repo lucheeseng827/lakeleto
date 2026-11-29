@@ -1,0 +1,28 @@
+# A dagpane dashboard of the Lakeleto saved query "revenue by city", written by Lakeleto.
+#
+# It reads the query's result from Lakeleto, which runs the query again each time: every
+# 5 minutes while someone is viewing it (refresh_secs), so the dashboard stays live,
+# and an edit to the saved query reaches it without a new file. Lakeleto must be running.
+#
+#   dagpane check revenue-by-city.dagpane.toml    reads the query once and says what is wrong
+#   dagpane run revenue-by-city.dagpane.toml      serves the dashboard at http://127.0.0.1:8787
+#
+# dagpane needs the `http` feature to read a URL (cargo build --features http).
+
+[app]
+title = "revenue by city"
+subtitle = "Lakeleto saved query, live"
+
+[[source]]
+name = "query"
+http = { url = "http://127.0.0.1:7979/v1/workspaces/ws-1/queries/q-revenue/export?fmt=parquet", format = "parquet" }
+refresh_secs = 300
+
+[[cell]]
+name = "result"
+from = "query"
+
+[[pane]]
+cell = "result"
+title = "revenue by city"
+bar = { label_column = "city", value_column = "revenue" }

@@ -577,6 +577,33 @@ Hover a bar or a point for its row's values.
 - **Drawn by the app.** No chart library and nothing fetched: the chart is SVG, in the page's
   colours.
 
+### Open a saved query in dagpane
+
+A chart answers once. To keep answering — a dashboard that shows the query's answer as it is now,
+whenever someone looks — open the saved query in dagpane, the dashboard server: hover its row
+under **Saved queries** and press **◫**. Lakeleto downloads `<name>.dagpane.toml`, a dashboard
+with one pane, the query's chart as dagpane draws it:
+
+```bash
+dagpane check revenue-by-city.dagpane.toml    # reads the query once and says what is wrong
+dagpane run revenue-by-city.dagpane.toml      # serves the dashboard at http://127.0.0.1:8787
+```
+
+- **Live.** The dashboard reads the query from this Lakeleto, which runs it again each time —
+  every 5 minutes while someone is viewing it (`refresh_secs` in the file). An edit to the saved
+  query reaches the dashboard without a new file; Lakeleto must be running for it to read.
+- **The query needs a connection**, so the dashboard knows which table it reads: **★ Save
+  source** first, open the source from **Connections**, and save the query from that tab. Its
+  `{{variables}}` are the workspace's, put in by the server.
+- **Its chart, as dagpane draws it:** a bar is a bar; a line over numbers, dates or times is a
+  line, its points in x's order; a line over text is bars. dagpane draws no scatter or histogram,
+  so those, and a query with no chart, are the result as a table. The file says which, and why.
+- **A token is named, never written.** On a server started with `--token`, set `LAKELETO_TOKEN`
+  to it before running dagpane; dagpane sends it in a header, and over a network only over
+  `https`.
+- **dagpane reads URLs only when built with `--features http`.**
+- **Whole or refused.** A result past 1,000,000 rows is refused, never cut: aggregate in the SQL.
+
 ---
 
 ## 5. Example — batch-query many files at once ("Run across")

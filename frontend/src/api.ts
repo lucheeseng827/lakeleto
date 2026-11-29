@@ -121,6 +121,8 @@ export interface ProfileColumn {
 }
 export interface Profile { source?: string; engine: string; row_count?: number | null; scanned_rows: number; columns: ProfileColumn[]; }
 export interface QueryResp { columns: Column[]; num_rows: number; rows: Row[]; }
+/** A table `POST /v1/query` registers under `name`, read as a tab reads its source. */
+export interface QueryTable { name: string; path: string; format?: string | null; flatten?: string | null; json_path?: string | null; }
 
 // ---- workspace data plane (mirrors src/workspace.rs over /v1/workspaces/*) ----
 export interface WsMeta { id: string; name: string; created_at_ms: number; updated_at_ms: number; connection_count: number; query_count: number; }
@@ -173,7 +175,7 @@ export interface Backend {
   profile(path: string, scan?: number): Promise<Profile>;
   rows(o: { path: string; offset?: number; limit?: number; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): Promise<RowsResp>;
   stats(o: { path: string; filters?: Filters; flatten?: boolean; jsonPath?: string | null }): Promise<Profile>;
-  query(o: { sql: string; file?: string | null; tables?: string[] }): Promise<QueryResp>;
+  query(o: { sql: string; file?: string | null; tables?: QueryTable[]; limit?: number }): Promise<QueryResp>;
   exportUrl(o: { path: string; fmt?: string; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): string | null;
   /** Download an export with the bearer token in a header, never in the URL. Lakeleto Cloud
    *  honours no query-string token, so this is how the app exports from a plane. */
@@ -347,8 +349,8 @@ export class LakeletoHttpClient implements Backend {
     readAs(p, flatten, jsonPath);
     return this.get<Profile>("/v1/stats?" + p);
   }
-  query({ sql, file = null, tables = [] }: Parameters<Backend["query"]>[0]) {
-    return this.post<QueryResp>("/v1/query", { sql, file, tables });
+  query({ sql, file = null, tables = [], limit }: Parameters<Backend["query"]>[0]) {
+    return this.post<QueryResp>("/v1/query", { sql, file, tables, ...(limit != null ? { limit } : {}) });
   }
   diff({ left, right, key = [], fast = false, scan, sample, flatten = false, jsonPath = null }: DiffQuery, signal?: AbortSignal) {
     const p = new URLSearchParams({ left, right });

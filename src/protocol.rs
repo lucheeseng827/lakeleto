@@ -28,7 +28,9 @@
 //!   ([`crate::engine::distribution`]), and `values`, the count of non-null values a share of the
 //!   column is over. All three are absent when a profile has none to give, so a client must not
 //!   require them. And `viz` on a saved query: the web app's chart settings, kept verbatim and
-//!   absent from a query saved without a chart.
+//!   absent from a query saved without a chart. And `GET /v1/workspaces/{id}/queries/{query_id}/
+//!   export`: a saved query's result, run on each request; listed in `endpoints` only where SQL
+//!   runs.
 
 /// The `/v1` contract this build speaks.
 pub const PROTOCOL_VERSION: &str = "1.4";

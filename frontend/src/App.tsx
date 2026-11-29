@@ -8,7 +8,8 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip } from "./components";
 import { TableView } from "./TableView";
-import { asChart, type SavedViz } from "./chartmath";
+import { asChart, defaultChart, type SavedViz } from "./chartmath";
+import { dagpaneManifest, manifestFileName, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 
@@ -98,6 +99,8 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  /** A line that something worked and what to do next, until the next action. */
+  const [notice, setNotice] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   // The row detail keeps the SOURCE it was opened from, not whatever tab is active when a copy
   // button is finally clicked — open a row, switch tabs, hit WHERE, and a render-time lookup
@@ -441,6 +444,46 @@ export function App() {
     if (list.length) await selectWorkspace(list[0].id);
     else { const w = await backend.wsCreate("My workspace"); setWorkspaces(await backend.wsList()); await selectWorkspace(w.id); }
   };
+  // ---- "Open in dagpane": a dashboard that reads a saved query live (0.6, ADR-0003 item d) ----
+  const dagpaneOffered = conn?.mode === "live"
+    && !!conn.caps.endpoints?.some((e) => e.startsWith("GET /v1/workspaces/{id}/queries/{query_id}/export"));
+  const openInDagpane = async (q: WsSavedQuery) => {
+    if (!backend || !ws || !wsId) return;
+    setNotice(null);
+    const c = q.connection_id ? ws.connections.find((x) => x.id === q.connection_id) : null;
+    if (!c) {
+      setErr(`"${q.name}" names no connection, so a dashboard could not tell which table it reads. Save its source (★ Save source), open the source from Connections, and save the query again from that tab.`);
+      return;
+    }
+    try {
+      // The dashboard reads the query as the server has it: save what is not saved yet first.
+      if (contentKey != null && savedKey !== contentKey) {
+        const saved = await backend.wsSave(wsId, buildDoc(ws, tabs));
+        setWs(saved); setSavedKey(contentKey);
+      }
+      // One row of the answer: the columns the chart is checked against, and proof it runs.
+      const res = await backend.query({
+        sql: resolve(q.sql), limit: 1,
+        tables: [{ name: "t", path: resolve(c.path), format: c.format ?? null, flatten: q.flatten ?? null, json_path: q.json_path ?? null }],
+      });
+      // A query saved in chart mode with no chart of its own shows the first chart that fits.
+      const viz = q.viz as Partial<SavedViz> | null | undefined;
+      const chart = asChart(viz?.chart) ?? (viz?.view === "chart" ? defaultChart(res.columns) : null);
+      // Where this page reaches Lakeleto, without any query or fragment `?api=` carried (a token).
+      const api = apiParam ? new URL(apiParam, location.href) : null;
+      const base = api ? api.origin + api.pathname.replace(/\/+$/, "") : location.origin;
+      const token = !!initialToken;
+      const file = manifestFileName(q.name);
+      const text = dagpaneManifest({ base, workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token });
+      const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
+      const a = document.createElement("a"); a.href = url; a.download = file; a.click(); URL.revokeObjectURL(url);
+      setErr(null);
+      setNotice(`Downloaded ${file}: a dagpane dashboard that reads "${q.name}" from this server each time it refreshes.\n`
+        + (token ? `Set ${TOKEN_ENV} to this server's token, then run ` : "Run ")
+        + `dagpane run ${file} (a dagpane built with --features http) and open http://127.0.0.1:8787. Lakeleto must be running for it to read.`);
+    } catch (e) { setErr("Open in dagpane failed: " + (e as Error).message); }
+  };
+
   const exportWorkspace = async () => {
     if (!backend || !wsId) return;
     try {
@@ -548,13 +591,22 @@ export function App() {
       </div>
 
       {err && <div style={{ padding: "var(--space-4) var(--gutter)" }}><Banner tone="err">{err}</Banner></div>}
+      {notice && !err && (
+        <div style={{ padding: "var(--space-4) var(--gutter)" }}>
+          <Banner tone="info"><span>{notice}</span>{" "}
+            <span role="button" tabIndex={0} aria-label="dismiss" style={{ cursor: "pointer", float: "right" }}
+              onClick={() => setNotice(null)} onKeyDown={(e) => { if (e.key === "Enter") setNotice(null); }}>×</span>
+          </Banner>
+        </div>
+      )}
 
       <div style={{ flex: "1 1 auto", display: "flex", minHeight: 0, overflow: "hidden" }}>
         {showSidebar && (
           <Sidebar ws={ws} listing={listing} mutate={mutate}
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
             onOpenFile={(p) => openPath(p)} onOpenDir={openDir} ee={conn?.caps?.ee === true}
-            dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined} />
+            dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined}
+            onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined} />
         )}
 
         {active ? (

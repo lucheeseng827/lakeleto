@@ -658,8 +658,8 @@ a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` 
 header on an export of a new table. `1.3` added [`GET /v1/diff`](#diff-over-http), which a client
 offers only when `endpoints` lists it. `1.4` added a column's [distribution](#distributions) to
 a profile: `histogram` and `top_values`, each absent when the profile has none to give, and
-`values`, the count a share of the column is over; and [`viz`](#a-saved-querys-chart) on a saved
-query.
+`values`, the count a share of the column is over; [`viz`](#a-saved-querys-chart) on a saved
+query; and [a saved query's export](#a-saved-querys-export).
 
 `GET /v1/engines` says what the server is and does:
 
@@ -769,6 +769,7 @@ Persisted through a `WorkspaceStore` (local JSON + Parquet result cache by defau
 | `PUT` / `GET` | `/v1/workspaces/{id}/runs/{run_id}/result` | Raw Parquet result bytes (sync up/down; upload cap 128 MiB). |
 | `GET` | `/v1/workspaces/{id}/export` | Download a portable workspace bundle. |
 | `POST` | `/v1/workspaces/import` | Import a bundle (mints a fresh id). |
+| `GET` / `HEAD` | `/v1/workspaces/{id}/queries/{query_id}/export?fmt=csv\|tsv\|json\|ndjson\|parquet` | A [saved query's result](#a-saved-querys-export), run now, as a download — the URL a dashboard reads it at. |
 | `POST` | `/v1/workspaces/{id}/runs/{run_id}/table` | `{name}` → save a cached run as a new table. Only with `--write-dir`; only a run that succeeded, was cached, and is known to be whole (`truncated: false`). |
 
 The local store lives under `$LAKELETO_HOME` (`~/.lakeleto/workspaces/<id>/` —
@@ -789,6 +790,33 @@ A saved query in a workspace can carry `viz`, how the web app shows its result (
 The server keeps it as it is given and never reads it, as it does a tab's `view`, so the app can
 change its shape without a server release. It is absent from a query saved without a chart and
 from every query saved before `1.4`; a client must not require it.
+
+#### A saved query's export
+
+`GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=` answers with a saved query's result,
+run when it is asked, in the formats [`/v1/export`](#read-endpoints) writes (`csv` when `fmt` is
+not given; `fmt=parquet` keeps the types). It is the URL a dashboard reads a saved query at — the
+web app's **Open in dagpane** writes a dagpane manifest that does — so the dashboard is
+live, the SQL is in no URL or access log, and an edit to the saved query changes what the URL
+answers. Protocol `1.4`; listed in `/v1/engines`' `endpoints` only by a server that runs SQL (an
+SQL or a database engine).
+
+- **Run as saved.** Over the query's connection's table as `t` (a database connection's SQL
+  names its own tables), read with the query's `flatten` and `json_path` and the connection's
+  `format`. The workspace's `{{variables}}` are put into the SQL and the connection's path, as
+  the web app puts them in: a key no variable sets is a `400` that names every one, never a query
+  run with `{{key}}` in it.
+- **The query decides.** Only `fmt` comes from the URL; `path`, `sort`, `filter` or `cols` is a
+  `400`. A query with no connection, or one whose connection is gone, is a `400` that says how to
+  give it one; an unknown workspace or query is a `404`.
+- **As safe as `POST /v1/query`.** The same read-only guard, the same `--root` confinement and
+  the same token.
+- **Whole or refused.** Past 1,000,000 rows, or 512 MiB, a `413` — never the first rows, since a
+  dashboard showing part of an answer would not say so. Never from the remote engine, whose peer
+  caps rows without saying (`501`).
+- **Never cached** (`Cache-Control: no-store`). `HEAD` checks all a `GET` checks short of running
+  the query — the query, its connection, its variables, its SQL — and answers with no `ETag`: a
+  dashboard that asks before each refresh learns it cannot tell, and reads the export once.
 
 ### New tables
 

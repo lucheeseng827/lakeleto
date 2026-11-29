@@ -241,9 +241,11 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
 }
 
 // ---- a hoverable sidebar row with optional pin / edit / delete actions ----
-function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, title, indent }: {
+function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, title, indent, extra }: {
   icon: string; label: string; sub?: string; onClick: () => void; onDelete?: () => void;
   onPin?: () => void; pinned?: boolean; onEdit?: () => void; title?: string; indent?: boolean;
+  /** One more action, shown on hover beside the others. */
+  extra?: { glyph: string; lbl: string; on: () => void };
 }) {
   const [hover, setHover] = useState(false);
   const act = (fn?: () => void) => (e: SyntheticEvent) => { e.stopPropagation(); fn && fn(); };
@@ -263,6 +265,7 @@ function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, t
       </span>
       {(pinned || hover) && <IconBtn on={onPin} glyph={pinned ? "★" : "☆"} lbl={pinned ? "unpin" : "pin"} active={pinned} />}
       {hover && <IconBtn on={onEdit} glyph="✎" lbl="edit description" />}
+      {hover && extra && <IconBtn on={extra.on} glyph={extra.glyph} lbl={extra.lbl} />}
       {hover && <IconBtn on={onDelete} glyph="×" lbl="remove" />}
     </div>
   );
@@ -434,12 +437,14 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, ee, dbConnectionLimit }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, ee, dbConnectionLimit, onOpenInDagpane }: {
   ws: Workspace | null;
   listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
   onOpenConnection: (c: WsConnection) => void; onOpenQuery: (q: WsSavedQuery) => void;
   onRunFolder: (folder: string) => void;
+  /** Write a dagpane dashboard for a saved query; absent when the server cannot serve one. */
+  onOpenInDagpane?: (q: WsSavedQuery) => void;
   onOpenFile: (p: string) => void; onOpenDir: (d: string) => void;
   ee?: boolean;   // Lakeleto Cloud edition — lifts the open-source DB-connection cap
   /** Simultaneous DB connections the server allows; `null` = unlimited, `undefined` = not reported. */
@@ -539,7 +544,8 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const queryRow = (q: WsSavedQuery, indent?: boolean) => (
     <SideRow key={q.id} icon="λ" label={q.name} sub={q.description || undefined} indent={indent}
       onClick={() => onOpenQuery(q)} onDelete={() => delQuery(q.id)} onPin={() => pinQuery(q.id)} pinned={q.pinned}
-      onEdit={() => editDesc("query", q.id, q.description)} title={q.sql} />
+      onEdit={() => editDesc("query", q.id, q.description)} title={q.sql}
+      extra={onOpenInDagpane ? { glyph: "◫", lbl: "open in dagpane: download a dashboard that reads this query live", on: () => onOpenInDagpane(q) } : undefined} />
   );
 
   // Each section rendered by id, so the order can be reordered + persisted.
