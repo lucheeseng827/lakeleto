@@ -658,7 +658,8 @@ a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` 
 header on an export of a new table. `1.3` added [`GET /v1/diff`](#diff-over-http), which a client
 offers only when `endpoints` lists it. `1.4` added a column's [distribution](#distributions) to
 a profile: `histogram` and `top_values`, each absent when the profile has none to give, and
-`values`, the count a share of the column is over.
+`values`, the count a share of the column is over; and [`viz`](#a-saved-querys-chart) on a saved
+query.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -776,6 +777,19 @@ The local store lives under `$LAKELETO_HOME` (`~/.lakeleto/workspaces/<id>/` —
 A run record carries `truncated`: `false` when its result is the whole answer, `true` when the
 run stopped at its row cap with more rows to give. Records from before protocol `1.1` have none.
 
+#### A saved query's chart
+
+A saved query in a workspace can carry `viz`, how the web app shows its result (protocol `1.4`):
+
+```json
+{ "name": "revenue by city", "sql": "SELECT city, sum(amount) AS revenue FROM t GROUP BY city", …,
+  "viz": { "view": "chart", "chart": { "kind": "bar", "x": "city", "y": "revenue" } } }
+```
+
+The server keeps it as it is given and never reads it, as it does a tab's `view`, so the app can
+change its shape without a server release. It is absent from a query saved without a chart and
+from every query saved before `1.4`; a client must not require it.
+
 ### New tables
 
 The one way Lakeleto creates a table: a query's result kept as a table that every tool can open
@@ -784,7 +798,7 @@ history and cached results under `$LAKELETO_HOME`, is separate and unchanged by 
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/tables` | `{name, sql?, file?, tables[]}` → run the SQL (read-only, as `POST /v1/query`) or copy the one table, and write the result as `<write-dir>/<name>.parquet`. `201` with `{name, path, rows, bytes, columns, provenance}`. |
+| `POST` | `/v1/tables` | `{name, sql?, file?, tables[]}` → run the SQL (read-only, as `POST /v1/query`) or copy the one table, each entry of `tables[]` read as `/v1/query` reads it (`format`, `json_path`, `flatten`), and write the result as `<write-dir>/<name>.parquet`. `201` with `{name, path, rows, bytes, columns, provenance}`. |
 
 - **Off unless `serve --write-dir` is given.** Without it both write endpoints answer `403`, and
   `GET /v1/engines` neither lists them nor carries `writes`. With it, `writes` says

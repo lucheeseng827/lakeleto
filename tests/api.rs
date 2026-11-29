@@ -1195,6 +1195,59 @@ async fn runs_record_the_records_path_they_read_at() {
     assert!(saved[2].get("json_path").is_none(), "{reread}");
 }
 
+/// A saved query's `viz` (protocol 1.4) is the web app's: the server keeps it verbatim through a
+/// save and a fetch, whatever its shape, and a query saved without one comes back without the key.
+#[tokio::test]
+async fn workspace_keeps_a_saved_querys_viz_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let (st, ws) = send(
+        app_store(store.clone()),
+        "POST",
+        "/v1/workspaces",
+        Some(serde_json::json!({ "name": "charts" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let id = ws["id"].as_str().unwrap().to_string();
+
+    // A shape the server has never heard of, nested, with a key it does not know: kept as is.
+    let viz = serde_json::json!({
+        "view": "chart",
+        "chart": { "kind": "bar", "x": "city", "y": "revenue" },
+        "later": { "palette": ["a", "b"], "stacked": true, "n": 2.5 }
+    });
+    let mut doc = ws.clone();
+    doc["saved_queries"] = serde_json::json!([
+        { "id": "q1", "name": "revenue by city", "sql": "SELECT city, sum(amount) AS revenue FROM t GROUP BY city", "viz": viz },
+        { "id": "q2", "name": "plain", "sql": "SELECT * FROM t" }
+    ]);
+    let (st, saved) = send(
+        app_store(store.clone()),
+        "PUT",
+        &format!("/v1/workspaces/{id}"),
+        Some(doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save: {saved}");
+
+    let (st, got) = send(
+        app_store(store.clone()),
+        "GET",
+        &format!("/v1/workspaces/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let queries = got["saved_queries"].as_array().unwrap();
+    assert_eq!(queries[0]["viz"], viz, "kept verbatim");
+    assert!(
+        queries[1].as_object().unwrap().get("viz").is_none(),
+        "a query without a chart has no viz key: {}",
+        queries[1]
+    );
+}
+
 #[tokio::test]
 async fn workspace_export_import_round_trip() {
     let dir = tempfile::tempdir().unwrap();
@@ -1882,6 +1935,47 @@ fn write_nested_parquet(path: &std::path::Path) {
             .unwrap();
     w.write(&batch).unwrap();
     w.close().unwrap();
+}
+
+/// The SQL tab's **Save as table…**: its SQL over its source read as the tab reads it — here
+/// flattened, so the SQL names a struct's field — written whole as a new table.
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn post_tables_reads_a_table_as_the_sql_tab_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("users.parquet");
+    write_nested_parquet(&path);
+    let out = tempfile::tempdir().unwrap();
+    let (_s, store) = temp_store();
+    let (st, t) = send(
+        app_writes(None, out.path(), store),
+        "POST",
+        "/v1/tables",
+        Some(serde_json::json!({
+            "name": "results/names",
+            "sql": r#"SELECT id, "user.name" AS name FROM t ORDER BY id"#,
+            "tables": [{ "name": "t", "path": path, "flatten": "all" }],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    assert_eq!(t["rows"], 3);
+    assert_eq!(t["columns"], serde_json::json!(["id", "name"]));
+    // Without the flattening the field is not a column, and nothing is written.
+    let (_s, store) = temp_store();
+    let (st, err) = send(
+        app_writes(None, out.path(), store),
+        "POST",
+        "/v1/tables",
+        Some(serde_json::json!({
+            "name": "results/unflattened",
+            "sql": r#"SELECT id, "user.name" AS name FROM t ORDER BY id"#,
+            "tables": [{ "name": "t", "path": path }],
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::CREATED, "{err}");
+    assert!(!out.path().join("results/unflattened.parquet").exists());
 }
 
 /// A flattened grid over Parquet in a `sql` build sorts and filters through DataFusion — over the

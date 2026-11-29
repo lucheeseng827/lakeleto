@@ -94,6 +94,12 @@ pub struct SavedQuery {
     /// for the same reason as `flatten`: it decides the rows and columns the SQL is written against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_path: Option<String>,
+    /// How the query's result is shown (the web app's chart settings: which view, and the chart's
+    /// kind and columns). Opaque to the server, like a tab's `view`: kept and round-tripped
+    /// verbatim, so a saved query reopens with its chart and the app can change the shape without
+    /// a server release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viz: Option<serde_json::Value>,
 }
 
 /// serde `skip_serializing_if` helper: keep the JSON clean by omitting `false` bools.
@@ -623,6 +629,7 @@ mod tests {
             pinned: false,
             flatten: None,
             json_path: None,
+            viz: Some(serde_json::json!({ "view": "chart", "chart": { "kind": "bar", "x": "city", "y": "n" } })),
         });
         ws.variables.push(Variable {
             key: "city".into(),
@@ -633,6 +640,11 @@ mod tests {
         assert!(saved.updated_at_ms >= saved.created_at_ms);
         // The new organizational fields round-trip through a reload.
         let reloaded = s.get(&ws.id).unwrap();
+        // A saved query's chart settings come back as they went in.
+        assert_eq!(
+            reloaded.saved_queries[0].viz.as_ref().unwrap()["chart"]["kind"],
+            "bar"
+        );
         assert_eq!(reloaded.connections[0].label, "events");
         assert!(reloaded.connections[0].pinned);
         assert_eq!(

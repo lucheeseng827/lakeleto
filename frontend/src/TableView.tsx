@@ -8,6 +8,7 @@ import { displayPath, isJsonSource, normalizeJsonPath, type Backend, type Conn, 
 import { Banner, Button, cellText, Chip, DataGrid, filterRows, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
 import { DiffPane } from "./diff";
 import { DistributionDetail, MiniDistribution } from "./viz";
+import { answerNote, ResultPane } from "./chart";
 import { useRowWindows } from "./windows";
 import { usedVars, type OpenTab, type SubView } from "./workspace";
 
@@ -21,11 +22,13 @@ const cleanPath = displayPath;
 
 /** One tab's explorer for a single source: its Grid, Schema, Profile, Diff and SQL views. Diff is
  *  offered when `canDiff`: the server answers `GET /v1/diff`. */
-export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, resolve, onOpenRow }: {
+export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, resolve, onOpenRow, onSaveAsTable }: {
   backend: Backend; conn: Conn; tab: OpenTab;
   onPatch: (p: Partial<OpenTab>) => void;
   onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean;
   resolve: (s: string) => string; onOpenRow: (r: Row) => void;
+  /** Writes the SQL's whole result as a new table: present when the server writes them. */
+  onSaveAsTable?: () => void;
 }) {
   const { sort, filters, sql } = tab;
   const flatten = !!tab.flatten;
@@ -208,7 +211,7 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
           <div style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 480 }}>
             {(dbTables || []).map((t) => (
               <button key={t.path} title={t.path}
-                onClick={() => onPatch({ path: t.path, title: t.name, sub: "Grid", sort: null, filters: {} })}
+                onClick={() => onPatch({ path: t.path, title: t.name, sub: "Grid", sort: null, filters: {}, sqlOut: null, sqlErr: null })}
                 style={{ display: "flex", alignItems: "center", gap: 8, textAlign: "left", padding: "7px 10px", border: "var(--border-hairline)", borderRadius: "var(--radius-sm)", background: "var(--bg)", color: "var(--fg)", cursor: "pointer", font: "inherit" }}>
                 <span style={{ color: "var(--accent)" }}>▦</span>{t.name}
               </button>
@@ -286,6 +289,10 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
           <Textarea value={sql} onChange={(v) => onPatch({ sql: v })} placeholder="SELECT * FROM t LIMIT 20" disabled={!sqlAvailable} />
           <div style={{ margin: "8px 0", display: "flex", gap: 8, alignItems: "center" }}>
             <Button variant="primary" onClick={() => onRunSql(sql)} disabled={!sqlAvailable || tab.sqlBusy}>{tab.sqlBusy ? "Running…" : "Run"}</Button>
+            {onSaveAsTable && sqlOut && !tab.sqlErr && (
+              <Button onClick={onSaveAsTable} disabled={tab.sqlBusy}
+                title="run the query whose result is shown again, and write its whole result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
+            )}
             <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>
               {sqlAvailable ? <>The tab's source is registered as table <code>t</code>{flatten ? <>, flattened — quote a field as <code>"user.name"</code></> : null}. Runs are saved to this workspace's history.</>
                 : <>Server built without the <code>sql</code> feature — restart with <code>--features serve,sql</code>.</>}
@@ -294,10 +301,15 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
           {tab.sqlErr && <Banner tone="err">{tab.sqlErr}</Banner>}
           {sqlOut && !tab.sqlErr && (
             <>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "6px 0", maxWidth: 320 }}>
-                <TextInput value={resultSearch} onChange={setResultSearch} placeholder="search result…" size="sm" />
-              </div>
-              <StatTable columns={sqlOut.columns.map((c) => ({ key: c.name, label: c.name }))} rows={filterRows(sqlOut.rows, resultSearch)} onRowClick={onOpenRow} />
+              <ResultPane columns={sqlOut.columns} rows={sqlOut.rows} mode={tab.resultMode ?? "table"} chart={tab.chart}
+                onMode={(m) => onPatch({ resultMode: m })} onChart={(c) => onPatch({ chart: c })}
+                note={answerNote(sqlOut.num_rows, sqlOut.run.row_count, sqlOut.run.truncated)}
+                table={<>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "6px 0", maxWidth: 320 }}>
+                    <TextInput value={resultSearch} onChange={setResultSearch} placeholder="search result…" size="sm" />
+                  </div>
+                  <StatTable columns={sqlOut.columns.map((c) => ({ key: c.name, label: c.name }))} rows={filterRows(sqlOut.rows, resultSearch)} onRowClick={onOpenRow} />
+                </>} />
               <div style={{ color: "var(--muted)", fontSize: "var(--text-12)", marginTop: 6 }}>
                 {fmtInt(sqlOut.run.row_count)} row(s) · {sqlOut.run.duration_ms} ms{sqlOut.run.cached ? " · cached" : ""}
                 {sqlOut.num_rows < (sqlOut.run.row_count ?? 0) ? ` · showing first ${fmtInt(sqlOut.num_rows)}` : ""}

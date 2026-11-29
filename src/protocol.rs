@@ -27,7 +27,8 @@
 //!   numeric or temporal column, `top_values` for a text or boolean one
 //!   ([`crate::engine::distribution`]), and `values`, the count of non-null values a share of the
 //!   column is over. All three are absent when a profile has none to give, so a client must not
-//!   require them.
+//!   require them. And `viz` on a saved query: the web app's chart settings, kept verbatim and
+//!   absent from a query saved without a chart.
 
 /// The `/v1` contract this build speaks.
 pub const PROTOCOL_VERSION: &str = "1.4";

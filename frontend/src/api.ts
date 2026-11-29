@@ -9,6 +9,7 @@
 //
 // connectLakeleto({base, token}) probes GET /v1/engines and returns whichever is live.
 // Point the UI at a real server by opening it with ?api=http://127.0.0.1:8080&token=<TOKEN>.
+import { roundBins } from "./chartmath";
 
 // Thrown by LakeletoHttpClient when the server actually answered (with a non-2xx
 // status) — as opposed to a network-level failure (no `status`), which is the
@@ -85,6 +86,9 @@ export interface DiffQuery {
 }
 /** A diff reads two tables whole for exact statistics, so it is given far longer than a read. */
 export const DIFF_TIMEOUT_MS = 10 * 60_000;
+/** What `POST /v1/tables` is asked: the new table's name, and SQL over `tables` (each read as
+ *  `GET /v1/rows` would read it: `flatten` and `json_path` as the tab reads its source). */
+export interface CreateTableReq { name: string; sql: string; tables: { name: string; path: string; flatten?: string; json_path?: string }[]; }
 /** A table just written by `POST /v1/tables` or by saving a run as a table. */
 export interface NewTable { name: string; path: string; rows: number; bytes: number; columns: string[]; }
 export interface Entry { name: string; path: string; kind: "dir" | "file"; size?: number | null; }
@@ -125,7 +129,9 @@ export interface WsSavedQuery { id: string; name: string; sql: string; connectio
   /** The flattening its SQL was written against (`all`) — reopened with it, or its columns are missing. */
   flatten?: string | null;
   /** The JSON records path its SQL was written against (`/data`; `""` = the whole document). */
-  json_path?: string | null; }
+  json_path?: string | null;
+  /** How its result shows, and its chart (`SavedViz`); opaque to the server, kept verbatim. */
+  viz?: unknown; }
 export interface WsTab { id: string; kind: string; ref_id: string; view: unknown; }
 export interface WsVariable { key: string; value: string; }
 export interface Workspace {
@@ -185,6 +191,9 @@ export interface Backend {
   wsImport(bundle: WorkspaceBundle): Promise<Workspace>;
   /** Save a cached, whole run as a NEW table under the server's `--write-dir`. Absent offline. */
   wsSaveRunAsTable?(id: string, runId: string, name: string): Promise<NewTable>;
+  /** `POST /v1/tables`: run SQL over the named tables and write the whole result as a new table.
+   *  Absent from sample mode, which writes nothing. */
+  createTable?(body: CreateTableReq): Promise<NewTable>;
   /** What changed between two tables (`GET /v1/diff`). Absent offline; a server lists the
    *  endpoint in `GET /v1/engines` when it answers it. `signal` aborts the request. */
   diff?(q: DiffQuery, signal?: AbortSignal): Promise<DiffReport>;
@@ -393,6 +402,7 @@ export class LakeletoHttpClient implements Backend {
   wsSaveRunAsTable(id: string, runId: string, name: string) {
     return this.post<NewTable>("/v1/workspaces/" + encodeURIComponent(id) + "/runs/" + encodeURIComponent(runId) + "/table", { name });
   }
+  createTable(body: CreateTableReq) { return this.post<NewTable>("/v1/tables", body); }
 }
 
 // ======================================================================
@@ -523,27 +533,9 @@ function profileColumns(t: SampleTable, rows: Row[]): ProfileColumn[] {
       name, data_type, null_count: nulls, null_fraction: vals.length ? nulls / vals.length : 0,
       distinct: Math.min(distinct.size, CAP), distinct_capped: distinct.size > CAP,
       min, max, sample: present.slice(0, 5).map(String), values: present.length,
-      ...(numeric ? { histogram: sampleBins(present as number[]) } : present.length ? { top_values: sampleTop(present) } : {}),
+      ...(numeric ? { histogram: roundBins(present as number[]) } : present.length ? { top_values: sampleTop(present) } : {}),
     };
   });
-}
-
-/** Sample mode's histogram: about √n bins of a round width, as the server bins a numeric column. */
-function sampleBins(values: number[]): Bin[] {
-  const lo = Math.min(...values), hi = Math.max(...values);
-  if (lo === hi) return [{ lo: String(lo), hi: String(hi), count: values.length }];
-  const want = Math.min(20, Math.max(1, Math.ceil(Math.sqrt(values.length))));
-  const raw = (hi - lo) / want, power = 10 ** Math.floor(Math.log10(raw));
-  // As the server: the smallest round width that fits, and the next one past 20 bins.
-  const fit = (w: number) => { const st = (hi - Math.floor(lo / w) * w) / w; return Math.max(1, Math.floor(st) + 1 - (Number.isInteger(st) && st > 0 ? 1 : 0)); };
-  const width = [1, 2, 5, 10, 20, 50].map((m) => m * power).find((w) => w >= raw && fit(w) <= 20) ?? raw;
-  const start = Math.floor(lo / width) * width;
-  const bins = fit(width);
-  const places = Math.max(0, -Math.floor(Math.log10(width)));
-  const edge = (i: number) => (i === bins ? String(hi) : (start + i * width).toFixed(places));
-  const counts = new Array(bins).fill(0);
-  values.forEach((v) => { counts[Math.min(bins - 1, Math.max(0, Math.floor((v - start) / width)))] += 1; });
-  return counts.map((count, i) => ({ lo: edge(i), hi: edge(i + 1), count }));
 }
 
 /** Sample mode's top values: the ten most frequent, ties in value order, as the server counts. */

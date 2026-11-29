@@ -461,7 +461,10 @@ Once a file is open:
   [`lakeleto diff`](#what-changed-since-yesterday-diff). It reads nothing until you press
   **Compare**; exact statistics read both tables whole, so on a large table pick footers or a
   sample. Offered only by a server that answers it, as `lakeleto serve` does.
-- **SQL** — read-only `SELECT … FROM t`. Results render in the same grid.
+- **SQL** — read-only `SELECT … FROM t`. Results render in the same grid, or as a chart:
+  press **Chart** above them ([Chart an answer](#chart-an-answer)). On a server started with
+  `--write-dir`, **Save as table…** beside **Run** keeps the query's whole answer as a table
+  ([Keep an answer as a table](#keep-an-answer-as-a-table)).
 - **Download view** — save the *current* (filtered + sorted) view as CSV, JSON,
   or Parquet.
 
@@ -530,8 +533,49 @@ lakeleto create-table marts/revenue_by_city --write-dir ./tables \
 
 That writes `./tables/marts/revenue_by_city.parquet`. Lakeleto never replaces a table: run it
 again and it refuses, so pick a new name (`marts/revenue_by_city_2026_07`). `--sql-file
-mart.sql` reads the SQL from a file. In the browser, start the server with
-`lakeleto serve --write-dir ./tables` and a cached result gets a **Save as table…** button.
+mart.sql` reads the SQL from a file.
+
+In the browser, start the server with `lakeleto serve --write-dir ./tables`, and **Save as
+table…** appears in two places:
+
+- **The SQL tab**, beside **Run**. It runs the query whose result is shown again on the server
+  (the SQL that ran, not an edit made since) and writes its whole answer, not the 200 rows the
+  tab shows, read as that run read it (**Flatten structs**, JSON **Records**), so the table has
+  the columns the tab showed. The server holds that
+  answer in memory, so past 1,000,000 rows or 512 MiB it is refused, never shortened: use
+  `create-table`, which streams.
+- **A cached run** in the history, when the run is known to be whole.
+
+Either way the new table opens in a tab of its own.
+
+### Chart an answer
+
+A SQL result, and a run's cached result, can be drawn instead of listed: press **Chart** above
+it, and **Table** to go back. The app picks a first chart from the result's columns, the first
+column that isn't a number along x and the first number up y, and the selects above the chart
+change it:
+
+- **Bar** — a bar per row, in the result's order, standing on zero. The chart for
+  `SELECT city, sum(amount) AS revenue FROM t GROUP BY city ORDER BY revenue DESC`.
+- **Line** — a number over a date, a time or a number, joined in x's order.
+- **Scatter** — a point per row: a number against a number, a date or a time.
+- **Histogram** — one number, date or time column binned as the Profile tab bins it: round
+  widths for a number, even ones for a date or a time.
+
+Over a text column, a line or scatter puts a row at each step, in the result's order. y is
+always a number column, and only the kinds the result's columns can draw are offered.
+Hover a bar or a point for its row's values.
+
+- **It draws the rows the tab holds:** the first 200 of a SQL result, the first 500 of a cached
+  run. The caption says how many it drew, how many it left out for having no value to draw, and
+  when those rows are not the whole answer (`the first 200 of 5,000 rows`, or that the query
+  stopped at its row cap). To chart a big table, aggregate in the SQL, so each row is a bar or a
+  point.
+- **Kept with the query.** The chart belongs to the tab, and **Save query** keeps it, so the
+  query reopens as its chart. If the query's columns change so the chart no longer fits, the
+  first chart that fits is drawn, with a note that says so.
+- **Drawn by the app.** No chart library and nothing fetched: the chart is SVG, in the page's
+  colours.
 
 ---
 

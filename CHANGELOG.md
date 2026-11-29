@@ -23,6 +23,22 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Optional on the wire**, so an older client or peer is unaffected. MCP's `profile` leaves
     them out, so a wide table's columns still fit its reply.
 
+- **A chart of a SQL result.** The SQL tab, and a run's cached result, show a result as a
+  **Table** or a **Chart**: bar, line, scatter or histogram, chosen from its columns, with the
+  column along x and the number up y picked above it. Drawn as SVG by the app, with no chart
+  library.
+  - **Says what it draws.** The caption counts the rows drawn and any left out for having no
+    value, and says when they are not the whole answer: the first 200 rows of a SQL result, or a
+    query that stopped at its row cap.
+  - **Saved with the query** as `viz` on a saved query (protocol `1.4`), which the server keeps
+    verbatim, so a saved query reopens as its chart. A chart whose columns the result no longer
+    has gives way to the first chart that fits, with a note.
+- **Save as table… in the SQL tab.** With `serve --write-dir`, beside **Run**: the tab's query
+  runs again on the server and its whole answer is written as a new table, through
+  `POST /v1/tables` and its caps (refused past 1,000,000 rows or 512 MiB, never shortened), with
+  the tab's flattening and JSON records path. Before, only a cached run could be saved, and only
+  when it was whole.
+
 ### Fixed
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and
   `POST /v1/tables` refused one: `a batch of the result does not have the result's columns`. When

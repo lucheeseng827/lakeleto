@@ -6,6 +6,8 @@ import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as Rea
 import type { Conn, DiffReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
 import { Button, Chip, filterRows, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath, isDatabaseUri } from "./api";
+import { answerNote, ResultPane } from "./chart";
+import { asChart, type ChartSpec, type ResultMode } from "./chartmath";
 
 const VAR_RE = /\{\{\s*([\w.-]+)\s*\}\}/g;
 /** Substitute `{{key}}` with the workspace variable's value (client-side, Postman-style). Unknown
@@ -42,6 +44,10 @@ export interface OpenTab {
   /** The JSON records path the tab reads its source at (`/data`; `""` = the whole document), for
    *  the grid and the tab's SQL. Absent: the reader detects the records, as it does for any file. */
   jsonPath?: string;
+  /** How the SQL tab's result shows (a result tab's too), and the chart's settings. Kept with the
+   *  tab, and with a query saved from it. */
+  resultMode?: ResultMode;
+  chart?: ChartSpec;
   // transient (never persisted)
   sqlOut?: RunResponse | null;
   sqlErr?: string | null;
@@ -92,11 +98,13 @@ export function agoStr(ms: number): string {
 }
 
 const DEFAULT_SQL = "SELECT * FROM t LIMIT 20";
-export function newDataTab(path: string, o: { connId?: string | null; sub?: SubView; sql?: string; title?: string; flatten?: boolean; jsonPath?: string | null } = {}): OpenTab {
+export function newDataTab(path: string, o: { connId?: string | null; sub?: SubView; sql?: string; title?: string; flatten?: boolean; jsonPath?: string | null;
+  resultMode?: ResultMode; chart?: ChartSpec } = {}): OpenTab {
   return {
     id: newTabId(), kind: "data", title: o.title || basename(path), path,
     sub: o.sub || "Grid", sort: null, filters: {}, sql: o.sql || DEFAULT_SQL, connId: o.connId ?? null,
     flatten: o.flatten || undefined, jsonPath: o.jsonPath ?? undefined,
+    resultMode: o.resultMode, chart: o.chart,
   };
 }
 
@@ -110,7 +118,8 @@ export function newLauncherTab(): OpenTab {
 }
 
 // ---- persistence: open tabs <-> backend Workspace.tabs (opaque view state) ----
-interface TabView { v: 1; path: string; sub: SubView; sort: Sort | null; filters: Filters; sql: string; title: string; flatten?: boolean; jsonPath?: string; }
+interface TabView { v: 1; path: string; sub: SubView; sort: Sort | null; filters: Filters; sql: string; title: string; flatten?: boolean; jsonPath?: string;
+  resultMode?: ResultMode; chart?: ChartSpec; }
 
 export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
   const persistable = tabs.filter((t) => t.kind === "data");
@@ -120,7 +129,8 @@ export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
       id: t.id, kind: "connection", ref_id: t.connId || "",
       // A diff is not kept, so a tab saved on it reopens on its grid — also on a server, or in an
       // older app, that has no Diff view.
-      view: { v: 1, path: t.path, sub: t.sub === "Diff" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath } satisfies TabView,
+      view: { v: 1, path: t.path, sub: t.sub === "Diff" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath,
+        resultMode: t.resultMode, chart: t.chart } satisfies TabView,
     })),
   };
 }
@@ -136,6 +146,8 @@ export function docToTabs(ws: Workspace): OpenTab[] {
       connId: t.ref_id || null, flatten: v.flatten === true,
       // `""` is a path (the whole document), so only a missing one means detected.
       jsonPath: typeof v.jsonPath === "string" ? v.jsonPath : undefined,
+      resultMode: v.resultMode === "chart" ? "chart" : undefined,
+      chart: asChart(v.chart),
     });
   }
   return out;
@@ -751,9 +763,11 @@ export function HistoryPanel({ history, onOpenRun, onCompare, compareId, onRefre
 // ======================================================================
 // ResultView — a read-only grid over a cached run result (opened from history)
 // ======================================================================
-export function ResultView({ tab, onOpenRow, onSaveAsTable }: { tab: OpenTab; onOpenRow: (r: Row) => void;
+export function ResultView({ tab, onOpenRow, onSaveAsTable, onPatch }: { tab: OpenTab; onOpenRow: (r: Row) => void;
   /** Present when the server writes new tables; the button shows only for a run known to be whole. */
-  onSaveAsTable?: () => void }) {
+  onSaveAsTable?: () => void;
+  /** Keeps the tab's table-or-chart choice and the chart's settings. */
+  onPatch: (p: Partial<OpenTab>) => void }) {
   const [search, setSearch] = useState("");
   const pane: CSSProperties = { flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" };
   const meta: CSSProperties = { padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", color: "var(--muted)", fontSize: "var(--text-12)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
@@ -779,8 +793,13 @@ export function ResultView({ tab, onOpenRow, onSaveAsTable }: { tab: OpenTab; on
       {tab.resultErr && <div style={{ padding: "var(--gutter)", color: "var(--err-fg)", fontSize: "var(--text-base)" }}>{tab.resultErr}</div>}
       {!tab.resultErr && tab.result && (
         <div style={{ overflow: "auto", minHeight: 0, padding: "var(--gutter)" }}>
-          <StatTable columns={tab.result.columns.map((c) => ({ key: c.name, label: c.name }))} rows={rows} onRowClick={onOpenRow} />
-          {search.trim() !== "" && <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", marginTop: 6 }}>{fmtInt(rows.length)} of {fmtInt(tab.result.rows.length)} rows match “{search}”</div>}
+          <ResultPane columns={tab.result.columns} rows={tab.result.rows} mode={tab.resultMode ?? "table"} chart={tab.chart}
+            onMode={(m) => onPatch({ resultMode: m })} onChart={(c) => onPatch({ chart: c })}
+            note={answerNote(tab.result.rows.length, r?.row_count, r?.truncated)}
+            table={<>
+              <StatTable columns={tab.result.columns.map((c) => ({ key: c.name, label: c.name }))} rows={rows} onRowClick={onOpenRow} />
+              {search.trim() !== "" && <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", marginTop: 6 }}>{fmtInt(rows.length)} of {fmtInt(tab.result.rows.length)} rows match “{search}”</div>}
+            </>} />
         </div>
       )}
       {!tab.resultErr && !tab.result && <div style={{ padding: "var(--gutter)", color: "var(--muted)" }}>loading cached result…</div>}

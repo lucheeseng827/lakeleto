@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip } from "./components";
 import { TableView } from "./TableView";
+import { asChart, type SavedViz } from "./chartmath";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 
@@ -308,6 +309,32 @@ export function App() {
     } catch (e) { setErr("Save as table failed: " + (e as Error).message); }
   };
 
+  // Save a SQL tab's whole result as a NEW table: the SQL runs again on the server, over the tab's
+  // source read as the tab reads it (flattened, at its records path), and the table opens.
+  const saveSqlAsTable = async (t: OpenTab) => {
+    if (!backend?.createTable || t.kind !== "data") return;
+    const base = basename(t.path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+    const name = window.prompt(
+      `Write this query's whole result as a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}.\n` +
+      "Name: 1–3 parts separated by /, letters, digits, _ and - (an existing name is refused, never replaced).",
+      "results/" + (base || "result"));
+    if (!name) return;
+    // The result on screen, as its run read it: the SQL that ran (not the editor's, which may have
+    // changed since), and the run's flattening and records path. The tab's path is the run's source;
+    // the run's own record of it is redacted for a database and would not connect.
+    const run = t.sqlOut?.run;
+    const flatten = run && run.flatten !== undefined ? run.flatten : t.flatten ? "all" : null;
+    const jsonPath = run && run.json_path !== undefined ? run.json_path : t.jsonPath;
+    try {
+      const created = await backend.createTable({
+        name: name.trim(), sql: run?.sql ?? resolve(t.sql),
+        tables: [{ name: "t", path: resolve(t.path), ...(flatten ? { flatten } : {}), ...(jsonPath != null ? { json_path: jsonPath } : {}) }],
+      });
+      setErr(null);
+      openPath(created.path, { title: created.name });
+    } catch (e) { setErr("Save as table failed: " + (e as Error).message); }
+  };
+
   const onCompare = (r: RunRecord) => {
     if (!r.cached) { setErr("Only cached results can be compared."); return; }
     if (!compareSel) { setCompareSel(r); return; }
@@ -374,7 +401,10 @@ export function App() {
     const c = q.connection_id && ws ? ws.connections.find((x) => x.id === q.connection_id) : null;
     const path = c?.path || active?.path || ws?.connections[0]?.path;
     if (!path) { setErr("This query has no source — open a source first."); return; }
-    addTab(newDataTab(path, { sub: "SQL", sql: q.sql, title: q.name, connId: c?.id ?? null, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined }));
+    // A query saved with its chart reopens showing it; the chart is drawn once the query runs.
+    const viz = q.viz as Partial<SavedViz> | null | undefined;
+    addTab(newDataTab(path, { sub: "SQL", sql: q.sql, title: q.name, connId: c?.id ?? null, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined,
+      resultMode: viz?.view === "chart" ? "chart" : undefined, chart: asChart(viz?.chart) }));
   };
   const saveQuery = () => {
     if (!active || active.kind !== "data" || !ws) return;
@@ -383,7 +413,10 @@ export function App() {
     const s = raw.trim(); const slash = s.lastIndexOf("/");
     const folder = slash > 0 ? s.slice(0, slash).trim() : null;
     const name = slash > 0 ? s.slice(slash + 1).trim() || s : s;
-    const q: WsSavedQuery = { id: "q-" + newTabId(), name, sql: active.sql, connection_id: active.connId, folder, flatten: active.flatten ? "all" : null, json_path: active.jsonPath ?? null };
+    // A chart goes with the query: how its result shows, and the chart's settings when it has them.
+    const viz: SavedViz | undefined = active.resultMode === "chart" ? { view: "chart", ...(active.chart ? { chart: active.chart } : {}) } : undefined;
+    const q: WsSavedQuery = { id: "q-" + newTabId(), name, sql: active.sql, connection_id: active.connId, folder, flatten: active.flatten ? "all" : null, json_path: active.jsonPath ?? null,
+      ...(viz ? { viz } : {}) };
     setWs({ ...ws, saved_queries: [...ws.saved_queries, q] });
   };
 
@@ -532,8 +565,10 @@ export function App() {
               onBrowse={() => setPaletteOpen(true)} />
           ) : active.kind === "compare" ? <CompareView tab={active} />
             : active.kind === "result" ? <ResultView tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
-                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined} />
-              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })} />
+                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined}
+                onPatch={(p) => patchTab(active.id, p)} />
+              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
+                  onSaveAsTable={conn.caps.writes && backend?.createTable ? () => saveSqlAsTable(active) : undefined} />
         ) : (
           <main style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)", flexDirection: "column", gap: 10 }}>
             <div>No open tabs.</div>
