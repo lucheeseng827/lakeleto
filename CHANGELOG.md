@@ -45,6 +45,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     file and a failed one leaves it on the last good version. Its source takes one row under
     the export's most (`max_rows = 999999`), so an export that may have been cut is refused,
     not shown as the whole mart. Offered while `@latest` names a version.
+  - **A dashboard reads a mart only when it moved (protocol `1.7`).** `HEAD /v1/export` answers
+    with the `GET`'s headers and refusals without reading a row or taking a query place; before,
+    a `HEAD` ran the whole export and threw it away, and dagpane asks one before every refresh.
+    An export of a mart's version carries a weak `ETag` that moves with each promotion and
+    withdrawal and never comes back to a value it had, so a dashboard of `@latest` costs one
+    `HEAD` per refresh and one read per promotion.
   - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
   shape of its values: a `histogram` for a number, date or time, the ten most frequent

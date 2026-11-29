@@ -692,9 +692,10 @@ dagpane run revenue.dagpane.toml      # serves the dashboard at http://127.0.0.1
 ```
 
 - **It follows `@latest`.** The dashboard reads `/v1/export?path=<mart>@latest`, which the server
-  resolves on each read, every 5 minutes while someone is viewing it. A refresh that is promoted
-  reaches the dashboard with no new file; one that fails its checks leaves it on the last good
-  version. To show one version for good, as a pack does, put the version's file in the URL in
+  resolves on each read. Every 5 minutes while someone is viewing it, dagpane asks whether it
+  moved (a `HEAD`, which reads no row) and reads the mart only when it did. A refresh that is
+  promoted reaches the dashboard with no new file; one that fails its checks leaves it on the
+  last good version. To show one version for good, as a pack does, put the version's file in the URL in
   place of `@latest`.
 - **Nothing promoted, nothing offered.** While `@latest` names no version the button is off.
 - **A table, to start.** A mart has no chart of its own, so the pane is the mart as a table; the

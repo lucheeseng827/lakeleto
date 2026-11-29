@@ -563,6 +563,7 @@ until then, as any other query does.
 | `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
+| `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. |
 | `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
@@ -695,7 +696,10 @@ query; and [a saved query's export](#a-saved-querys-export). `1.5` added [marts]
 path ending in `@latest` names a mart's latest promoted version on every route, a mart's
 unpromoted version is a `403`, and an export of a version carries `lakeleto-mart`. It is the
 one minor that changed what a path means: a file literally named `…@latest` is no longer read by
-that name, and a directory holding a mart is no longer read as one table.
+that name, and a directory holding a mart is no longer read as one table. `1.6` added
+[`GET /v1/mart`](#a-marts-versions) and `format: "mart"` in a listing. `1.7` added
+[`HEAD /v1/export`](#following-a-mart-head-and-etag), which reads no row, and a mart version's
+`ETag` on its export.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -1043,3 +1047,29 @@ lakeleto-mart: version="v20261130T040000Z", state="promoted"
 `state` is `promoted`, or `withdrawn` for a version read by its name after it was withdrawn.
 Members may be added; a client ignores members it does not know, and must not require the
 header (protocol `1.5`).
+
+#### Following a mart: HEAD and ETag
+
+A dashboard that reads `<mart>@latest` asks before each refresh whether it moved, and reads the
+rows only when it did. Two things answer it (protocol `1.7`):
+
+- **`HEAD /v1/export`** answers with the headers the `GET` with the same query sends, and refuses
+  what it refuses: a missing `path`, a path out of `--root`, a version not promoted, nothing to
+  resolve, a local table not there. It reads no row, takes none of the four query places and
+  sends no OpenLineage run, and it says no `Content-Length`, which it cannot know. What only
+  reading finds, it does not: an export too large, a filter on a column the table lacks, a table
+  missing from a store, a catalog or a database; the `GET` refuses those. It still reads a
+  Parquet footer for `lakeleto-provenance` and lists a mart's directory for the `ETag`, outside
+  the four places, as every route resolves its path before taking one.
+- **An `ETag`** on the export of a mart's version, by `@latest` or by name, on the `GET` and the
+  `HEAD` alike. It is weak (`W/"…"`), since a later Lakeleto may encode the same rows in other
+  bytes, and it changes when what the URL reads does: a new version promoted, one withdrawn, a
+  version's file put back by hand. It also counts the mart's promotions and withdrawals, so it
+  never comes back to a value it had: a client that kept the `ETag` it saw before reading the
+  rows, as dagpane does, is not told "unchanged" when `@latest` falls back to a version it named
+  before. A client compares it whole and reads nothing into its parts. Any other export has no
+  `ETag`, so a client reads it again each time.
+
+dagpane's `http` source asks a `HEAD` before each refresh and reads the export only when the
+`ETag` moved: a dashboard of `<mart>@latest` costs a `HEAD` per refresh while the mart stands
+still, and one read per promotion.

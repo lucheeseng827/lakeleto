@@ -21,7 +21,8 @@
 //! | GET  | `/v1/profile?path=&scan=&format=&distributions=` | [`TableProfile`] |
 //! | GET  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=&cols=` | grid window (filter→sort→page→project; or Arrow, see below) |
 //! | GET  | `/v1/stats?path=&filter=` | column profile over the *filtered* view |
-//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote, `lakeleto-mart` for a mart's version) |
+//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote, `lakeleto-mart` and a weak `ETag` for a mart's version) |
+//! | HEAD | `/v1/export?path=&fmt=&sort=&filter=&cols=` | the `GET`'s headers and refusals, without reading a row or taking a query place |
 //! | GET  | `/v1/list?dir=` | file browser: subdirs + readable data files |
 //! | POST | `/v1/query` | `{sql, file?, tables[], limit?}` → `{columns, rows, capped}` (or Arrow, see below; needs `sql`) |
 //! | GET/POST | `/v1/workspaces` | list / create a workspace (the "Postman" data plane) |
@@ -198,6 +199,7 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/stats?path=&filter=col:op:value",
     "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=",
     "GET /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
+    "HEAD /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
     "GET /v1/mart?path=&limit=",
     "POST /v1/query",
@@ -599,7 +601,7 @@ fn routes(state: AppState) -> Router {
         .route("/v1/rows", get(rows))
         .route("/v1/stats", get(stats))
         .route("/v1/diff", get(diff))
-        .route("/v1/export", get(export))
+        .route("/v1/export", get(export).head(export_head))
         .route("/v1/list", get(list))
         .route("/v1/mart", get(mart))
         .route("/v1/query", post(query))
@@ -1926,25 +1928,13 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     let exported = blocking(move || {
         let _permit = permit;
         let engine = registry.resolve(Need::Scan(&source, &spec))?;
+        // Before the rows, as a `HEAD` tells them. A promotion landing in between makes a
+        // validator that names these rows' version under a later generation, which the next
+        // `HEAD` differs from: a client reads once more, and never keeps rows it should not.
+        let labels = export_labels(&source);
         let rb = engine.scan(&ctx, &source, &spec)?.batch;
-        // A table Lakeleto wrote says where it came from, and the export passes that on. Only a
-        // single local Parquet file can carry it; anything else, or a footer that will not read,
-        // simply sends no header — provenance is information, never a reason to fail an export.
-        let provenance = (source.format == crate::source::Format::Parquet && source.path.is_file())
-            .then(|| {
-                crate::table_out::read_provenance(&source.path)
-                    .ok()
-                    .flatten()
-            })
-            .flatten()
-            .and_then(|p| p.header_value());
-        // A mart's version says which it is, for a dashboard reading `@latest`; information too.
-        // The read was let through, and a server reads no unpromoted version, so no promotion
-        // record need be read to say where it stands.
-        let mart = crate::mart::served_version(&source.path)
-            .map(|(version, state)| format!("version=\"{version}\", state=\"{}\"", state.name()));
         let out = export_body(&rb, &fmt)?;
-        Ok::<_, EngineError>((out.0, out.1, out.2, provenance, mart))
+        Ok::<_, EngineError>((out.0, out.1, out.2, labels))
     })
     .await;
     #[cfg(feature = "openlineage")]
@@ -1955,8 +1945,136 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             exported: exported.is_ok(),
         });
     }
-    let (body, mime, ext, provenance, mart) = exported?;
+    let (body, mime, ext, labels) = exported?;
+    Ok(export_response(mime, ext, labels, body.into()))
+}
 
+/// `HEAD /v1/export` — what the `GET` with the same query answers with, short of its rows: the
+/// same refusals (a bad query, a path out of `--root`, a version not promoted, nothing to
+/// resolve, a local table not there, no engine that scans it) and, when it would answer, the
+/// same headers, a mart version's [`ETag`](export_etag) among them. It reads no row, takes no
+/// query place and starts no lineage run: a dashboard asks one before each refresh to learn
+/// whether the data moved, and reads the export only when it did. Answered by axum alone, a
+/// `HEAD` ran the whole export and threw the body away.
+///
+/// What only reading finds, it does not: an export the `GET` would refuse as too large, a
+/// filter on a column the table lacks, an object missing from a store. Its `HEAD` answers, and
+/// the `GET` refuses.
+async fn export_head(
+    State(st): State<AppState>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let mut params = parse_scan_params(&q.unwrap_or_default())?;
+    let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
+    params.spec.offset = 0;
+    params.spec.limit = EXPORT_CAP;
+    confine_entry(&st.root, &params.path)?;
+    let source = st.resolve(&params.path, &params.read)?;
+    confine_members(&st.root, &source)?;
+    let spec = params.spec;
+    let registry = st.engines.clone();
+    let labels = blocking(move || {
+        // The engine the `GET` would scan with: a source none here scans is refused here too.
+        registry.resolve(Need::Scan(&source, &spec))?;
+        // A table on this machine's disk that is not there is a 404, as the `GET`'s read finds;
+        // one look, no read. What is not a path here is not looked for: an object in a store, a
+        // catalog's table, a database's, or a path left for a peer to resolve. The `GET` alone
+        // finds those missing.
+        let on_disk = !source.is_remote()
+            && !source.is_catalog()
+            && !source.is_unresolved()
+            && source.format != crate::source::Format::Database;
+        if on_disk {
+            std::fs::metadata(&source.path)?;
+        }
+        Ok::<_, EngineError>(export_labels(&source))
+    })
+    .await?;
+    let (mime, ext) = export_kind(&fmt);
+    // No body, and a length it does not claim: an empty body of known size would be sent as
+    // `content-length: 0`, which says the `GET`'s body is empty. One of unknown size sends none.
+    let unsized_body = axum::body::Body::from_stream(futures::stream::empty::<
+        Result<bytes::Bytes, std::convert::Infallible>,
+    >());
+    Ok(export_response(mime, ext, labels, unsized_body))
+}
+
+/// What an export says about its table beside the rows. Each is information, never a reason to
+/// refuse one: what cannot be read is not sent.
+struct ExportLabels {
+    /// [`crate::protocol::PROVENANCE_HEADER`]: where a table Lakeleto wrote came from.
+    provenance: Option<String>,
+    /// [`crate::protocol::MART_HEADER`]: which mart version it is, and whether it was withdrawn.
+    mart: Option<String>,
+    /// `ETag`, for a mart's version only: [`export_etag`].
+    etag: Option<String>,
+}
+
+/// The [`ExportLabels`] of an export of `source`, after its read was let through (confined, and
+/// no unpromoted version), so that no label tells of a file the read would not have reached.
+fn export_labels(source: &Source) -> ExportLabels {
+    // A table Lakeleto wrote says where it came from, and the export passes that on. Only a
+    // single local Parquet file can carry it; anything else, or a footer that will not read,
+    // simply sends no header.
+    let provenance = (source.format == crate::source::Format::Parquet && source.path.is_file())
+        .then(|| {
+            crate::table_out::read_provenance(&source.path)
+                .ok()
+                .flatten()
+        })
+        .flatten()
+        .and_then(|p| p.header_value());
+    // A mart's version says which it is, for a dashboard reading `@latest`. The read was let
+    // through, and a server reads no unpromoted version, so no promotion record need be read to
+    // say where it stands.
+    let served = crate::mart::served_version(&source.path);
+    let etag = served
+        .as_ref()
+        .and_then(|(version, state)| export_etag(&source.path, version, *state));
+    let mart =
+        served.map(|(version, state)| format!("version=\"{version}\", state=\"{}\"", state.name()));
+    ExportLabels {
+        provenance,
+        mart,
+        etag,
+    }
+}
+
+/// The validator of an export of the mart version at `path`: weak, since a later Lakeleto may
+/// encode the same rows in other bytes, and made of what the export depends on —
+///
+/// - the version, its state, and the file's length and modification time, so a version file put
+///   back by hand is told apart;
+/// - the mart's [generation](crate::mart::Mart::generation), so `<mart>@latest` falling back
+///   to a version it named before never repeats a validator it gave then. A dashboard keeps the
+///   validator it saw before it read the rows; without this, one that read a version promoted and
+///   withdrawn between two of its refreshes would be told nothing had moved, and keep it.
+///
+/// `None` when any part cannot be read: no validator, so a client reads again.
+fn export_etag(path: &Path, version: &str, state: crate::mart::State) -> Option<String> {
+    let (promoted, withdrawn) = crate::mart::Mart::at(path.parent()?)?.generation().ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!(
+        "W/\"{version}.{}.r{promoted}.w{withdrawn}.{:x}.{modified:x}\"",
+        state.name(),
+        meta.len()
+    ))
+}
+
+/// An export's answer: `body` (empty for a `HEAD`) as `mime`, named `lakeleto-export.<ext>`,
+/// with its [`ExportLabels`].
+fn export_response(
+    mime: &str,
+    ext: &str,
+    labels: ExportLabels,
+    body: axum::body::Body,
+) -> Response {
     let headers = [
         (header::CONTENT_TYPE, mime.to_string()),
         (
@@ -1965,18 +2083,21 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
         ),
     ];
     let mut response = (headers, body).into_response();
-    if let Some(value) = provenance.and_then(|v| HeaderValue::from_str(&v).ok()) {
-        response.headers_mut().insert(
-            HeaderName::from_static(crate::protocol::PROVENANCE_HEADER),
-            value,
-        );
-    }
-    if let Some(value) = mart.and_then(|v| HeaderValue::from_str(&v).ok()) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static(crate::protocol::MART_HEADER), value);
-    }
-    Ok(response)
+    let mut put = |name: HeaderName, value: Option<String>| {
+        if let Some(value) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            response.headers_mut().insert(name, value);
+        }
+    };
+    put(
+        HeaderName::from_static(crate::protocol::PROVENANCE_HEADER),
+        labels.provenance,
+    );
+    put(
+        HeaderName::from_static(crate::protocol::MART_HEADER),
+        labels.mart,
+    );
+    put(header::ETAG, labels.etag);
+    response
 }
 
 /// The media type and file extension of an export in `fmt`, as [`export_body`] writes it.
@@ -3174,6 +3295,138 @@ mod tests {
         }
     }
 
+    /// The local reader, counting the scans asked of it.
+    struct CountsScans {
+        inner: crate::LocalReaderEngine,
+        scans: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Engine for CountsScans {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> crate::Capabilities {
+            self.inner.capabilities()
+        }
+        fn schema(&self, ctx: &RequestContext, s: &Source) -> crate::Result<crate::TableSchema> {
+            self.inner.schema(ctx, s)
+        }
+        fn preview(&self, ctx: &RequestContext, s: &Source, n: usize) -> crate::Result<RowBatch> {
+            self.inner.preview(ctx, s, n)
+        }
+        fn profile(
+            &self,
+            ctx: &RequestContext,
+            s: &Source,
+            n: usize,
+        ) -> crate::Result<crate::TableProfile> {
+            self.inner.profile(ctx, s, n)
+        }
+        fn query(
+            &self,
+            ctx: &RequestContext,
+            sql: &str,
+            t: &[NamedSource],
+        ) -> crate::Result<RowBatch> {
+            self.inner.query(ctx, sql, t)
+        }
+        fn scan(
+            &self,
+            ctx: &RequestContext,
+            s: &Source,
+            spec: &crate::engine::ScanSpec,
+        ) -> crate::Result<crate::engine::ScanResult> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.scan(ctx, s, spec)
+        }
+    }
+
+    /// A `HEAD` of an export answers with its headers at once, on a server whose every query place
+    /// is taken, and reads no row: a dashboard asks one before each refresh. Its `GET` still scans,
+    /// and waits for a place.
+    #[tokio::test]
+    async fn a_head_of_an_export_reads_no_row_and_takes_no_query_place() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n2\n").unwrap();
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = |places: usize| AppState {
+            engines: EngineRegistry::new(Arc::new(CountsScans {
+                inner: crate::LocalReaderEngine::default(),
+                scans: scans.clone(),
+            })),
+            default_scan: 10,
+            token: None,
+            root: None,
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(places)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            stream_stall: STREAM_STALL,
+        };
+        let uri = format!(
+            "/v1/export?fmt=csv&path={}",
+            csv.display().to_string().replace('/', "%2F")
+        );
+        let ask = |method: &str, places: usize| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(routes(state(places)), req)
+        };
+
+        let started = Instant::now();
+        let head = ask("HEAD", 0).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for a query place: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(head.headers()[header::CONTENT_TYPE], "text/csv");
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a HEAD scanned"
+        );
+
+        let get = ask("GET", 1).await.unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // On the wire, where hyper adds what the router leaves out: no length, which an empty
+        // body of known size would claim (as `0`), and no chunked body either.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = routes(state(1));
+        tokio::spawn(async move { axum::serve(listener, server).await });
+        let request = format!("HEAD {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let got = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            conn.write_all(request.as_bytes()).unwrap();
+            let mut got = String::new();
+            conn.read_to_string(&mut got).unwrap();
+            got
+        })
+        .await
+        .unwrap()
+        .to_ascii_lowercase();
+        assert!(got.starts_with("http/1.1 200"), "{got}");
+        assert!(!got.contains("content-length"), "{got}");
+        assert!(!got.contains("transfer-encoding"), "{got}");
+    }
+
     /// A stream from an engine that reads as it writes gives its query's place back once it is
     /// open; one from an engine that answers whole keeps it while its answer is delivered. Either
     /// way its delivery place is held until its client goes, and both come back then.
@@ -3324,7 +3577,16 @@ mod tests {
         }
         let answer = crate::render::from_arrow_ipc(&bytes).expect("a whole IPC stream");
         assert_eq!(answer.num_rows(), 400_000);
-        assert_eq!(streams.available_permits(), STREAMS_AT_ONCE);
+        // The writer ends the stream as it goes, and its place goes with it a moment later, on
+        // another thread: the last chunk can be read before the place is back.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(
+                Instant::now() < deadline,
+                "its delivery place was not given back"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Over a real connection: a client that sends its query and reads nothing has its stream cut

@@ -313,6 +313,28 @@ impl Mart {
         Ok(record)
     }
 
+    /// How far the mart has come: the highest promotion record's number, and how many versions
+    /// are withdrawn. A promotion raises the first and a withdrawal the second, and Lakeleto
+    /// deletes neither, so the pair never goes back to a value it had: `@latest` falling back to
+    /// a version it named before is told apart from never having moved. One listing of the
+    /// records and one of the mart's directory; no record is read.
+    pub fn generation(&self) -> Result<(u64, usize)> {
+        let promoted = self.record_numbers()?.into_iter().max().unwrap_or(0);
+        let marker = format!(".{WITHDRAWN}");
+        let mut withdrawn = 0;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            if name
+                .to_str()
+                .and_then(|n| n.strip_suffix(&marker))
+                .is_some_and(|v| parse_version(v).is_some())
+            {
+                withdrawn += 1;
+            }
+        }
+        Ok((promoted, withdrawn))
+    }
+
     /// Whether `version` has been withdrawn. A marker that cannot be looked for is an error, not
     /// "not withdrawn": `@latest` must not return a withdrawn version because its marker could not
     /// be read.

@@ -973,6 +973,194 @@ mod server {
         assert!(headers.get(lakeleto::protocol::MART_HEADER).is_none());
     }
 
+    /// `HEAD /v1/export` answers as its `GET` does, short of the rows: the same headers, a mart
+    /// version's `ETag` among them, and every refusal the `GET` makes.
+    #[tokio::test]
+    async fn a_head_of_an_export_answers_as_its_get_does_without_the_rows() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "marts/revenue", &batch(4, false));
+        let second = refresh(&wd, "marts/revenue", &batch(5, false));
+        let uri = format!(
+            "/v1/export?path={}&fmt=parquet",
+            q(&latest(&wd, "marts/revenue"))
+        );
+        let (st, head, body) = call(app(None, None), "HEAD", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.is_empty(), "a HEAD with a body");
+        let (st, get, body) = call(app(None, None), "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!body.is_empty());
+        for name in [
+            "content-type",
+            "content-disposition",
+            "etag",
+            lakeleto::protocol::MART_HEADER,
+            lakeleto::protocol::PROVENANCE_HEADER,
+        ] {
+            assert!(head.get(name).is_some(), "the HEAD has no {name}");
+            assert_eq!(head.get(name), get.get(name), "{name}");
+        }
+        let etag = head["etag"].to_str().unwrap();
+        assert!(
+            etag.starts_with("W/\"") && etag.contains(&second.version),
+            "{etag}"
+        );
+        let (_, again, _) = call(app(None, None), "HEAD", &uri, None).await;
+        assert_eq!(again.get("etag"), head.get("etag"), "asked twice, it moved");
+
+        // A file that is no mart's version: no validator, so a client reads it again each time.
+        let plain = wd.path().join("plain.csv");
+        std::fs::write(&plain, "a\n1\n").unwrap();
+        let (st, head, _) = call(
+            app(None, None),
+            "HEAD",
+            &format!("/v1/export?path={}&fmt=csv", q(&plain)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(head.get("etag").is_none());
+        assert!(head.get(lakeleto::protocol::MART_HEADER).is_none());
+
+        // A table that is a directory, and a format this server does not write (answered as CSV):
+        // the HEAD answers as the GET does.
+        let parts = wd.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        std::fs::copy(&second.table.path, parts.join("part-0.parquet")).unwrap();
+        for uri in [
+            format!("/v1/export?path={}&fmt=parquet", q(&parts)),
+            format!("/v1/export?path={}&fmt=xlsx", q(&plain)),
+        ] {
+            let (head, head_headers, _) = call(app(None, None), "HEAD", &uri, None).await;
+            let (get, get_headers, body) = call(app(None, None), "GET", &uri, None).await;
+            assert_eq!(get, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(head, get, "{uri}");
+            assert_eq!(
+                head_headers.get("content-type"),
+                get_headers.get("content-type"),
+                "{uri}"
+            );
+        }
+
+        // Refused as its GET is refused, whatever the reason.
+        let unpromoted = refresh(&wd, "marts/revenue", &batch(1, false));
+        assert_eq!(unpromoted.state, State::Unpromoted);
+        let empty = refresh(&wd, "marts/empty", &batch(2, false));
+        Mart::at(&wd.path().join("marts/empty"))
+            .unwrap()
+            .withdraw(&empty.version)
+            .unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let export = |path: &Path, rest: &str| format!("/v1/export?path={}{rest}", q(path));
+        let with_token = || {
+            let store_dir = tempfile::tempdir().unwrap().keep();
+            let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(store_dir).unwrap());
+            lakeleto::api::router_with_writes(
+                engines(),
+                10_000,
+                Some("sesame".to_string()),
+                None,
+                true,
+                store,
+                None,
+            )
+        };
+        // Why, the server it is asked of, and the URI.
+        type Case<'a> = (&'a str, Box<dyn Fn() -> axum::Router + 'a>, String);
+        let cases: Vec<Case> = vec![
+            (
+                "unpromoted",
+                Box::new(|| app(None, None)),
+                export(Path::new(&unpromoted.table.path), ""),
+            ),
+            (
+                "nothing promoted",
+                Box::new(|| app(None, None)),
+                export(&latest(&wd, "marts/empty"), ""),
+            ),
+            (
+                "@latest of no mart",
+                Box::new(|| app(None, None)),
+                export(&latest(&wd, "plain"), ""),
+            ),
+            (
+                "not there",
+                Box::new(|| app(None, None)),
+                export(&wd.path().join("gone.csv"), ""),
+            ),
+            (
+                "no path",
+                Box::new(|| app(None, None)),
+                "/v1/export?fmt=csv".to_string(),
+            ),
+            (
+                "out of --root",
+                Box::new(|| app(Some(elsewhere.path()), None)),
+                export(&latest(&wd, "marts/revenue"), ""),
+            ),
+            ("no token", Box::new(with_token), export(&plain, "")),
+        ];
+        for (why, router, uri) in &cases {
+            let (head, _, _) = call(router(), "HEAD", uri, None).await;
+            let (get, _, body) = call(router(), "GET", uri, None).await;
+            assert_ne!(get, StatusCode::OK, "{why}: the GET answered: {body}");
+            assert_eq!(head, get, "{why}: {body}");
+        }
+    }
+
+    /// A mart version's `ETag` moves with what `<mart>@latest` reads, and never comes back to a
+    /// value it had: a dashboard keeps the one it saw before it read the rows, so `@latest` falling
+    /// back to a version it named before must not look like nothing moved.
+    #[tokio::test]
+    async fn the_etag_of_latest_moves_with_each_promotion_and_withdrawal_and_never_comes_back() {
+        let (_d, wd) = write_dir();
+        let first = refresh(&wd, "revenue", &batch(4, false));
+        let uri = format!("/v1/export?path={}&fmt=parquet", q(&latest(&wd, "revenue")));
+        let etag = || async {
+            let (st, headers, body) = call(app(None, None), "HEAD", &uri, None).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            headers["etag"].to_str().unwrap().to_string()
+        };
+        let one = etag().await;
+        assert!(one.contains(&first.version), "{one}");
+
+        let second = refresh(&wd, "revenue", &batch(5, false));
+        let two = etag().await;
+        assert!(two.contains(&second.version), "{two}");
+        assert_ne!(one, two);
+
+        // A refresh that fails its checks moves nothing.
+        let refused = refresh(&wd, "revenue", &batch(1, false));
+        assert_eq!(refused.state, State::Unpromoted);
+        assert_eq!(etag().await, two);
+
+        // Withdrawn, @latest reads the first version again, under a validator it never had.
+        Mart::at(&wd.path().join("revenue"))
+            .unwrap()
+            .withdraw(&second.version)
+            .unwrap();
+        let three = etag().await;
+        assert!(three.contains(&first.version), "{three}");
+        assert_ne!(
+            three, one,
+            "@latest fell back, and its validator came back with it"
+        );
+        assert_ne!(three, two);
+
+        // Read by its name, a withdrawn version's validator says so.
+        let (_, headers, _) = call(
+            app(None, None),
+            "HEAD",
+            &format!(
+                "/v1/export?path={}&fmt=parquet",
+                q(Path::new(&second.table.path))
+            ),
+            None,
+        )
+        .await;
+        assert!(headers["etag"].to_str().unwrap().contains(".withdrawn."));
+    }
+
     #[tokio::test]
     async fn an_unpromoted_version_and_a_mart_directory_are_refused_on_every_route() {
         let (_d, wd) = write_dir();

@@ -44,9 +44,15 @@
 //!   `GET /v1/list`, which is read as no table: a client opens `<mart>@latest`, or a version by
 //!   its path, and lists the versions with `GET /v1/mart`. A client shows versions only when
 //!   `GET /v1/engines` lists the endpoint in `endpoints`.
+//! - `1.7` — `HEAD /v1/export`: the headers and refusals of the `GET` with the same query, without
+//!   reading a row or taking a query place (before, a `HEAD` ran the whole export). And a weak
+//!   `ETag` on the export of a mart's version, `GET` and `HEAD` alike, that changes when what the
+//!   URL reads does and never comes back to a value it had: a dashboard reading `<mart>@latest`
+//!   asks a `HEAD` before each refresh and reads the rows only when it moved. Sent for a mart's
+//!   version only, and only when it can be made; a client must not require it.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.6";
+pub const PROTOCOL_VERSION: &str = "1.7";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -259,7 +265,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 6)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 7)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");
