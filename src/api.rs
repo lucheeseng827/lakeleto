@@ -181,7 +181,11 @@ pub const STREAM_MAX_TIME_MAX: std::time::Duration = std::time::Duration::from_s
 /// slowly, unless `max_time` does: a stream delivered for that long is cut as a stalled one is,
 /// its places given back and its response left unfinished, however steadily its client reads.
 /// Unset, as by default, a stream takes as long as its answer takes.
+///
+/// Built from [`StreamLimits::default`] with [`StreamLimits::with_stall`] and
+/// [`StreamLimits::with_max_time`], so a limit added later is not a break for every caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamLimits {
     /// How long one write waits for room in the response: `serve --stream-stall`.
     pub stall: std::time::Duration,
@@ -196,6 +200,20 @@ impl Default for StreamLimits {
             stall: STREAM_STALL,
             max_time: None,
         }
+    }
+}
+
+impl StreamLimits {
+    /// These limits, with `stall` as the stall time.
+    #[must_use]
+    pub fn with_stall(self, stall: std::time::Duration) -> StreamLimits {
+        StreamLimits { stall, ..self }
+    }
+
+    /// These limits, with `max_time` as the most a stream may take, or no most time.
+    #[must_use]
+    pub fn with_max_time(self, max_time: Option<std::time::Duration>) -> StreamLimits {
+        StreamLimits { max_time, ..self }
     }
 }
 
@@ -849,8 +867,8 @@ fn asset_response(path: &str, body: &[u8]) -> Response {
 /// the browser is launched once the socket is bound. `streaming` is how long a streamed answer waits
 /// for its client and may take in all ([`StreamLimits::default`] unless `--stream-stall` or
 /// `--stream-max-time` says otherwise), held to the bounds those flags have.
-// Ten positional settings, each an independent operator choice the three callers spell out;
-// bundling them into a struct is a refactor of every caller for no new safety.
+// The stream settings travel together as `StreamLimits`; the rest are positional, each an
+// independent operator choice the callers spell out.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     addr: &str,
@@ -1662,16 +1680,17 @@ impl BodyWriter {
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // The wait for room: the stall time, or what is left of the most time if that is less.
-        let wait = match self.deadline {
+        // The wait for room: the stall time, or what is left of the most time if that is less,
+        // and then a wait that runs out is the most time's, not a stall.
+        let (wait, by_deadline) = match self.deadline {
             Some((at, most)) => {
                 let left = at.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     return Err(BodyWriter::over_time(most));
                 }
-                left.min(self.stall)
+                (left.min(self.stall), left < self.stall)
             }
-            None => self.stall,
+            None => (self.stall, false),
         };
         let n = buf.len().min(STREAM_CHUNK);
         let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
@@ -1685,9 +1704,7 @@ impl std::io::Write for BodyWriter {
                 "the client stopped reading this result",
             )),
             Err(_) => match self.deadline {
-                Some((at, most)) if std::time::Instant::now() >= at => {
-                    Err(BodyWriter::over_time(most))
-                }
+                Some((_, most)) if by_deadline => Err(BodyWriter::over_time(most)),
                 _ => Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -3773,6 +3790,8 @@ mod tests {
         let most = Duration::from_secs(1);
         let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
         let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        // From before the stream opens, so the cut can't seem to come before the most time.
+        let started = Instant::now();
         let resp = open_stream_limited(
             Answers::rows(true),
             Duration::from_secs(60),
@@ -3782,7 +3801,6 @@ mod tests {
         )
         .await;
         let mut chunks = resp.into_body().into_data_stream();
-        let started = Instant::now();
         let mut read = 0usize;
         let cut = loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3849,10 +3867,7 @@ mod tests {
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: streams.clone(),
-            streaming: StreamLimits {
-                stall,
-                max_time: None,
-            },
+            streaming: StreamLimits::default().with_stall(stall),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3943,10 +3958,7 @@ mod tests {
             Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
             None,
             None,
-            StreamLimits {
-                stall: Duration::from_secs(1),
-                max_time: None,
-            },
+            StreamLimits::default().with_stall(Duration::from_secs(1)),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3997,18 +4009,12 @@ mod tests {
             Duration::from_millis(999),
             STREAM_STALL_MAX + Duration::from_secs(1),
         ] {
-            let limits = StreamLimits {
-                stall: outside,
-                max_time: None,
-            };
+            let limits = StreamLimits::default().with_stall(outside);
             let refused = limits_within_bounds(&limits).unwrap_err().to_string();
             assert!(refused.contains("stream stall"), "{refused}");
         }
         for within in [STREAM_STALL_MIN, STREAM_STALL, STREAM_STALL_MAX] {
-            let limits = StreamLimits {
-                stall: within,
-                max_time: None,
-            };
+            let limits = StreamLimits::default().with_stall(within);
             limits_within_bounds(&limits).unwrap();
         }
         // And the most time, when there is one: a second to a day.
@@ -4019,10 +4025,7 @@ mod tests {
             (STREAM_MAX_TIME_MAX, true),
             (STREAM_MAX_TIME_MAX + Duration::from_secs(1), false),
         ] {
-            let limits = StreamLimits {
-                stall: STREAM_STALL,
-                max_time: Some(most),
-            };
+            let limits = StreamLimits::default().with_max_time(Some(most));
             assert_eq!(limits_within_bounds(&limits).is_ok(), ok, "{most:?}");
         }
     }

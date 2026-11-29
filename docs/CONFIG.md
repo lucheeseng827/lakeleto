@@ -39,7 +39,7 @@ Available on every subcommand (clap `global = true`).
 | `info <path>` | `path` | — | Quick source info: path, format, engine, size (a table directory: the files under it), row count, column count. |
 | `engines` | — | — | List the engine backends compiled into this binary and their capabilities. |
 | `query <sql>` | `sql` | `--file <path>`, `--table <NAME=PATH>` (repeatable) | Run read-only SQL over one or more tables. Needs `--engine sql` (`--features sql`) or `--engine remote`. `--file` registers the source as table `t`; `--table name=path` registers a named table. Rejects non-`SELECT`/`WITH`/`EXPLAIN`. |
-| `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable) | Write a query's result, or a copy of one table, as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
+| `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable), or `--check-report <file>…` | Write a query's result, a copy of one table, or `check -o json` reports as rows ([Check reports as a table](#check-reports-as-a-table)), as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
 | `serve` | — | see [`serve` flags](#serve-flags) | Serve the HTTP/JSON API + embedded SPA. **Needs `--features serve`.** |
 | `open <path>` | `path` | `--addr`, `--default-scan`, `--token`, `--root` | Start the server and launch a browser tab deep-linked to `path` (`?path=`). **Needs `--features serve`.** |
 | `mcp` | — | see [`mcp` flags](#mcp-flags) | Serve the tables to an AI agent over the Model Context Protocol, on stdin and stdout: the read-only tools in [`mcp` tools](#mcp-tools). An MCP client starts it. **Needs `--features mcp`.** |
@@ -552,11 +552,13 @@ slowly, keeps its place for as long as its answer takes, unless `--stream-max-ti
 a most time**: there is no minimum rate, and by default no limit on a stream's total time, so 16
 such clients hold every place until they finish. With `--stream-max-time`, a stream still being
 delivered that long after its first write is cut as a stalled one is, its place given back and its
-response left unfinished, however steadily its client reads; an engine slow to produce batches is
-cut at its next batch. `open` and the desktop app set none. This is the SQL engine's way, which
-reads as it writes. An engine that answers whole (a database's, or a remote server's) has its
-whole answer in memory until it is delivered, so its stream keeps its place among the four until
-then, as any other query does.
+response left unfinished, however steadily its client reads. It is cut at its next write once its
+time is up, whichever write that is: a batch the engine is still computing is finished first (the
+limit cannot interrupt it), and a stream whose time runs out on its end-of-stream marker is cut
+there, so a client can have read every row and still be told the answer was cut. `open` and the
+desktop app set none. This is the SQL engine's way, which reads as it writes. An engine that
+answers whole (a database's, or a remote server's) has its whole answer in memory until it is
+delivered, so its stream keeps its place among the four until then, as any other query does.
 
 ### Read endpoints
 
@@ -1084,3 +1086,66 @@ rows only when it did. Two things answer it (protocol `1.7`):
 dagpane's `http` source asks a `HEAD` before each refresh and reads the export only when the
 `ETag` moved: a dashboard of `<mart>@latest` costs a `HEAD` per refresh while the mart stands
 still, and one read per promotion.
+
+### Check reports as a table
+
+`create-table --check-report` writes the reports `lakeleto check -o json` prints as a table: a
+row for each gate of each report. Kept as a [mart](#marts), it is the data-quality history of
+the tables checked, which a dashboard reads as it reads any mart:
+
+```bash
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+```
+
+| Column | Type | What it holds |
+|---|---|---|
+| `checked_at` | timestamp (ms, UTC) | when the check measured the table |
+| `table_name` | text | the table checked, as the report names it (never a database password) |
+| `table_format` | text | its format, as the report names it |
+| `engine` | text | the engine that counted its rows |
+| `check_status` | text | how the whole check ended: `pass`, `skipped`, `unknown` or `fail` |
+| `gate` | text | `schema`, `row-count`, `nulls`, `files`, `freshness` or `contract` |
+| `gate_status` | text | how this gate ended, in the same words |
+| `partial` | boolean | whether the gate judged only the rules it could (`--allow-unenforced`) |
+| `reason` | text | the gate's line saying why |
+| `details` | text, or null | a line for each thing the gate found; the contract gate's are its rules' counts |
+| `row_count` | integer | the rows the check counted |
+| `baseline_row_count` | integer, or null | the rows the baseline held, for a check that had one |
+| `baseline_at` | timestamp, or null | when that baseline was taken |
+| `updated_at` | timestamp, or null | when the table last changed, when its reader can tell |
+
+- **The reports are the record.** A version is made from every report given, in the order the
+  checks ran, whatever order they are named in. Keep the reports (they are small, and hold no
+  value the checked table holds) and make each version from all of them: one made from fewer
+  rows than `@latest` fails its row-count check and is not promoted, so a report left out does
+  not quietly drop out of the history.
+- **The columns never change.** They are the same whatever the reports hold, nullability
+  included, so every version has the columns of the one before it. A column a later Lakeleto
+  adds still promotes.
+- **Reports only.** A baseline (which `check --update` writes), a JUnit report, an empty file, a
+  report of a version this Lakeleto does not read (`version` 1 today) and one with no gates are
+  each refused by name before anything is written. So is the same check given twice: the same
+  table at the same millisecond.
+- **In place of the query.** `--check-report` takes one or more files, and takes the place of
+  `--sql`, `--sql-file`, `--table` and `--file`. The rest of `create-table` is unchanged: with
+  `--version` a mart and its checks, `--contract` included; without, a plain new table.
+- **Where it came from.** The provenance names each report by its path, as it names the tables
+  a query read: `"from": {"kind": "query", "tables": [{"name": "check_report", "path":
+  "reports/…json"}, …]}`.
+- **A check that could not run has no row.** It prints no report and exits 1 (the table missing,
+  a baseline that does not read), so its night leaves a gap in the history, and the pipeline's
+  own exit is what says so. Keep only a report that was printed.
+
+A nightly step that keeps the report of every check that ran, a failure included, and remakes
+the history from all of them:
+
+```bash
+report="reports/orders-$(date -u +%Y%m%dT%H%M%SZ).json"
+lakeleto check ./tables/orders.parquet --baseline orders.baseline.json --update -o json \
+  > "$report.tmp"
+checked=$?
+# A check that could not run printed no report: keep only one that did.
+if [ -s "$report.tmp" ]; then mv "$report.tmp" "$report"; else rm -f "$report.tmp"; fi
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+exit "$checked"
+```

@@ -375,6 +375,18 @@ pub enum Cmd {
         /// Shorthand for a single table registered as `t`.
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Write `check -o json` reports as the table: a row for each gate of each report, saying
+        /// what was checked, when, and how the gate ended. Takes one or more files (a shell glob
+        /// gives a directory of them), in place of `--sql`, `--table` and `--file`. With
+        /// `--version`, a mart of them: data-quality history, rebuilt from every report kept. See
+        /// CONFIG "Check reports as a table".
+        #[arg(
+            long = "check-report",
+            value_name = "FILE",
+            num_args = 1..,
+            conflicts_with_all = ["sql", "sql_file", "tables", "file"]
+        )]
+        check_reports: Vec<PathBuf>,
         /// Write the result as a new version of the mart `<name>` (1 or 2 parts), and promote it
         /// if it passes its checks against the version `<name>@latest` resolves to: no
         /// column removed or changed, no more than `--max-row-drop` percent of the rows gone, and,
@@ -421,7 +433,7 @@ pub enum Cmd {
         #[arg(
             long,
             value_name = "VERSION",
-            conflicts_with_all = ["version", "sql", "sql_file", "tables", "file"]
+            conflicts_with_all = ["version", "sql", "sql_file", "tables", "file", "check_reports"]
         )]
         withdraw: Option<String>,
     },
@@ -1123,6 +1135,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             sql_file,
             tables,
             file,
+            check_reports,
             version,
             max_row_drop,
             contract,
@@ -1192,20 +1205,31 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 })?),
                 None => None,
             };
-            let named = build_named_sources(cli, tables, file)?;
+            // Check reports are the table's rows, read and refused before anything is written.
+            let reports = match check_reports.as_slice() {
+                [] => None,
+                files => Some(crate::check_table::read(files)?),
+            };
+            let named = match reports {
+                Some(_) => Vec::new(),
+                None => build_named_sources(cli, tables, file)?,
+            };
             let sql = sql
                 .as_deref()
                 .or(from_file.as_deref())
                 .filter(|s| !s.trim().is_empty());
-            let from = Origin::Query {
-                sql: sql.map(str::to_string),
-                tables: named
-                    .iter()
-                    .map(|n| OriginTable {
-                        name: n.name.clone(),
-                        path: n.source.display(),
-                    })
-                    .collect(),
+            let from = match &reports {
+                Some(reports) => reports.origin(),
+                None => Origin::Query {
+                    sql: sql.map(str::to_string),
+                    tables: named
+                        .iter()
+                        .map(|n| OriginTable {
+                            name: n.name.clone(),
+                            path: n.source.display(),
+                        })
+                        .collect(),
+                },
             };
             match sql {
                 Some(_) if cli.engine == EngineChoice::Local => {
@@ -1218,7 +1242,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                             .to_string(),
                     });
                 }
-                None if named.len() != 1 => {
+                None if reports.is_none() && named.len() != 1 => {
                     return Err(EngineError::Other(
                         "without `--sql` a new table is a copy of one table — give exactly one, \
                          or the SQL that combines them"
@@ -1231,6 +1255,9 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             // Called again for each name a version tries, since a name taken by another writer is
             // never replaced.
             let rows = || -> Result<RowStream> {
+                if let Some(reports) = &reports {
+                    return Ok(reports.stream());
+                }
                 match sql {
                     // Streamed and uncapped, as `query` is: the rows go to disk as the engine
                     // produces them, so memory is one batch however big the table.
@@ -1356,10 +1383,9 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 store,
                 write_dir,
                 serve_lineage(cli)?,
-                crate::api::StreamLimits {
-                    stall: std::time::Duration::from_secs(*stream_stall),
-                    max_time: stream_max_time.map(std::time::Duration::from_secs),
-                },
+                crate::api::StreamLimits::default()
+                    .with_stall(std::time::Duration::from_secs(*stream_stall))
+                    .with_max_time(stream_max_time.map(std::time::Duration::from_secs)),
             )?;
         }
         #[cfg(feature = "serve")]
@@ -2690,6 +2716,60 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// `--check-report` takes one or more files in place of the tables a new table is made from,
+    /// and nothing else that says what its rows are. A file that is not a report is refused by its
+    /// name before anything is written.
+    #[cfg(feature = "parquet-out")]
+    #[test]
+    fn check_reports_take_the_place_of_the_tables_a_new_table_is_made_from() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["lakeleto", "create-table", "dq/checks", "--write-dir", "wd"];
+            argv.extend_from_slice(&["--check-report", "a.json", "b.json"]);
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(&argv)
+        };
+        let Cmd::CreateTable { check_reports, .. } = parse(&[]).unwrap().cmd else {
+            panic!("not create-table")
+        };
+        assert_eq!(
+            check_reports,
+            [PathBuf::from("a.json"), PathBuf::from("b.json")]
+        );
+        for clash in [
+            &["--sql", "SELECT 1"][..],
+            &["--sql-file", "q.sql"],
+            &["--table", "t=x.csv"],
+            &["--file", "x.csv"],
+            &["--withdraw", "v20261129T000000Z"],
+        ] {
+            let err = parse(clash).unwrap_err().to_string();
+            assert!(err.contains("cannot be used with"), "{clash:?}: {err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path().join("wd");
+        std::fs::create_dir(&wd).unwrap();
+        let baseline = dir.path().join("orders.baseline.json");
+        std::fs::write(&baseline, r#"{"version": 1, "taken_ms": 1}"#).unwrap();
+        let err = run(Cli::try_parse_from([
+            "lakeleto".as_ref(),
+            "create-table".as_ref(),
+            "dq/checks".as_ref(),
+            "--version".as_ref(),
+            "--write-dir".as_ref(),
+            wd.as_os_str(),
+            "--check-report".as_ref(),
+            baseline.as_os_str(),
+        ])
+        .unwrap())
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("orders.baseline.json") && err.contains("is a baseline"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&wd).unwrap().count(), 0);
     }
 
     /// `query` runs on the engine `--engine` chooses. `--engine local` has none, and refuses

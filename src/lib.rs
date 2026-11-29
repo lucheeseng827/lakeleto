@@ -28,6 +28,9 @@
 pub mod api;
 pub mod catalog;
 pub mod check;
+/// `check` reports as the rows of a table: `create-table --check-report`.
+#[cfg(feature = "parquet-out")]
+pub mod check_table;
 pub mod cli;
 pub mod confine;
 pub mod context;

@@ -1459,3 +1459,239 @@ mod server {
         );
     }
 }
+
+// ---- check reports as a mart: data-quality history ------------------------------------------
+
+#[cfg(feature = "parquet-out")]
+mod dq_history {
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    fn lakeleto(dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_lakeleto"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("lakeleto runs")
+    }
+
+    fn json(out: &Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    /// Tonight's `orders`: `rows` rows, written as Parquet at `wd/orders_<night>.parquet`.
+    fn orders(dir: &Path, night: u32, rows: usize) -> String {
+        let mut text = "id,amount\n".to_string();
+        for i in 0..rows {
+            text.push_str(&format!("{i},{}\n", i * 3));
+        }
+        let csv = format!("orders_{night}.csv");
+        std::fs::write(dir.join(&csv), text).unwrap();
+        let name = format!("orders_{night}");
+        let out = lakeleto(
+            dir,
+            &["create-table", &name, "--write-dir", "wd", "--file", &csv],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!("wd/{name}.parquet")
+    }
+
+    /// The night's check of `table` against the baseline, its report kept as `reports/<night>.json`
+    /// whatever the check found: a pipeline keeps the report of a check that failed, which is the
+    /// one worth keeping.
+    fn check(dir: &Path, night: u32, table: &str, extra: &[&str]) -> i32 {
+        let mut args = vec![
+            "check",
+            table,
+            "--baseline",
+            "orders.baseline.json",
+            "--update",
+            "--fast",
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        let out = lakeleto(dir, &args);
+        // The whole report, on stdout, on a pass and on a failure alike.
+        let report = json(&out);
+        assert_eq!(report["version"], 1, "{report}");
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        std::fs::write(dir.join(format!("reports/{night}.json")), &out.stdout).unwrap();
+        out.status.code().unwrap()
+    }
+
+    /// The DQ mart rebuilt from the reports named, as JSON, and its exit code.
+    fn record(dir: &Path, reports: &[&str]) -> (i32, serde_json::Value) {
+        let mut args = vec![
+            "create-table",
+            "dq/checks",
+            "--version",
+            "--write-dir",
+            "wd",
+        ];
+        args.push("--check-report");
+        args.extend_from_slice(reports);
+        args.extend_from_slice(&["-o", "json"]);
+        let out = lakeleto(dir, &args);
+        (out.status.code().unwrap(), json(&out))
+    }
+
+    fn latest(dir: &Path) -> Vec<serde_json::Value> {
+        let out = lakeleto(
+            dir,
+            &["head", "wd/dq/checks@latest", "-n", "1000", "-o", "json"],
+        );
+        json(&out).as_array().cloned().unwrap()
+    }
+
+    /// Two nights of checks become a mart whose `@latest` holds both: the first night's check has
+    /// no baseline and passes, the second finds rows gone and fails (exit 3), and its report is
+    /// kept and recorded all the same. A rebuild that left a night out would lose history, and is
+    /// not promoted.
+    #[test]
+    fn two_nights_of_checks_are_one_mart_that_holds_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join("wd")).unwrap();
+
+        // Night 1: the first check, with no baseline yet. It writes one.
+        let table = orders(d, 1, 10);
+        assert_eq!(check(d, 1, &table, &[]), 0);
+        let (code, first) = record(d, &["reports/1.json"]);
+        assert_eq!(
+            (code, first["state"].as_str()),
+            (0, Some("promoted")),
+            "{first}"
+        );
+        assert_eq!(
+            latest(d).len(),
+            5,
+            "a row for each of the check's five gates"
+        );
+
+        // Night 2: half the rows are gone, and the table may be at most a week old.
+        let table = orders(d, 2, 5);
+        assert_eq!(check(d, 2, &table, &["--max-age", "7d"]), 3);
+        let (code, second) = record(d, &["reports/1.json", "reports/2.json"]);
+        assert_eq!(
+            (code, second["state"].as_str()),
+            (0, Some("promoted")),
+            "{second}"
+        );
+        assert_eq!(second["baseline"], first["version"]);
+
+        let rows = latest(d);
+        assert_eq!(rows.len(), 10, "both nights' gates");
+        let night = |r: &serde_json::Value| r["table_name"].as_str().unwrap().to_string();
+        assert!(
+            night(&rows[0]).ends_with("orders_1.parquet"),
+            "{:?}",
+            rows[0]
+        );
+        assert!(
+            night(&rows[9]).ends_with("orders_2.parquet"),
+            "{:?}",
+            rows[9]
+        );
+        let gate = |n: usize| {
+            let r = &rows[n];
+            (
+                r["gate"].as_str().unwrap().to_string(),
+                r["gate_status"].as_str().unwrap().to_string(),
+                r["check_status"].as_str().unwrap().to_string(),
+            )
+        };
+        // The first night, skipped for want of a baseline; the second, its row drop a failure.
+        assert_eq!(
+            gate(1),
+            ("row-count".into(), "skipped".into(), "pass".into())
+        );
+        assert_eq!(gate(6), ("row-count".into(), "fail".into(), "fail".into()));
+        assert_eq!(rows[6]["row_count"], 5);
+        assert_eq!(rows[6]["baseline_row_count"], 10);
+        assert!(rows[1]["baseline_row_count"].is_null());
+        assert_eq!(gate(9).0, "freshness");
+
+        // Rebuilt from the second night alone, history would lose the first: not promoted, and
+        // `@latest` keeps both nights.
+        let (code, lost) = record(d, &["reports/2.json"]);
+        assert_eq!(
+            (code, lost["state"].as_str()),
+            (3, Some("unpromoted")),
+            "{lost}"
+        );
+        assert_eq!(latest(d).len(), 10);
+
+        // The provenance names each report the version was made from, the first night first.
+        let version = d.join(format!(
+            "wd/dq/checks/{}.parquet",
+            second["version"].as_str().unwrap()
+        ));
+        let provenance = lakeleto::table_out::read_provenance(&version)
+            .unwrap()
+            .unwrap();
+        let lakeleto::table_out::Origin::Query { sql, tables } = provenance.from else {
+            panic!("not a query origin: {:?}", provenance.from)
+        };
+        assert!(sql.is_none());
+        let named: Vec<_> = tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.path.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("check_report", "reports/1.json"),
+                ("check_report", "reports/2.json")
+            ]
+        );
+        assert_eq!(provenance.rows, 10);
+    }
+
+    /// Every column selects by its own name, unquoted, so a dashboard's SQL can name it.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn every_column_of_the_history_selects_unquoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join("wd")).unwrap();
+        let table = orders(d, 1, 3);
+        assert_eq!(check(d, 1, &table, &[]), 0);
+        assert_eq!(record(d, &["reports/1.json"]).0, 0);
+        let columns = "checked_at, table_name, table_format, engine, check_status, gate, \
+                       gate_status, partial, reason, details, row_count, baseline_row_count, \
+                       baseline_at, updated_at";
+        let sql = format!(
+            "SELECT {columns} FROM t WHERE gate_status = 'skipped' AND NOT partial ORDER BY gate"
+        );
+        let out = lakeleto(
+            d,
+            &["query", &sql, "--file", "wd/dq/checks@latest", "-o", "csv"],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines();
+        // Every column, by its name: JSON would leave the nulls out.
+        assert_eq!(
+            lines.next(),
+            Some(columns.replace(", ", ",").as_str()),
+            "{text}"
+        );
+        // A first check skips every gate: no baseline, and no `--max-age`.
+        assert_eq!(lines.count(), 5, "{text}");
+    }
+}

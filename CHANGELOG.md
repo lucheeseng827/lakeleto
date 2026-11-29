@@ -7,6 +7,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **A check report becomes a table: data-quality history as a mart.** `lakeleto create-table
+  <name> --check-report <file>…` writes the reports `check -o json` prints as a table, a row for
+  each gate of each report: when the check ran, the table, the gate, how it and the whole check
+  ended, its reason and details, the rows counted and the baseline's. With `--version` it is a
+  mart made from every report kept, so a version that lost a report fails its row-count check
+  and is not promoted. CONFIG's "Check reports as a table" has the columns and a nightly step.
+  - **The columns never change shape**, nullability included, whatever the reports hold, so one
+    version's are always the next one's.
+  - **Reports only:** a baseline, a JUnit report, an empty file, a report version this Lakeleto
+    does not read (`1` today), a report with no gates and the same check given twice are refused
+    by name before anything is written.
+  - **In place of the query:** it conflicts with `--sql`, `--sql-file`, `--table`, `--file` and
+    `--withdraw`. The provenance names each report by its path, as a `query` origin's tables
+    named `check_report`, so a Lakeleto that reads provenance today reads these too.
 - **Marts: a table refreshed by versions, read by `@latest` (protocol `1.5`).** `lakeleto
   create-table marts/revenue --version` writes the result as a new version,
   `marts/revenue/v<UTC timestamp>.parquet`, and promotes it if it passes its checks against the
@@ -146,7 +160,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     after its first write, however steadily its client reads, as a stalled one is cut: its place
     comes back and its response is left unfinished. Unset, as by default, a stream takes as long as
     its answer takes. `api::serve` takes both times as an `api::StreamLimits` in place of the stall
-    time alone.
+    time alone, built from `StreamLimits::default()` with `with_stall` and `with_max_time`.
 
 ### Changed
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no

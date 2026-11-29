@@ -625,6 +625,26 @@ table…** appears in two places:
 
 Either way the new table opens in a tab of its own.
 
+### Keep a history of checks: a data-quality mart
+
+`check` says whether a table is still what it was tonight. Its reports, kept, say how it has
+been: `create-table --check-report` makes them a table, a row for each gate of each check, and
+as a mart, the history a dashboard shows.
+
+```bash
+lakeleto check ./tables/orders.parquet --baseline checks/orders.json --update -o json \
+  > reports/orders-20261130.json
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+lakeleto query "SELECT checked_at, table_name, gate, reason FROM t WHERE gate_status = 'fail'" \
+  --file ./tables/dq/checks@latest
+```
+
+Keep every report, a failed check's above all: each version of `dq/checks` is made from all of
+them, and one made from fewer rows than the version before it is not promoted, so a report left
+out cannot drop out of the history unnoticed. A check that could not run (exit 1: the table
+missing, say) prints no report. CONFIG's "Check reports as a table" has the columns, and a
+nightly step that keeps only the reports that were printed.
+
 ### Chart an answer
 
 A SQL result, and a run's cached result, can be drawn instead of listed: press **Chart** above
