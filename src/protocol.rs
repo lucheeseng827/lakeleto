@@ -38,9 +38,15 @@
 //!   version, on every route that takes a path, and a mart's unpromoted version is refused with
 //!   `403`. And the [`MART_HEADER`] on `GET /v1/export` of a mart's version. A name ending in
 //!   `@latest` that is not a mart's is refused, where a server before read a file by that name.
+//! - `1.6` — `GET /v1/mart?path=&limit=`: a mart's versions, newest first, each with its state
+//!   (`promoted`, `withdrawn`, `unpromoted`) and the record that promoted it, the checks it passed
+//!   among them, and what `@latest` resolves to. And `format: "mart"` on a mart's directory in
+//!   `GET /v1/list`, which is read as no table: a client opens `<mart>@latest`, or a version by
+//!   its path, and lists the versions with `GET /v1/mart`. A client shows versions only when
+//!   `GET /v1/engines` lists the endpoint in `endpoints`.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.5";
+pub const PROTOCOL_VERSION: &str = "1.6";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -253,7 +259,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 5)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 6)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

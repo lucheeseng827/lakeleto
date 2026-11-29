@@ -602,7 +602,9 @@ pub struct DirEntry {
     pub path: String,
     /// `"dir"` or `"file"`.
     pub kind: &'static str,
-    /// Detected format for files (parquet/csv/json/iceberg), `None` for plain dirs.
+    /// Detected format for files (parquet/csv/json/iceberg) and table directories (iceberg,
+    /// delta), `mart` for a mart's directory (read as no table: its versions are listed by
+    /// `GET /v1/mart`), `None` for plain dirs.
     pub format: Option<String>,
     pub size: Option<u64>,
 }

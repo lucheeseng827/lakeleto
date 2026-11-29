@@ -606,7 +606,10 @@ lakeleto create-table marts/revenue --write-dir ./tables --withdraw v20261130T04
 
 A server reads it the same way: `/v1/export?path=./tables/marts/revenue@latest` is always the
 latest good version, and its `lakeleto-mart` header says which. A version that failed its checks
-is never served. CONFIG's "Marts" has the rest.
+is never served. In the browser (`lakeleto serve`), the mart shows in the file list with ◈:
+click it for its versions, newest first, with which is `@latest`, which failed or was withdrawn,
+and the checks each one passed. **Open @latest** opens what dashboards show, and **Diff** on a
+version compares it with the one it was checked against. CONFIG's "Marts" has the rest.
 
 In the browser, start the server with `lakeleto serve --write-dir ./tables`, and **Save as
 table…** appears in two places:

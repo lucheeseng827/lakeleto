@@ -563,7 +563,8 @@ until then, as any other query does.
 | `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
-| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). |
+| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. |
+| `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
 
 Every endpoint that reads a source also takes `json_path=` and `flatten=` (as the `--json-path` and
@@ -999,6 +1000,29 @@ tables/marts/revenue/
 - **`-o json`** prints the refresh: `mart`, `version`, `table` (as a new table's), `state`
   (`promoted` or `unpromoted`), `record`, `baseline`, `gates` (as `check -o json` writes them),
   `contract` (with `--contract`: its `id`, `version` and `model`) and `latest`.
+
+#### A mart's versions
+
+`GET /v1/mart?path=<a mart's directory>` lists the mart's versions, newest first: the newest
+`limit` (100 unless given; one under 1 is taken as 1, and one over 1,000 as 1,000) of `total`,
+and `latest`, what `@latest` resolves to
+(`null` with nothing promoted, or every promoted version withdrawn; the mart is still listed). Each
+version has its `path`, its `state` (`promoted`, `withdrawn`, or `unpromoted`: it failed its checks
+or is still being checked), its file's `bytes`, the `promotion` record that promoted it (its
+checks among them) and, when withdrawn, `withdrawn_at_ms` as its marker says. A refused refresh
+writes no record, so an unpromoted version's listing says nothing of why: the refresh's own report
+does. Every record is read, once, whatever `limit` is (where `@latest` reads only down to the
+first version not withdrawn), and a version's state is told from them as `@latest` tells it; a
+record that cannot be read is an error, never a version listed as unpromoted. Under `--root` the
+mart is confined as any path is. It reads no row, so it takes none of the four places a query
+takes. In `GET /v1/list`, a mart's directory has `format: "mart"`. Protocol `1.6`.
+
+The web app opens a mart from its file list on these versions: what `@latest` is, each version's
+state and checks (the newest 100, and up to 1,000 when asked for more), **Open** for `@latest` or
+a version (an unpromoted one is served by no one), and
+**Diff** for a promoted version against the version it was checked against, the form filled and
+nothing compared until **Compare** is pressed. It writes nothing: a version is withdrawn with
+`lakeleto create-table <mart> --withdraw <version>`.
 
 #### A mart's version on an export
 

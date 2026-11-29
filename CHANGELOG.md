@@ -35,8 +35,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     details, a contract by its id, version and model, and whether its pass was partial. A version
     promoted without `--contract` has no contract check, so its record says so. `-o json` names
     the contract too.
-  - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion, the web app
-    lists no versions, and Open in dagpane doesn't offer a mart.
+  - **A mart's versions in the web app (protocol `1.6`).** A mart in the file list opens on its
+    versions, newest first: which is `@latest`, which failed or was withdrawn, and the checks
+    each passed. It opens `@latest` or a version, and a promoted version's Diff against the one
+    it was checked against. `GET /v1/mart?path=&limit=` lists them, and `GET /v1/list` gives a
+    mart's directory `format: "mart"`. A mart with nothing promoted lists too, with no `latest`.
+  - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion, and Open
+    in dagpane doesn't offer a mart.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
   shape of its values: a `histogram` for a number, date or time, the ten most frequent
   `top_values` for text and booleans. The web app draws them beside each column's type in the

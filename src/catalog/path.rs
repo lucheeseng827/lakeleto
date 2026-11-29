@@ -137,11 +137,14 @@ impl Catalog for PathCatalog {
             }
             let meta = entry.metadata().ok();
             if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
-                // Same order as `load_table`, and for the same reason: a Delta table's data files
-                // are Parquet and it may also carry a `metadata/` dir, so checking `_delta_log`
-                // second would label a table in the browser as something the reader then opens as
-                // Delta.
-                let format = if path.join("_delta_log").is_dir() {
+                // A mart first: its directory is read as no table (`<mart>@latest` is), and a
+                // client lists its versions with `GET /v1/mart`. Then the same order as
+                // `load_table`, and for the same reason: a Delta table's data files are Parquet and
+                // it may also carry a `metadata/` dir, so checking `_delta_log` second would label
+                // a table in the browser as something the reader then opens as Delta.
+                let format = if path.join(crate::mart::MARKER).is_file() {
+                    Some("mart".to_string())
+                } else if path.join("_delta_log").is_dir() {
                     Some(Format::Delta.as_str().to_string())
                 } else if path.join("metadata").is_dir() {
                     Some(Format::Iceberg.as_str().to_string())

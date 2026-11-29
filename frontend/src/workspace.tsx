@@ -31,7 +31,8 @@ export type SubView = "Grid" | "Schema" | "Profile" | "Diff" | "SQL";
 
 export interface OpenTab {
   id: string;
-  kind: "data" | "result" | "compare" | "launcher";
+  /** `mart`: a mart's versions (`path` is its directory), never persisted. */
+  kind: "data" | "result" | "compare" | "launcher" | "mart";
   title: string;
   path: string;
   sub: SubView;
@@ -226,7 +227,7 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
               boxShadow: isOver ? "inset 2px 0 0 0 var(--accent)" : undefined,
               opacity: dragId === t.id ? 0.5 : 1,
               background: active ? "var(--bg)" : "transparent", color: active ? "var(--fg)" : "var(--muted)", fontSize: "var(--text-12)", maxWidth: 220 }}>
-            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.sub === "SQL" ? "λ" : "▦"}</span>
+            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.kind === "mart" ? "◈" : t.sub === "SQL" ? "λ" : "▦"}</span>
             <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>
             <span role="button" tabIndex={0} aria-label="close tab"
               onClick={(e) => { e.stopPropagation(); onClose(t.id); }}
@@ -437,15 +438,18 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, ee, dbConnectionLimit, onOpenInDagpane }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, ee, dbConnectionLimit, onOpenInDagpane }: {
   ws: Workspace | null;
-  listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null }[] } | null;
+  listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
   onOpenConnection: (c: WsConnection) => void; onOpenQuery: (q: WsSavedQuery) => void;
   onRunFolder: (folder: string) => void;
   /** Write a dagpane dashboard for a saved query; absent when the server cannot serve one. */
   onOpenInDagpane?: (q: WsSavedQuery) => void;
   onOpenFile: (p: string) => void; onOpenDir: (d: string) => void;
+  /** Open a mart's versions. Absent when the server lists none (before protocol 1.6, or offline):
+   *  a mart's directory is then a folder, as any other. */
+  onOpenMart?: (d: string) => void;
   ee?: boolean;   // Lakeleto Cloud edition — lifts the open-source DB-connection cap
   /** Simultaneous DB connections the server allows; `null` = unlimited, `undefined` = not reported. */
   dbConnectionLimit?: number | null;
@@ -557,10 +561,12 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
           {listing.parent != null && (
             <SideRow icon="↑" label=".. (up a folder)" onClick={() => onOpenDir(listing.parent!)} title={listing.parent} />
           )}
-          {listing.entries.map((e) => (
-            <SideRow key={e.path} icon={e.kind === "dir" ? "▸" : "▦"} label={e.name}
-              sub={e.kind === "dir" ? "folder — click to open" : undefined}
-              onClick={() => (e.kind === "dir" ? onOpenDir(e.path) : onOpenFile(e.path))} title={displayPath(e.path)} />
+          {listing.entries.map((e) => (e.kind === "dir" && e.format === "mart" && onOpenMart
+            ? <SideRow key={e.path} icon="◈" label={e.name} sub="mart — click for its versions"
+                onClick={() => onOpenMart(e.path)} title={displayPath(e.path)} />
+            : <SideRow key={e.path} icon={e.kind === "dir" ? "▸" : "▦"} label={e.name}
+                sub={e.kind === "dir" ? "folder — click to open" : undefined}
+                onClick={() => (e.kind === "dir" ? onOpenDir(e.path) : onOpenFile(e.path))} title={displayPath(e.path)} />
           ))}
           {listing.entries.length === 0 && listing.parent == null && <div style={hint}>Empty folder.</div>}
         </div>

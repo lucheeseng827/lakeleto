@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip } from "./components";
 import { TableView } from "./TableView";
+import { MartView } from "./mart";
 import { asChart, defaultChart, type SavedViz } from "./chartmath";
 import { dagpaneManifest, manifestFileName, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
@@ -166,6 +167,23 @@ export function App() {
     if (existing) { setActiveId(existing.id); if (opts.connId) patchTab(existing.id, { connId: opts.connId }); }
     else addTab(newDataTab(path, opts));
     loadListingFor(path);
+  };
+  // A mart's versions, in a tab of their own: one per mart, reused. Never persisted.
+  const openMart = (path: string) => {
+    setErr(null);
+    const existing = tabs.find((t) => t.kind === "mart" && t.path === path);
+    if (existing) { setActiveId(existing.id); return; }
+    addTab({ id: newTabId(), kind: "mart", title: basename(path) + " · versions", path, sub: "Grid", sort: null, filters: {}, sql: "", connId: null });
+  };
+  // `@latest` or a version, opened from a mart's tab: the sidebar stays where the mart is listed,
+  // rather than browsing into the mart's directory. With `diffWith`, on its Diff view, the form
+  // set to compare it with that version as the old side, and nothing compared until asked.
+  const openMartVersion = (path: string, title: string, diffWith?: string) => {
+    setErr(null);
+    const diff: Partial<OpenTab> = diffWith ? { sub: "Diff", diffWith, diffThisIsOld: false, diffOut: null, diffErr: null } : {};
+    const existing = tabs.find((t) => t.kind === "data" && t.path === path && !t.flatten && t.jsonPath === undefined);
+    if (existing) { setActiveId(existing.id); if (diffWith) patchTab(existing.id, diff); return; }
+    addTab({ ...newDataTab(path, { title }), ...diff });
   };
   // `+` opens a launcher tab (a start page), not an arbitrary source.
   const openLauncher = () => addTab(newLauncherTab());
@@ -368,11 +386,14 @@ export function App() {
       jsonPath: isJsonSource(resolve(c.path)) ? active.jsonPath : undefined,
     })) });
   };
+  // The open tab's source, for a query that names none: a mart's tab has a directory no query
+  // reads, and a launcher has none.
+  const activeSource = active && active.kind !== "mart" ? active.path : "";
   const runFolder = (folder: string) => {
     if (!ws) return;
     const jobs: RunJob[] = ws.saved_queries.filter((q) => q.folder === folder).map((q) => {
       const c = q.connection_id ? ws.connections.find((x) => x.id === q.connection_id) : null;
-      return { id: q.id, label: q.name, path: c?.path || active?.path || ws.connections[0]?.path || "", sql: q.sql, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined };
+      return { id: q.id, label: q.name, path: c?.path || activeSource || ws.connections[0]?.path || "", sql: q.sql, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined };
     }).filter((j) => j.path);
     if (!jobs.length) { setErr("No runnable queries in this folder — bind them to a connection."); return; }
     setRunner({ open: true, title: `Run folder: ${folder}`, sharedSql: null, jobs });
@@ -402,7 +423,7 @@ export function App() {
   };
   const openQuery = (q: WsSavedQuery) => {
     const c = q.connection_id && ws ? ws.connections.find((x) => x.id === q.connection_id) : null;
-    const path = c?.path || active?.path || ws?.connections[0]?.path;
+    const path = c?.path || activeSource || ws?.connections[0]?.path;
     if (!path) { setErr("This query has no source — open a source first."); return; }
     // A query saved with its chart reopens showing it; the chart is drawn once the query runs.
     const viz = q.viz as Partial<SavedViz> | null | undefined;
@@ -555,6 +576,9 @@ export function App() {
   // The Diff view needs the server to answer `GET /v1/diff`. A server that does not (an older
   // `lakeleto serve`, or one serving part of /v1) says so by leaving it out of its endpoints.
   const canDiff = conn.mode === "live" && !!conn.backend.diff && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/diff"));
+  // A mart's directory opens on its versions when the server lists them (protocol 1.6); before,
+  // it is a folder, as any other.
+  const martsOffered = conn.mode === "live" && !!conn.backend.mart && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/mart"));
   const engineName = conn.caps.engine.engine;
   const shellBar: CSSProperties = { display: "flex", gap: "var(--space-4)", alignItems: "center", padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", flex: "0 0 auto", flexWrap: "wrap" };
 
@@ -568,7 +592,9 @@ export function App() {
     { icon: "⤓", label: "Export workspace", run: exportWorkspace },
     ...(ws?.connections || []).map((c) => ({ icon: "▤", label: c.label, hint: displayPath(c.path), run: () => openConnection(c) })),
     ...(ws?.saved_queries || []).map((q) => ({ icon: "λ", label: (q.folder ? q.folder + "/" : "") + q.name, hint: q.sql.replace(/\s+/g, " "), run: () => openQuery(q) })),
-    ...(listing?.entries || []).map((e) => ({ icon: e.kind === "dir" ? "▸" : "▦", label: e.name, hint: displayPath(e.path), run: () => (e.kind === "dir" ? openDir(e.path) : openPath(e.path)) })),
+    ...(listing?.entries || []).map((e) => (e.kind === "dir" && e.format === "mart" && martsOffered
+      ? { icon: "◈", label: e.name, hint: displayPath(e.path) + " · mart", run: () => openMart(e.path) }
+      : { icon: e.kind === "dir" ? "▸" : "▦", label: e.name, hint: displayPath(e.path), run: () => (e.kind === "dir" ? openDir(e.path) : openPath(e.path)) })),
     ...tabs.map((t) => ({ icon: "▦", label: "Tab: " + t.title, hint: displayPath(t.path), run: () => setActiveId(t.id) })),
   ];
 
@@ -604,7 +630,7 @@ export function App() {
         {showSidebar && (
           <Sidebar ws={ws} listing={listing} mutate={mutate}
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
-            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} ee={conn?.caps?.ee === true}
+            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} ee={conn?.caps?.ee === true}
             dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined}
             onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined} />
         )}
@@ -615,7 +641,9 @@ export function App() {
               onOpenPath={(p) => launcherOpenPath(active.id, p)}
               onNewQuery={(c) => launcherNewQuery(active.id, c)}
               onBrowse={() => setPaletteOpen(true)} />
-          ) : active.kind === "compare" ? <CompareView tab={active} />
+          ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
+              onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)} />
+          : active.kind === "compare" ? <CompareView tab={active} />
             : active.kind === "result" ? <ResultView tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
                 onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined}
                 onPatch={(p) => patchTab(active.id, p)} />

@@ -1066,6 +1066,141 @@ mod server {
         }
     }
 
+    /// `GET /v1/mart` lists a mart's versions newest first, each with its state and the record
+    /// that promoted it, the newest `limit` of `total`; `/v1/list` says which directory is a mart,
+    /// and `/v1/engines` offers the endpoint. A mart with nothing to resolve lists too, with no
+    /// `latest`. A directory that is not a mart is a 400, one that is not there a 404.
+    #[tokio::test]
+    async fn the_versions_of_a_mart_are_listed_over_http() {
+        let (_d, wd) = write_dir();
+        let first = refresh(&wd, "marts/revenue", &batch(4, false));
+        let second = refresh(&wd, "marts/revenue", &batch(4, true));
+        // Three of four rows gone: refused.
+        let third = refresh(&wd, "marts/revenue", &batch(1, true));
+        assert_eq!(third.state, State::Unpromoted);
+        let dir = wd.path().join("marts/revenue");
+        let get = |uri: String| async move {
+            let (st, _, body) = call(app(None, None), "GET", &uri, None).await;
+            let json = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+            (st, body, json)
+        };
+
+        let (st, body, v) = get(format!("/v1/mart?path={}", q(&dir))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(v["latest"], second.version);
+        assert_eq!(v["total"], 3);
+        let listed: Vec<(String, String)> = v["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                (
+                    x["version"].as_str().unwrap().to_string(),
+                    x["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let pair = |v: &str, s: &str| (v.to_string(), s.to_string());
+        assert_eq!(
+            listed,
+            [
+                pair(&third.version, "unpromoted"),
+                pair(&second.version, "promoted"),
+                pair(&first.version, "promoted"),
+            ]
+        );
+        assert!(v["versions"][0].get("promotion").is_none(), "{body}");
+        let record = &v["versions"][1]["promotion"];
+        assert_eq!(record["record"], 2);
+        assert_eq!(record["baseline"], first.version);
+        let gates: Vec<&str> = record["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["gate"].as_str().unwrap())
+            .collect();
+        assert_eq!(gates, ["schema", "row-count"]);
+        assert_eq!(v["versions"][1]["path"], second.table.path);
+        assert!(v["versions"][1]["bytes"].as_u64().is_some_and(|b| b > 0));
+
+        let (st, _, v) = get(format!("/v1/mart?path={}&limit=1", q(&dir))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            (v["versions"].as_array().unwrap().len(), &v["total"]),
+            (1, &serde_json::json!(3))
+        );
+
+        let (st, body, v) = get(format!("/v1/list?dir={}", q(&wd.path().join("marts")))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let entry = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "revenue")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (&entry["kind"], &entry["format"]),
+            (&serde_json::json!("dir"), &serde_json::json!("mart"))
+        );
+
+        let (_, _, v) = get("/v1/engines".to_string()).await;
+        assert!(v["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().is_some_and(|e| e.starts_with("GET /v1/mart?"))));
+
+        // Every promoted version withdrawn: nothing to resolve, and still listed.
+        let m = Mart::at(&dir).unwrap();
+        m.withdraw(&first.version).unwrap();
+        m.withdraw(&second.version).unwrap();
+        let (st, body, v) = get(format!("/v1/mart?path={}", q(&dir))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(v["latest"].is_null(), "{body}");
+        assert_eq!(v["versions"][1]["state"], "withdrawn");
+        assert!(
+            v["versions"][1]["withdrawn_at_ms"].as_i64().is_some(),
+            "{body}"
+        );
+
+        let (st, body, _) = get(format!("/v1/mart?path={}", q(wd.path()))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("is not a mart"), "{body}");
+        let (st, _, _) = get(format!("/v1/mart?path={}", q(&wd.path().join("nope")))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Under `--root`, a mart inside it is listed, and one reached through a symlink to outside it
+    /// is refused as any read there is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_versions_of_a_mart_outside_the_root_are_not_listed() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "revenue", &batch(4, false));
+        let (st, _, body) = call(
+            app(Some(wd.path()), None),
+            "GET",
+            &format!("/v1/mart?path={}", q(&wd.path().join("revenue"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("revenue");
+        std::os::unix::fs::symlink(wd.path().join("revenue"), &link).unwrap();
+        let (st, _, body) = call(
+            app(Some(root.path()), None),
+            "GET",
+            &format!("/v1/mart?path={}", q(&link)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("outside the server root"), "{body}");
+    }
+
     #[tokio::test]
     async fn a_table_is_not_written_inside_a_mart_over_http() {
         let (_d, wd) = write_dir();

@@ -199,6 +199,7 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=",
     "GET /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
+    "GET /v1/mart?path=&limit=",
     "POST /v1/query",
     "GET|POST /v1/workspaces",
     "GET|PUT|DELETE /v1/workspaces/{id}",
@@ -600,6 +601,7 @@ fn routes(state: AppState) -> Router {
         .route("/v1/diff", get(diff))
         .route("/v1/export", get(export))
         .route("/v1/list", get(list))
+        .route("/v1/mart", get(mart))
         .route("/v1/query", post(query))
         // Workspaces (persistent Postman-style data plane).
         .route("/v1/workspaces", get(ws_list).post(ws_create))
@@ -2341,6 +2343,45 @@ async fn list(
         .await
         .map_err(|e| ApiError(EngineError::Other(format!("worker task failed: {e}"))))?
         .map_err(ApiError)?;
+    Ok(Json(listing))
+}
+
+/// How many of a mart's versions `GET /v1/mart` lists unless asked for more: the newest hundred.
+const MART_VERSIONS_DEFAULT: usize = 100;
+
+#[derive(Deserialize)]
+struct MartQuery {
+    path: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `GET /v1/mart?path=<a mart's directory>&limit=` — the mart's versions, newest first, each with
+/// where it stands and the record that promoted it, and what `@latest` resolves to; the newest
+/// `limit` (100 unless given, [`crate::mart::LISTED_AT_MOST`] at most), with how many there are in
+/// all. Under `--root` the mart is confined as any path is, symlinks resolved. It reads the mart's
+/// records and markers and its versions' sizes, never a row, so it takes no query's place.
+async fn mart(
+    State(st): State<AppState>,
+    Query(q): Query<MartQuery>,
+) -> Result<Json<crate::mart::Listing>, ApiError> {
+    confine_entry(&st.root, &q.path)?;
+    let limit = q.limit.unwrap_or(MART_VERSIONS_DEFAULT);
+    let dir = PathBuf::from(&q.path);
+    let listing = blocking(move || match crate::mart::Mart::at(&dir) {
+        Some(mart) => mart.listing(limit),
+        None if !dir.exists() => Err(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", dir.display()),
+        ))),
+        None => Err(EngineError::Other(format!(
+            "{} is not a mart: it has no `{}` marker, which `lakeleto create-table <mart> \
+             --version` writes",
+            dir.display(),
+            crate::mart::MARKER
+        ))),
+    })
+    .await?;
     Ok(Json(listing))
 }
 

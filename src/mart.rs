@@ -481,6 +481,101 @@ impl Mart {
     }
 }
 
+// ---- listing ---------------------------------------------------------------------------------
+
+impl Mart {
+    /// The mart's versions, newest first, [`LISTED_AT_MOST`] at most as `limit` asks, each with
+    /// where it stands and the record that promoted it, and what `@latest` resolves to.
+    ///
+    /// The records are read once, all of them: a version's state is told from them as
+    /// [`Mart::state`] tells it (a withdrawal first, then whether a record names it), and
+    /// `@latest` as [`Mart::latest`] does. A record that cannot be read is an error, as it is for
+    /// `@latest`: no version is listed as unpromoted for want of reading the record that
+    /// promoted it. A mart with nothing promoted lists its versions, with no `latest`.
+    pub fn listing(&self, limit: usize) -> Result<Listing> {
+        let versions = self.versions()?;
+        let records = self.promotions()?;
+        let latest = self.latest_of(&records)?;
+        let promoted: std::collections::HashMap<&str, &Promotion> =
+            records.iter().map(|r| (r.version.as_str(), r)).collect();
+        let mut listed = Vec::new();
+        for version in versions.iter().rev().take(limit.clamp(1, LISTED_AT_MOST)) {
+            let withdrawn = self.is_withdrawn(version)?;
+            let promotion = promoted.get(version.as_str()).map(|r| (*r).clone());
+            let state = if withdrawn {
+                State::Withdrawn
+            } else if promotion.is_some() {
+                State::Promoted
+            } else {
+                State::Unpromoted
+            };
+            let path = self.version_path(version);
+            listed.push(Listed {
+                version: version.clone(),
+                bytes: std::fs::metadata(&path).ok().map(|m| m.len()),
+                path: path.display().to_string(),
+                state,
+                promotion,
+                // When, as its marker says; one that does not say leaves it untold. Whether it is
+                // withdrawn is the marker's being there, as it is for every read.
+                withdrawn_at_ms: withdrawn.then(|| self.withdrawal_time(version)).flatten(),
+            });
+        }
+        Ok(Listing {
+            mart: self.dir.display().to_string(),
+            latest,
+            total: versions.len(),
+            versions: listed,
+        })
+    }
+
+    /// When `version` was withdrawn, as its marker says.
+    fn withdrawal_time(&self, version: &str) -> Option<i64> {
+        let text = std::fs::read_to_string(self.withdrawal_path(version)).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()?
+            .get("withdrawn_at_ms")?
+            .as_i64()
+    }
+}
+
+/// The most versions [`Mart::listing`] lists: a mart refreshed hourly for a month, and the newest
+/// of an older one's.
+pub const LISTED_AT_MOST: usize = 1_000;
+
+/// A mart's versions, as `GET /v1/mart` answers.
+#[derive(Debug, Clone, Serialize)]
+pub struct Listing {
+    /// The mart's directory.
+    pub mart: String,
+    /// The version `@latest` resolves to; absent before the first promotion, or when every
+    /// promoted version is withdrawn.
+    pub latest: Option<String>,
+    /// How many versions the mart holds. `versions` is the newest of them, as many as were asked.
+    pub total: usize,
+    pub versions: Vec<Listed>,
+}
+
+/// One version of a mart, as [`Mart::listing`] lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Listed {
+    /// `v<timestamp>`.
+    pub version: String,
+    /// Its file.
+    pub path: String,
+    /// `promoted`, `withdrawn`, or `unpromoted`: it failed its checks, or is still being checked.
+    pub state: State,
+    /// Its file's size, when it could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// The record that promoted it: against which version, when, and the checks it passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<Promotion>,
+    /// When it was withdrawn, when its marker says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at_ms: Option<i64>,
+}
+
 // ---- refreshing ------------------------------------------------------------------------------
 
 /// The mart `name` under `wd`, made one if it is not yet: `name` is one or two parts, since its
@@ -1080,6 +1175,91 @@ mod tests {
         );
         assert_eq!(m.latest().unwrap().as_deref(), Some(b.as_str()));
         assert_eq!(m.promotions().unwrap()[1].checks[0].gate, "approval");
+    }
+
+    /// The listing tells each version as `state` does and `@latest` as `latest` does, from one
+    /// read of the records: here after a withdrawal let a version older than a withdrawn one be
+    /// promoted after it. Newest first, `limit` of them, out of `total`.
+    #[test]
+    fn a_listing_tells_every_version_as_state_does() {
+        let (_d, m) = mart();
+        let (a, b, c, d) = (
+            version(&m, T),
+            version(&m, T + 10),
+            version(&m, T + 20),
+            version(&m, T + 30),
+        );
+        m.promote(&a, |_| Ok(pass())).unwrap(); // record 1
+        m.promote(&c, |_| Ok(pass())).unwrap(); // record 2
+        assert!(m.withdraw(&c).unwrap());
+        m.promote(&b, |_| Ok(pass())).unwrap(); // record 3, older than record 2's
+                                                // d is written and never promoted.
+        let listing = m.listing(100).unwrap();
+        assert_eq!(listing.latest, m.latest().unwrap());
+        assert_eq!(listing.latest.as_deref(), Some(b.as_str()));
+        let order: Vec<&str> = listing
+            .versions
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(order, [&d, &c, &b, &a]);
+        assert_eq!(listing.total, 4);
+        for v in &listing.versions {
+            assert_eq!(v.state, m.state(&v.version).unwrap(), "{}", v.version);
+            assert_eq!(v.path, m.version_path(&v.version).display().to_string());
+            assert_eq!(v.bytes, Some(4));
+        }
+        let record = |v: &str| {
+            listing
+                .versions
+                .iter()
+                .find(|l| l.version == v)
+                .and_then(|l| l.promotion.as_ref())
+                .map(|p| p.record)
+        };
+        assert_eq!(
+            (record(&a), record(&b), record(&c), record(&d)),
+            (Some(1), Some(3), Some(2), None)
+        );
+        let withdrawn = listing.versions.iter().find(|l| l.version == c).unwrap();
+        assert!(withdrawn.withdrawn_at_ms.is_some_and(|t| t > 0));
+        // The newest `limit`, of all of them.
+        let two = m.listing(2).unwrap();
+        let order: Vec<&str> = two.versions.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!((order, two.total), (vec![d.as_str(), c.as_str()], 4));
+    }
+
+    /// A mart with nothing promoted lists its versions, with no `latest`; a withdrawal marker
+    /// that does not say when is still a withdrawal; a record that cannot be read is an error that
+    /// names it, never a version listed as unpromoted.
+    #[test]
+    fn a_listing_of_a_mart_with_nothing_promoted_and_one_it_cannot_read() {
+        let (_d, m) = mart();
+        let a = version(&m, T);
+        version(&m, T + 10);
+        let listing = m.listing(100).unwrap();
+        assert_eq!(
+            (listing.latest.as_deref(), listing.versions.len()),
+            (None, 2)
+        );
+        assert!(listing
+            .versions
+            .iter()
+            .all(|v| v.state == State::Unpromoted && v.promotion.is_none()));
+
+        m.promote(&a, |_| Ok(pass())).unwrap();
+        std::fs::write(m.withdrawal_path(&a), b"not json").unwrap();
+        let listing = m.listing(100).unwrap();
+        let first = listing.versions.iter().find(|v| v.version == a).unwrap();
+        assert_eq!(
+            (first.state, first.withdrawn_at_ms),
+            (State::Withdrawn, None)
+        );
+        assert_eq!(listing.latest, None);
+
+        std::fs::write(m.dir().join(RECORDS).join("000002.json"), b"{ half").unwrap();
+        let err = m.listing(100).unwrap_err().to_string();
+        assert!(err.contains("000002.json"), "{err}");
     }
 
     /// A record that cannot be read leaves the latest version unknown, never an older one.
