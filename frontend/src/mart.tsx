@@ -1,8 +1,9 @@
 // MartView — a mart's versions (`GET /v1/mart`, protocol 1.6): newest first, where each stands, the
 // record that promoted it and the checks it passed. It reads, never writes: it opens `@latest` or a
 // version in a tab of its own, and a promoted version's Diff against the version it was checked
-// against, the form filled and nothing read until Compare is pressed. Withdrawing a version is the
-// command line's (`lakeleto create-table <mart> --withdraw <version>`).
+// against, the form filled and nothing read until Compare is pressed. Open in dagpane downloads a
+// dashboard that reads `@latest`, so it follows each promoted refresh with no new file. Withdrawing
+// a version is the command line's (`lakeleto create-table <mart> --withdraw <version>`).
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { displayPath, type Backend, type MartListing, type MartVersion } from "./api";
 import { Banner, Button, Chip } from "./components";
@@ -17,12 +18,15 @@ const tone = (label: string): "indigo" | "warn" | "neutral" =>
 /** A mart's name: the last part of its directory's path. */
 const martName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 
-export function MartView({ backend, tab, canDiff, onOpen, onDiff }: {
+export function MartView({ backend, tab, canDiff, onOpen, onDiff, onOpenInDagpane }: {
   backend: Backend; tab: OpenTab; canDiff: boolean;
   /** Open `path` (`@latest`, or a version's file) in a tab titled `title`. */
   onOpen: (path: string, title: string) => void;
   /** Open `path` on its Diff view, set to compare it with `baseline` as the old side. */
   onDiff: (path: string, title: string, baseline: string) => void;
+  /** Download a dagpane dashboard of the mart at `mart`, named `name`, that reads its `@latest`.
+   *  Absent when no dashboard could reach this server (a page reading files in the browser). */
+  onOpenInDagpane?: (mart: string, name: string) => void;
 }) {
   const [listing, setListing] = useState<MartListing | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -69,8 +73,22 @@ export function MartView({ backend, tab, canDiff, onOpen, onDiff }: {
               title="Open what @latest resolves to: the newest promoted version not withdrawn, read again on each request">
               Open @latest
             </Button>
+            {onOpenInDagpane && (
+              <Button size="sm" onClick={() => onOpenInDagpane(listing.mart, name)}
+                title="Download a dagpane dashboard that reads @latest: it moves to each version a refresh promotes, with no new file">
+                ◫ Open in dagpane
+              </Button>
+            )}
           </>
-          : <Chip tone="warn" title="Nothing is promoted, or every promoted version is withdrawn">@latest names no version</Chip>)}
+          : <>
+            <Chip tone="warn" title="Nothing is promoted, or every promoted version is withdrawn">@latest names no version</Chip>
+            {onOpenInDagpane && (
+              <Button size="sm" disabled
+                title="Nothing is promoted, so @latest names no version for a dashboard to read. Promote a refresh first">
+                ◫ Open in dagpane
+              </Button>
+            )}
+          </>)}
         <Button size="sm" onClick={load} disabled={busy}>{busy ? "Reading…" : "Refresh"}</Button>
       </div>
       {listing && listing.total > listing.versions.length && (() => {

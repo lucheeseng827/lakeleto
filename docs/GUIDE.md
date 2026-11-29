@@ -608,8 +608,9 @@ A server reads it the same way: `/v1/export?path=./tables/marts/revenue@latest` 
 latest good version, and its `lakeleto-mart` header says which. A version that failed its checks
 is never served. In the browser (`lakeleto serve`), the mart shows in the file list with ◈:
 click it for its versions, newest first, with which is `@latest`, which failed or was withdrawn,
-and the checks each one passed. **Open @latest** opens what dashboards show, and **Diff** on a
-version compares it with the one it was checked against. CONFIG's "Marts" has the rest.
+and the checks each one passed. **Open @latest** opens what dashboards show, **Diff** on a
+version compares it with the one it was checked against, and **◫ Open in dagpane** downloads a
+dashboard of `@latest` ([below](#open-a-mart-in-dagpane)). CONFIG's "Marts" has the rest.
 
 In the browser, start the server with `lakeleto serve --write-dir ./tables`, and **Save as
 table…** appears in two places:
@@ -679,6 +680,30 @@ dagpane run revenue-by-city.dagpane.toml      # serves the dashboard at http://1
   `https`.
 - **dagpane reads URLs only when built with `--features http`.**
 - **Whole or refused.** A result past 1,000,000 rows is refused, never cut: aggregate in the SQL.
+
+### Open a mart in dagpane
+
+A [mart](#refresh-a-table-every-day-a-mart) is already the answer a dashboard reads. On its tab,
+**◫ Open in dagpane** downloads `<mart>.dagpane.toml`, a dashboard of the mart's `@latest`:
+
+```bash
+dagpane check revenue.dagpane.toml    # reads the mart once and says what is wrong
+dagpane run revenue.dagpane.toml      # serves the dashboard at http://127.0.0.1:8787
+```
+
+- **It follows `@latest`.** The dashboard reads `/v1/export?path=<mart>@latest`, which the server
+  resolves on each read, every 5 minutes while someone is viewing it. A refresh that is promoted
+  reaches the dashboard with no new file; one that fails its checks leaves it on the last good
+  version. To show one version for good, as a pack does, put the version's file in the URL in
+  place of `@latest`.
+- **Nothing promoted, nothing offered.** While `@latest` names no version the button is off.
+- **A table, to start.** A mart has no chart of its own, so the pane is the mart as a table; the
+  file says how to make it a bar or a line.
+- **Whole or refused.** An export holds at most 1,000,000 rows and says nothing when a table has
+  more, so the dashboard's source takes one row fewer (`max_rows = 999999`): dagpane refuses an
+  export that may have been cut rather than show part of the mart as all of it. A mart is meant
+  to be aggregated well under that.
+- **A token is named, never written**, and dagpane needs `--features http`, as for a saved query.
 
 ---
 

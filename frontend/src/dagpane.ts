@@ -1,13 +1,16 @@
 // dagpane — a dagpane dashboard manifest for a saved query and its chart (0.6, ADR-0003 item d,
-// "Open in dagpane"). Lakeleto answers one question at a time; a dashboard keeps answering it.
-// The manifest reads the query's live result from Lakeleto's saved-query export, so each refresh
-// runs the query again and an edit to the saved query reaches the dashboard without a new file.
+// "Open in dagpane"), or for a mart. Lakeleto answers one question at a time; a dashboard keeps
+// answering it. A saved query's manifest reads its live result from Lakeleto's saved-query
+// export, so each refresh runs the query again and an edit to the saved query reaches the
+// dashboard without a new file. A mart's reads its `@latest` from `/v1/export`, so each promoted
+// refresh of the mart reaches the dashboard the same way (D1, M3).
 //
 // Plain text out, no dependency and no React (chartmath.ts has none either): test/dagpane.test.ts runs it under Node, and its
-// output is held to a fixture that `dagpane check` reads against a live server.
+// output is held to fixtures that `dagpane check` reads against a live server.
 import type { Column } from "./api";
 // The extension is written out so Node, which runs the tests without a bundler, finds the file.
 import { chartFits, scaleOf, type ChartSpec } from "./chartmath.ts";
+import { latestPath } from "./marts.ts";
 
 /** What a manifest is made from. */
 export interface DagpaneInput {
@@ -52,15 +55,18 @@ export function tomlString(s: string): string {
  *  no other control character in one. */
 const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
 
-/** The manifest's file name: the query's name as letters, digits, `-` and `_`. */
-export function manifestFileName(name: string): string {
+/** The manifest's file name: the query's or the mart's name as letters, digits, `-` and `_`. */
+export function manifestFileName(name: string, fallback = "lakeleto-query"): string {
   const stem = name.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
-  return (stem || "lakeleto-query") + ".dagpane.toml";
+  return (stem || fallback) + ".dagpane.toml";
 }
+
+/** Where Lakeleto answers, without a trailing slash. */
+const trimBase = (base: string) => base.replace(/\/+$/, "");
 
 /** The saved query's export URL, which the manifest reads: Parquet, so the columns keep types. */
 export function exportUrl(i: Pick<DagpaneInput, "base" | "workspaceId" | "queryId">): string {
-  return `${i.base.replace(/\/+$/, "")}/v1/workspaces/${encodeURIComponent(i.workspaceId)}/queries/${encodeURIComponent(i.queryId)}/export?fmt=parquet`;
+  return `${trimBase(i.base)}/v1/workspaces/${encodeURIComponent(i.workspaceId)}/queries/${encodeURIComponent(i.queryId)}/export?fmt=parquet`;
 }
 
 /** The pane that draws the result, the step it needs first, and why it is not the saved chart
@@ -108,14 +114,7 @@ export function dagpaneManifest(i: DagpaneInput): string {
     "#",
     "# dagpane needs the `http` feature to read a URL (cargo build --features http).",
   ];
-  if (i.token) {
-    lines.push(
-      "#",
-      `# This Lakeleto wants a token: set ${TOKEN_ENV} to it before either command. dagpane sends`,
-      "# it in an Authorization header; it is never written here. Over a network, dagpane sends a",
-      "# token only over https.",
-    );
-  }
+  if (i.token) lines.push(...tokenLines());
   if (note) lines.push("#", ...wrapComment(note));
   lines.push(
     "",
@@ -142,6 +141,95 @@ export function dagpaneManifest(i: DagpaneInput): string {
     "",
   );
   return lines.join("\n");
+}
+
+/** What a mart's manifest is made from. */
+export interface MartDagpaneInput {
+  /** Where Lakeleto answers, as this page reaches it. */
+  base: string;
+  /** The mart's directory, as the server names it (`GET /v1/mart`'s `mart`). */
+  mart: string;
+  /** The mart's name: the dashboard's title and its pane's. */
+  name: string;
+  /** Whether the server wants a bearer token: then the manifest names `LAKELETO_TOKEN`. */
+  token: boolean;
+  /** The most rows this server's `/v1/export` holds (`limits.max_export_rows`). */
+  exportRows: number;
+}
+
+/** The URL a mart's dashboard reads: `<mart>@latest`, resolved by the server on each request,
+ *  exported as Parquet so the columns keep their types. */
+export function martExportUrl(i: Pick<MartDagpaneInput, "base" | "mart">): string {
+  return `${trimBase(i.base)}/v1/export?fmt=parquet&path=${encodeURIComponent(latestPath(i.mart))}`;
+}
+
+/** The most rows the mart's source takes: one under the most an export holds. An export of that
+ *  many may be the first rows of a larger mart, since `/v1/export` stops there without saying,
+ *  so dagpane refuses it rather than show part of the mart as the whole of it. */
+export const martMaxRows = (exportRows: number): number => Math.max(1, exportRows - 1);
+
+/** A dagpane manifest for a mart: one source, the mart's `@latest`, read again on each refresh,
+ *  so a promoted refresh reaches the dashboard with no new file; one cell; one table pane, since a
+ *  mart has no chart of its own. */
+export function martDagpaneManifest(i: MartDagpaneInput): string {
+  const file = manifestFileName(i.name, "lakeleto-mart");
+  const maxRows = martMaxRows(i.exportRows);
+  const lines: string[] = [
+    `# A dagpane dashboard of the Lakeleto mart "${oneLine(i.name)}", written by Lakeleto.`,
+    "#",
+    "# It reads the mart's @latest: the newest version that passed its checks and is not",
+    `# withdrawn, which Lakeleto resolves again on each read, every ${REFRESH_SECS / 60} minutes while someone is`,
+    "# viewing it (refresh_secs). A refresh that is promoted reaches the dashboard with no new",
+    "# file; one that fails its checks leaves it on the last good version. Lakeleto must be running.",
+    "#",
+    "# To show one version for good, as a pack does, name it in the url in place of @latest:",
+    "# <mart>/v<UTC timestamp>.parquet.",
+    "#",
+    `# max_rows is one under the ${i.exportRows.toLocaleString("en-US")} rows this Lakeleto exports at most. An export`,
+    "# that holds that many may be the first rows of a larger mart, so dagpane refuses it rather",
+    "# than show part of the mart as the whole of it.",
+    "#",
+    "# The pane is the mart as a table. To chart it, write bar = { label_column = \"...\",",
+    "# value_column = \"...\" } or line = { x_column = \"...\", y_column = \"...\" } in its place.",
+    "#",
+    `#   dagpane check ${file}    reads the mart once and says what is wrong`,
+    `#   dagpane run ${file}      serves the dashboard at http://127.0.0.1:8787`,
+    "#",
+    "# dagpane needs the `http` feature to read a URL (cargo build --features http).",
+  ];
+  if (i.token) lines.push(...tokenLines());
+  lines.push(
+    "",
+    "[app]",
+    `title = ${tomlString(i.name)}`,
+    `subtitle = ${tomlString("Lakeleto mart, @latest")}`,
+    "",
+    "[[source]]",
+    'name = "mart"',
+    `http = { url = ${tomlString(martExportUrl(i))}, format = "parquet", max_rows = ${maxRows}${i.token ? `, bearer_env = ${tomlString(TOKEN_ENV)}` : ""} }`,
+    `refresh_secs = ${REFRESH_SECS}`,
+    "",
+    "[[cell]]",
+    'name = "latest"',
+    'from = "mart"',
+    "",
+    "[[pane]]",
+    'cell = "latest"',
+    `title = ${tomlString(i.name)}`,
+    `table = { max_rows = ${TABLE_ROWS} }`,
+    "",
+  );
+  return lines.join("\n");
+}
+
+/** What a manifest says of the token when the server wants one. */
+function tokenLines(): string[] {
+  return [
+    "#",
+    `# This Lakeleto wants a token: set ${TOKEN_ENV} to it before either command. dagpane sends`,
+    "# it in an Authorization header; it is never written here. Over a network, dagpane sends a",
+    "# token only over https.",
+  ];
 }
 
 /** `text` as `# ` comment lines of at most about 96 characters. */

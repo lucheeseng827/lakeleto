@@ -1021,8 +1021,14 @@ The web app opens a mart from its file list on these versions: what `@latest` is
 state and checks (the newest 100, and up to 1,000 when asked for more), **Open** for `@latest` or
 a version (an unpromoted one is served by no one), and
 **Diff** for a promoted version against the version it was checked against, the form filled and
-nothing compared until **Compare** is pressed. It writes nothing: a version is withdrawn with
-`lakeleto create-table <mart> --withdraw <version>`.
+nothing compared until **Compare** is pressed. **Open in dagpane** downloads a dagpane manifest
+that reads `/v1/export?fmt=parquet&path=<mart>@latest`, so the dashboard follows each promoted
+refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows`: an export
+stops at that many rows without saying so, and dagpane refuses one that may have been cut. A
+server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
+right. It is offered only while `@latest` names a version, and reads nothing else to write the
+file. The tab writes
+nothing: a version is withdrawn with `lakeleto create-table <mart> --withdraw <version>`.
 
 #### A mart's version on an export
 

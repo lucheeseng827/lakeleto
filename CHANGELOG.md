@@ -40,8 +40,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     each passed. It opens `@latest` or a version, and a promoted version's Diff against the one
     it was checked against. `GET /v1/mart?path=&limit=` lists them, and `GET /v1/list` gives a
     mart's directory `format: "mart"`. A mart with nothing promoted lists too, with no `latest`.
-  - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion, and Open
-    in dagpane doesn't offer a mart.
+  - **Open a mart in dagpane.** A mart's tab downloads `<mart>.dagpane.toml`, a dashboard that
+    reads `<mart>@latest` through `/v1/export`, so each promoted refresh reaches it with no new
+    file and a failed one leaves it on the last good version. Its source takes one row under
+    the export's most (`max_rows = 999999`), so an export that may have been cut is refused,
+    not shown as the whole mart. Offered while `@latest` names a version.
+  - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
   shape of its values: a `histogram` for a number, date or time, the ten most frequent
   `top_values` for text and booleans. The web app draws them beside each column's type in the

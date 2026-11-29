@@ -10,7 +10,7 @@ import { Banner, Button, Chip } from "./components";
 import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { asChart, defaultChart, type SavedViz } from "./chartmath";
-import { dagpaneManifest, manifestFileName, TOKEN_ENV } from "./dagpane";
+import { dagpaneManifest, manifestFileName, martDagpaneManifest, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 
@@ -78,6 +78,21 @@ const initialToken = (() => {
   }
   return token;
 })();
+/** Where this page reaches Lakeleto, without any query or fragment `?api=` carried (a token): the
+ *  base a dagpane manifest reads from. */
+const serverBase = () => {
+  const api = apiParam ? new URL(apiParam, location.href) : null;
+  return api ? api.origin + api.pathname.replace(/\/+$/, "") : location.origin;
+};
+/** Hand `text` to the browser as a download named `file`. */
+const downloadToml = (file: string, text: string) => {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
+  const a = document.createElement("a"); a.href = url; a.download = file; a.click(); URL.revokeObjectURL(url);
+};
+/** What a manifest's download notice says to do next. */
+const dagpaneNext = (file: string, token: boolean) =>
+  (token ? `Set ${TOKEN_ENV} to this server's token, then run ` : "Run ")
+  + `dagpane run ${file} (a dagpane built with --features http) and open http://127.0.0.1:8787. Lakeleto must be running for it to read.`;
 const dirOf = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i > 0 ? p.slice(0, i) : "/data/warehouse"; };
 
 interface RunnerCfg { open: boolean; title: string; sharedSql: string | null; jobs: RunJob[]; }
@@ -490,19 +505,29 @@ export function App() {
       // A query saved in chart mode with no chart of its own shows the first chart that fits.
       const viz = q.viz as Partial<SavedViz> | null | undefined;
       const chart = asChart(viz?.chart) ?? (viz?.view === "chart" ? defaultChart(res.columns) : null);
-      // Where this page reaches Lakeleto, without any query or fragment `?api=` carried (a token).
-      const api = apiParam ? new URL(apiParam, location.href) : null;
-      const base = api ? api.origin + api.pathname.replace(/\/+$/, "") : location.origin;
       const token = !!initialToken;
       const file = manifestFileName(q.name);
-      const text = dagpaneManifest({ base, workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token });
-      const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
-      const a = document.createElement("a"); a.href = url; a.download = file; a.click(); URL.revokeObjectURL(url);
+      downloadToml(file, dagpaneManifest({ base: serverBase(), workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token }));
       setErr(null);
-      setNotice(`Downloaded ${file}: a dagpane dashboard that reads "${q.name}" from this server each time it refreshes.\n`
-        + (token ? `Set ${TOKEN_ENV} to this server's token, then run ` : "Run ")
-        + `dagpane run ${file} (a dagpane built with --features http) and open http://127.0.0.1:8787. Lakeleto must be running for it to read.`);
+      setNotice(`Downloaded ${file}: a dagpane dashboard that reads "${q.name}" from this server each time it refreshes.\n` + dagpaneNext(file, token));
     } catch (e) { setErr("Open in dagpane failed: " + (e as Error).message); }
+  };
+  // ---- "Open in dagpane" from a mart: a dashboard that follows its @latest (D1, M3) ----
+  // Nothing to read first: the manifest names the mart, and the server resolves @latest on each
+  // read. Its source takes one row under the most an export holds, so a cut-off export is refused;
+  // a server that does not say how many that is gets no manifest, since no bound could be right.
+  const openMartInDagpane = (mart: string, name: string) => {
+    const token = !!initialToken;
+    const exportRows = conn?.caps?.limits?.max_export_rows;
+    if (!exportRows) {
+      setNotice(null);
+      setErr("Open in dagpane needs to know the most rows this server exports, and it does not say (no limits.max_export_rows in /v1/engines), so a dashboard could not tell an export cut at that many from the whole mart.");
+      return;
+    }
+    const file = manifestFileName(name, "lakeleto-mart");
+    downloadToml(file, martDagpaneManifest({ base: serverBase(), mart, name, token, exportRows }));
+    setErr(null);
+    setNotice(`Downloaded ${file}: a dagpane dashboard of ${name}@latest, which moves to each version a refresh promotes and stays on the last good one when a refresh fails its checks.\n` + dagpaneNext(file, token));
   };
 
   const exportWorkspace = async () => {
@@ -642,7 +667,8 @@ export function App() {
               onNewQuery={(c) => launcherNewQuery(active.id, c)}
               onBrowse={() => setPaletteOpen(true)} />
           ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
-              onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)} />
+              onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)}
+              onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />
           : active.kind === "compare" ? <CompareView tab={active} />
             : active.kind === "result" ? <ResultView tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
                 onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined}
