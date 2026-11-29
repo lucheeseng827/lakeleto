@@ -11,10 +11,10 @@ no account or server.
 > The prebuilt release binary already includes every optional engine (`serve`,
 > `sql`, `iceberg`, `object-store`, `catalog`, `delta`, the `sqlite`/`postgres`/`mysql`
 > database connectors, and `remote`, a client for another Lakeleto server) on top of the
-> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`) and the zstd,
-> bzip2, xz and Brotli decoders (`compression`), so the commands below are just `lakeleto …` — no
-> `--features` flag needed. If you build from source, add
-> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression`.
+> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), data contracts
+> (`contracts`, from 0.6) and the zstd, bzip2, xz and Brotli decoders (`compression`), so the commands below
+> are just `lakeleto …` — no `--features` flag needed. If you build from source, add
+> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts`.
 
 ---
 
@@ -420,7 +420,7 @@ That is an estimate on the high side — 2 million 36-character ids take some 24
 rest of the table is checked for every rule but uniqueness, duplicates already found still count,
 and the gate says from which data row `unique` stopped: it is **unknown** (exit `1`), not a pass,
 unless `--allow-unenforced` accepts it as partial. It needs the `contracts` feature, which builds
-the SQL engine with it; the release binaries do not have it yet. A database table's contract is
+the SQL engine with it; the release binaries have it from 0.6. A database table's contract is
 refused for now.
 
 ### Into your lineage graph (`--openlineage`)
@@ -593,10 +593,12 @@ The first run writes `./tables/marts/revenue/v<UTC timestamp>.parquet` and promo
 after that checks its version against the one before: no column removed or changed, and no more
 than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). With `--contract
 orders.yaml`, every row is also held to that data contract, as `lakeleto check --contract` holds a
-table (in builds with the `contracts` feature). A version that passes moves `@latest`; one that
-fails stays where it is, unpromoted, the command exits `3`, and dashboards keep showing the last
-good one. Each promotion leaves a record in `./tables/marts/revenue/promoted/`, saying which
-version it promoted, against which, and the checks it passed, the contract among them by name.
+table (the release binaries have the `contracts` feature this needs from 0.6). A version that
+passes moves
+`@latest`; one that fails stays where it is, unpromoted, the command exits `3`, and dashboards
+keep showing the last good one. Each promotion leaves a record in
+`./tables/marts/revenue/promoted/`, saying which version it promoted, against which, and the
+checks it passed, the contract among them by name.
 
 ```bash
 lakeleto head ./tables/marts/revenue@latest

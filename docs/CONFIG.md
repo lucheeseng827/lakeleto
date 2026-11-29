@@ -347,8 +347,8 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 | `duckdb` | *(inert — no code)* | Nothing, and nothing is planned: the `sql` (DataFusion) engine covers what a DuckDB backend would. A no-op feature. |
 
 The release binaries and the published image are built with
-`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression`, and
-the Windows and macOS installers add `desktop`. The container image the
+`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts`
+(`contracts` from 0.6), and the Windows and macOS installers add `desktop`. The container image the
 [`Dockerfile`](../Dockerfile) builds from source has
 `--features serve,sql,iceberg,object-store,catalog,mcp,compression`.
 
@@ -946,7 +946,7 @@ tables/marts/revenue/
   that does not read, names no such model, or has rules this checker cannot enforce without
   `--allow-unenforced`, and a refresh with no SQL engine to read the rows (`--engine local`), are
   refused before anything is written, and so is `--contract` in a build without the `contracts`
-  feature, which the release binaries don't have. A refresh without `--contract` checks no
+  feature (the release binaries have it from 0.6). A refresh without `--contract` checks no
   contract, whatever the one before it checked. `check`'s nulls, files and freshness gates are
   not part of promotion.
 - **A promotion record** keeps what was promoted, when, by which Lakeleto, and the checks it

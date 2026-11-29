@@ -164,6 +164,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     time alone, built from `StreamLimits::default()` with `with_stall` and `with_max_time`.
 
 ### Changed
+- **Data contracts are in the release binaries.** `contracts` joins the release feature set, so
+  `check --contract` and a mart's `--contract` gate (`create-table --version --contract`) work in
+  the binaries, installers and image a release publishes, with no build from source. Only the
+  CLI reads a contract file; no `serve`, MCP or Flight route takes one. Covenant 0.2.1 parses
+  it with `serde_yaml` (deprecated) and `unsafe-libyaml` until its next release.
 - **The web app names things where they show, not in a browser pop-up.** **＋ New** makes a
   workspace at once, under the first name no other has ("Workspace", "Workspace 2", …), with the
   name in the header ready to type over. **Rename** edits the name there too, and so does a
@@ -181,6 +186,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `lakeleto-mart` header.
 
 ### Fixed
+- **A DuckLake catalog's refusal no longer names a version.** It said the type "arrives in
+  Lakeleto 0.5.0", and 0.5.0 shipped without it. It now says `ducklake` is not read yet, and that
+  this release reads `rest` catalogs.
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and
   `POST /v1/tables` refused one: `a batch of the result does not have the result's columns`. When
   the literal changed a column's type (`SELECT id FROM t UNION ALL SELECT 2.5`), `query --out`

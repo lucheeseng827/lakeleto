@@ -121,8 +121,7 @@ impl CatalogConfig {
             "rest" => {}
             "ducklake" => {
                 return Err(invalid(
-                    "type `ducklake` arrives in Lakeleto 0.5.0; this release reads `rest` catalogs"
-                        .into(),
+                    "type `ducklake` is not read yet; this release reads `rest` catalogs".into(),
                 ))
             }
             other => {
@@ -588,7 +587,10 @@ mod tests {
         for (catalog, says) in [
             (CatalogConfig::new("prod").unwrap(), "no `uri`"),
             (base().with("type", "glue"), "unknown type `glue`"),
-            (base().with("type", "ducklake"), "0.5.0"),
+            (
+                base().with("type", "ducklake"),
+                "`ducklake` is not read yet",
+            ),
             (base().with("uri", "not a url"), "is not a URL"),
             (base().with("uri", "ftp://c.example.com"), "is `ftp`"),
             (
