@@ -1303,8 +1303,14 @@ mod tests {
         let secret = outside.path().join("payroll.parquet");
         std::fs::write(&secret, vec![0u8; 12_345]).unwrap();
         std::os::unix::fs::symlink(&secret, m.version_path(&linked)).unwrap();
+        // And a directory named like a version: listed by its name, as any entry is, and with no
+        // size, which for a directory would be its entry's.
+        let dir_named = version_name(T + 20);
+        std::fs::create_dir(m.version_path(&dir_named)).unwrap();
 
         let listing = m.listing(100).unwrap();
+        // A symlinked version is still a version, and listed: versions are listed by name, and
+        // every read confines whatever one resolves to. Only its size is withheld.
         let bytes = |v: &str| {
             listing
                 .versions
@@ -1319,6 +1325,7 @@ mod tests {
             None,
             "a symlinked version reported the size of the file outside the mart"
         );
+        assert_eq!(bytes(&dir_named), None, "a directory reported a size");
         // And the wire leaves it out, rather than saying a number.
         let json = serde_json::to_value(&listing).unwrap();
         let entry = json["versions"]

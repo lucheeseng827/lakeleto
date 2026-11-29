@@ -61,6 +61,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
+| `--stream-stall <SECONDS>` | `LAKELETO_STREAM_STALL` | `60` | How long a streamed query waits for a client that stays connected and reads none of it, before the stream is cut and its place given back: 1 to 3600. There is no "never": a stalled reader holds one of the 16 stream places until it is up. See [the query limits](#serve-httpjson-endpoints). |
 
 `open` takes the same `--addr`/`--default-scan`/`--token`/`--root` flags as `serve`
 (no workspace-remote flags).
@@ -536,18 +537,21 @@ first batch, which is where a sort or an aggregate does its work. Then it is del
 its client reads, and a client that stops reading stops it without holding up anyone else's query.
 At most 16 streams are delivered at once, each holding a thread and whatever its plan keeps in
 memory (a sort's sorted rows); a 17th is refused at once with `503` and `Retry-After: 5`, before
-it takes one of the four places. **A client that stays connected and reads none of its stream
-for 60 seconds has it cut**: the read stops, its place comes back, and its response is cut off
-rather than finished, so what it read never passes for the whole answer (the connection closes
-without the last chunk, and the Arrow stream has no end-of-stream marker). The 60 seconds are
-timed per write of at most 64 KiB, so a client that keeps reading steadily, however slowly, is
-not cut, however long its answer takes. So 16 clients that stop reading refuse every other
-stream (and nothing else) for a minute at most. **A client that keeps reading, but slowly, keeps
-its place for as long as its answer takes**: there is no minimum rate and no limit on a stream's
-total time, so 16 such clients hold every place until they finish. This is the SQL engine's way,
-which reads as it writes. An engine that answers whole (a database's, or a remote server's) has
-its whole answer in memory until it is delivered, so its stream keeps its place among the four
-until then, as any other query does.
+it takes one of the four places. **A client that stays connected and reads none of its stream for
+60 seconds (`--stream-stall`) has it cut**: the read stops, its place comes back, and its response
+is cut off rather than finished, so what it read never passes for the whole answer (the connection
+closes without the last chunk, and the Arrow stream has no end-of-stream marker). A server whose
+clients pause longer between reads (a notebook that stops to plot each batch) can give them up to
+an hour; one serving many clients that may stop can cut them sooner, from 1 second (`open` and the
+desktop app always take 60, and do not read `LAKELETO_STREAM_STALL`). The stall time is timed per
+write of at most 64 KiB, so a client that keeps reading steadily, however slowly, is not cut,
+however long its answer takes. So 16 clients that stop reading refuse every other stream (and
+nothing else) for the stall time at most (a minute by default). **A client that keeps reading, but
+slowly, keeps its place for as long as its answer takes**: there is no minimum rate and no limit
+on a stream's total time, so 16 such clients hold every place until they finish. This is the SQL
+engine's way, which reads as it writes. An engine that answers whole (a database's, or a remote
+server's) has its whole answer in memory until it is delivered, so its stream keeps its place
+among the four until then, as any other query does.
 
 ### Read endpoints
 

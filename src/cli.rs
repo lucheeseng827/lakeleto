@@ -460,6 +460,15 @@ pub enum Cmd {
         /// read from the environment: a server creates tables only when its command line says so.
         #[arg(long, value_name = "DIR")]
         write_dir: Option<PathBuf>,
+        /// Seconds a streamed query (`POST /v1/query` with `stream: true`) waits for a client that
+        /// stays connected and reads none of it, before the stream is cut and its place given
+        /// back: 1 to 3600. Each of the 16 streams served at once is held at most this long by a
+        /// client that stops reading; one that keeps reading, however slowly, is never cut.
+        #[arg(long, value_name = "SECONDS", env = "LAKELETO_STREAM_STALL",
+              default_value_t = crate::api::STREAM_STALL.as_secs(),
+              value_parser = clap::value_parser!(u64).range(
+                  crate::api::STREAM_STALL_MIN.as_secs()..=crate::api::STREAM_STALL_MAX.as_secs()))]
+        stream_stall: u64,
     },
 
     /// Open a file in the embedded SPA: start the server and launch a browser tab. Needs `--features serve`.
@@ -1322,6 +1331,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             workspace_remote_token,
             workspace_home,
             write_dir,
+            stream_stall,
         } => {
             let store = workspace_store(workspace_remote, workspace_remote_token, workspace_home)?;
             let write_dir = write_dir
@@ -1338,6 +1348,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 store,
                 write_dir,
                 serve_lineage(cli)?,
+                std::time::Duration::from_secs(*stream_stall),
             )?;
         }
         #[cfg(feature = "serve")]
@@ -1364,6 +1375,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 None,
                 None,
                 None,
+                crate::api::STREAM_STALL,
             )?;
         }
         #[cfg(feature = "mcp")]
@@ -2503,6 +2515,31 @@ mod tests {
                 side(argv, object).unwrap(),
                 (object.to_string(), None),
                 "{argv:?}"
+            );
+        }
+    }
+
+    /// `serve --stream-stall` is 60 seconds unless given, and takes 1 to 3600: a stalled reader
+    /// holds its stream's place until the stall time is up, so there is no "never".
+    #[cfg(feature = "serve")]
+    #[test]
+    fn the_stream_stall_is_a_minute_unless_given_and_held_to_an_hour() {
+        let stall = |extra: &[&str]| {
+            let mut argv = vec!["lakeleto", "serve"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(&argv).map(|cli| match cli.cmd {
+                Cmd::Serve { stream_stall, .. } => stream_stall,
+                _ => panic!("not a serve"),
+            })
+        };
+        assert_eq!(stall(&[]).unwrap(), 60);
+        assert_eq!(stall(&["--stream-stall", "5"]).unwrap(), 5);
+        assert_eq!(stall(&["--stream-stall", "1"]).unwrap(), 1);
+        assert_eq!(stall(&["--stream-stall", "3600"]).unwrap(), 3600);
+        for refused in ["0", "3601", "-1", "1m"] {
+            assert!(
+                stall(&["--stream-stall", refused]).is_err(),
+                "--stream-stall {refused} was taken"
             );
         }
     }

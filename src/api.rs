@@ -158,7 +158,19 @@ const STREAMS_AT_ONCE: usize = 16;
 /// keeps reading steadily, however slowly, is not cut, however long its answer takes. Nor is a
 /// stream bounded by a minimum rate or a total time: a client that keeps reading, slowly, keeps
 /// its place for as long as its answer takes.
-const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+///
+/// The default: `serve --stream-stall` sets another, from [`STREAM_STALL_MIN`] to
+/// [`STREAM_STALL_MAX`].
+pub const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The shortest stall time `serve --stream-stall` takes: one second. Shorter would cut a client
+/// that pauses at all, a garbage-collecting one among them.
+pub const STREAM_STALL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest stall time `serve --stream-stall` takes: an hour. A stalled reader holds one of
+/// [`STREAMS_AT_ONCE`] places until it is up, so there is no "never": that would let 16 clients
+/// that stop reading refuse every other stream for good.
+pub const STREAM_STALL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The most a streamed answer hands its body at once. The Arrow IPC writer writes a batch's body
 /// as one slice, megabytes for a wide or long batch, and the stall time is per write, so a client
@@ -567,6 +579,45 @@ pub fn router_with_lineage(
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
 ) -> Router {
+    router_from(
+        engines,
+        default_scan,
+        token,
+        root,
+        loopback,
+        store,
+        write_dir,
+        lineage,
+        STREAM_STALL,
+    )
+}
+
+/// `stall`, when it is from [`STREAM_STALL_MIN`] to [`STREAM_STALL_MAX`]: the check [`serve`] makes
+/// before it binds anything, so a library caller cannot get past the bounds `--stream-stall` has.
+fn stall_within_bounds(stall: std::time::Duration) -> crate::error::Result<()> {
+    if (STREAM_STALL_MIN..=STREAM_STALL_MAX).contains(&stall) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!(
+        "a stream stall time of {stall:?} is outside {}..={} seconds",
+        STREAM_STALL_MIN.as_secs(),
+        STREAM_STALL_MAX.as_secs()
+    )))
+}
+
+/// [`router_with_lineage`], with `stream_stall` in place of [`STREAM_STALL`]: what [`serve`] builds.
+#[allow(clippy::too_many_arguments)]
+fn router_from(
+    engines: EngineRegistry,
+    default_scan: usize,
+    token: Option<String>,
+    root: Option<PathBuf>,
+    loopback: bool,
+    store: Arc<dyn WorkspaceStore>,
+    write_dir: Option<WriteDir>,
+    lineage: Option<Lineage>,
+    stream_stall: std::time::Duration,
+) -> Router {
     let state = AppState {
         engines,
         default_scan,
@@ -584,7 +635,7 @@ pub fn router_with_lineage(
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
         queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
         streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
-        stream_stall: STREAM_STALL,
+        stream_stall,
     };
     routes(state)
 }
@@ -755,8 +806,10 @@ fn asset_response(path: &str, body: &[u8]) -> Response {
 
 /// Bind `addr` and serve until Ctrl-C. Owns its own multi-thread Tokio runtime so the
 /// synchronous [`crate::cli::run`] can call it directly. When `open_url` is set (`lakeleto open`),
-/// the browser is launched once the socket is bound.
-// Nine positional settings, each an independent operator choice the three callers spell out;
+/// the browser is launched once the socket is bound. `stream_stall` is how long a streamed answer
+/// waits for its client ([`STREAM_STALL`] unless `--stream-stall` says otherwise), held to
+/// [`STREAM_STALL_MIN`]..=[`STREAM_STALL_MAX`].
+// Ten positional settings, each an independent operator choice the three callers spell out;
 // bundling them into a struct is a refactor of every caller for no new safety.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
@@ -769,7 +822,9 @@ pub fn serve(
     store: Option<Arc<dyn WorkspaceStore>>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
+    stream_stall: std::time::Duration,
 ) -> crate::error::Result<()> {
+    stall_within_bounds(stream_stall)?;
     let loopback = is_loopback(addr);
     let root_note = root.as_ref().map(|r| r.display().to_string());
     // A server writes only where it can also read: a table it could not then open would be a
@@ -793,7 +848,7 @@ pub fn serve(
         None => Arc::new(crate::workspace::LocalStore::open()?),
     };
     let lineage_note = lineage.as_ref().map(lineage_url);
-    let app = router_with_lineage(
+    let app = router_from(
         engines,
         default_scan,
         token.clone(),
@@ -802,6 +857,7 @@ pub fn serve(
         store,
         write_dir,
         lineage,
+        stream_stall,
     );
     // A non-loopback bind with no token is an open API on the network — warn loudly.
     if token.is_none() && !is_loopback(addr) {
@@ -822,6 +878,13 @@ pub fn serve(
     }
     if let Some(to) = &lineage_note {
         eprintln!("lakeleto: each /v1/export is sent as an OpenLineage run to {to}");
+    }
+    if stream_stall != STREAM_STALL {
+        eprintln!(
+            "lakeleto: a streamed query whose client reads none of it for {} s is cut \
+             (--stream-stall)",
+            stream_stall.as_secs()
+        );
     }
     // Precompute the URL to open (`lakeleto open`) or print (`lakeleto serve` + token), with the token
     // appended so the browser authenticates. Done before the async move so `token` isn't
@@ -3687,6 +3750,91 @@ mod tests {
             "the response was finished, as if the answer were whole"
         );
         assert!(got.len() < 16_000_000, "the whole answer was sent");
+    }
+
+    /// The stall time a server is built with is the one it cuts by: one built as `serve` builds it,
+    /// with `--stream-stall 1`, cuts a client that reads nothing within seconds, where the default
+    /// would hold it for a minute. And the check `serve` makes first takes no stall time outside
+    /// its bounds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_cuts_a_stalled_stream_by_the_stall_time_it_was_given() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let app = router_from(
+            EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())).with_sql(Arc::new(
+                Answers {
+                    incremental: true,
+                    columns: 20,
+                },
+            )),
+            10,
+            None,
+            None,
+            true,
+            Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
+            None,
+            None,
+            Duration::from_secs(1),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut conn = socket.connect(addr).await.unwrap().into_std().unwrap();
+        conn.set_nonblocking(false).unwrap();
+        let body = serde_json::json!({
+            "sql": "SELECT * FROM t", "file": csv, "limit": QUERY_CAP, "stream": true
+        })
+        .to_string();
+        conn.write_all(
+            format!(
+                "POST /v1/query HTTP/1.1\r\nHost: {addr}\r\nAccept: {ARROW_STREAM_MIME}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // The client reads nothing for three seconds: three times the stall it was given, and a
+        // twentieth of the default's.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let started = Instant::now();
+        conn.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).map(|_| got)
+        })
+        .await
+        .unwrap()
+        .expect("the server cut the stream and closed the connection");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the stream ran on past the stall time it was given"
+        );
+        assert!(
+            !got.ends_with(b"\r\n0\r\n\r\n"),
+            "the response was finished, as if the answer were whole"
+        );
+        assert!(got.len() < 16_000_000, "the whole answer was sent");
+
+        for outside in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            STREAM_STALL_MAX + Duration::from_secs(1),
+        ] {
+            let refused = stall_within_bounds(outside).unwrap_err().to_string();
+            assert!(refused.contains("stream stall"), "{refused}");
+        }
+        for within in [STREAM_STALL_MIN, STREAM_STALL, STREAM_STALL_MAX] {
+            stall_within_bounds(within).unwrap();
+        }
     }
 
     /// At most [`QUERIES_AT_ONCE`] queries run. One more waits for a place and takes it as soon as

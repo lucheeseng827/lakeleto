@@ -40,8 +40,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     each passed. It opens `@latest` or a version, and a promoted version's Diff against the one
     it was checked against. `GET /v1/mart?path=&limit=` lists them, and `GET /v1/list` gives a
     mart's directory `format: "mart"`. A mart with nothing promoted lists too, with no `latest`.
-    A version's `bytes` is its own file's and only a regular file's: a version file that is a
-    symlink is listed with none, so a link to outside `--root` tells nothing of what it points at.
+    A version's `bytes` is its own file's and only a regular file's: a version file that is not
+    one (a symlink, or a directory named like a version) is listed with none, so a link to outside
+    `--root` tells nothing of what it points at.
   - **Open a mart in dagpane.** A mart's tab downloads `<mart>.dagpane.toml`, a dashboard that
     reads `<mart>@latest` through `/v1/export`, so each promoted refresh reaches it with no new
     file and a failed one leaves it on the last good version. Its source takes one row under
@@ -136,6 +137,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     end-of-stream marker), so it never passes for the whole answer. The time is per write of at
     most 64 KiB: a client that keeps reading steadily, however slowly, is not cut, and keeps its
     place for as long as its answer takes (there is no minimum rate or total time).
+    `serve --stream-stall <SECONDS>` (`LAKELETO_STREAM_STALL`) sets another time, from 1 to
+    3600: longer for clients that pause between reads, shorter for a server with many that may
+    stop. `open` and the desktop app keep 60. For a program that embeds the library,
+    `api::serve` takes the stall time as its last argument (`api::STREAM_STALL` is the default).
 
 ### Changed
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no
