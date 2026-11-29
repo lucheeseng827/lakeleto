@@ -172,6 +172,33 @@ pub const STREAM_STALL_MIN: std::time::Duration = std::time::Duration::from_secs
 /// that stop reading refuse every other stream for good.
 pub const STREAM_STALL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// The longest `serve --stream-max-time` takes: a day.
+pub const STREAM_MAX_TIME_MAX: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// How long a streamed answer waits for its client, and how long it may take in all.
+///
+/// The stall time bounds a client that **stops** reading. Nothing bounds one that keeps reading,
+/// slowly, unless `max_time` does: a stream delivered for that long is cut as a stalled one is,
+/// its places given back and its response left unfinished, however steadily its client reads.
+/// Unset, as by default, a stream takes as long as its answer takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamLimits {
+    /// How long one write waits for room in the response: `serve --stream-stall`.
+    pub stall: std::time::Duration,
+    /// How long a stream may be delivered in all, from its first write: `serve
+    /// --stream-max-time`. `None`, the default, is no limit.
+    pub max_time: Option<std::time::Duration>,
+}
+
+impl Default for StreamLimits {
+    fn default() -> StreamLimits {
+        StreamLimits {
+            stall: STREAM_STALL,
+            max_time: None,
+        }
+    }
+}
+
 /// The most a streamed answer hands its body at once. The Arrow IPC writer writes a batch's body
 /// as one slice, megabytes for a wide or long batch, and the stall time is per write, so a client
 /// that reads steadily but slowly needs each write small enough to take within it.
@@ -273,8 +300,8 @@ pub struct AppState {
     queries: Arc<tokio::sync::Semaphore>,
     /// The streamed answers being delivered, at most [`STREAMS_AT_ONCE`].
     streams: Arc<tokio::sync::Semaphore>,
-    /// How long a streamed answer waits for its client: [`STREAM_STALL`], shorter in tests.
-    stream_stall: std::time::Duration,
+    /// How long a streamed answer waits for its client, and may take in all.
+    streaming: StreamLimits,
 }
 
 /// Where a server sends its exports as OpenLineage runs: the endpoint `serve` was given.
@@ -588,24 +615,37 @@ pub fn router_with_lineage(
         store,
         write_dir,
         lineage,
-        STREAM_STALL,
+        StreamLimits::default(),
     )
 }
 
-/// `stall`, when it is from [`STREAM_STALL_MIN`] to [`STREAM_STALL_MAX`]: the check [`serve`] makes
-/// before it binds anything, so a library caller cannot get past the bounds `--stream-stall` has.
-fn stall_within_bounds(stall: std::time::Duration) -> crate::error::Result<()> {
-    if (STREAM_STALL_MIN..=STREAM_STALL_MAX).contains(&stall) {
-        return Ok(());
+/// `limits`, when its stall time is from [`STREAM_STALL_MIN`] to [`STREAM_STALL_MAX`] and its most
+/// time, if any, from a second to [`STREAM_MAX_TIME_MAX`]: the check [`serve`] makes before it binds
+/// anything, so a library caller cannot get past the bounds `--stream-stall` and
+/// `--stream-max-time` have.
+fn limits_within_bounds(limits: &StreamLimits) -> crate::error::Result<()> {
+    let stall = limits.stall;
+    if !(STREAM_STALL_MIN..=STREAM_STALL_MAX).contains(&stall) {
+        return Err(EngineError::Other(format!(
+            "a stream stall time of {stall:?} is outside {}..={} seconds",
+            STREAM_STALL_MIN.as_secs(),
+            STREAM_STALL_MAX.as_secs()
+        )));
     }
-    Err(EngineError::Other(format!(
-        "a stream stall time of {stall:?} is outside {}..={} seconds",
-        STREAM_STALL_MIN.as_secs(),
-        STREAM_STALL_MAX.as_secs()
-    )))
+    if let Some(most) = limits.max_time {
+        let least = std::time::Duration::from_secs(1);
+        if !(least..=STREAM_MAX_TIME_MAX).contains(&most) {
+            return Err(EngineError::Other(format!(
+                "a stream's most time of {most:?} is outside 1..={} seconds",
+                STREAM_MAX_TIME_MAX.as_secs()
+            )));
+        }
+    }
+    Ok(())
 }
 
-/// [`router_with_lineage`], with `stream_stall` in place of [`STREAM_STALL`]: what [`serve`] builds.
+/// [`router_with_lineage`], with `streaming` in place of [`StreamLimits::default`]: what [`serve`]
+/// builds.
 #[allow(clippy::too_many_arguments)]
 fn router_from(
     engines: EngineRegistry,
@@ -616,7 +656,7 @@ fn router_from(
     store: Arc<dyn WorkspaceStore>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
-    stream_stall: std::time::Duration,
+    streaming: StreamLimits,
 ) -> Router {
     let state = AppState {
         engines,
@@ -635,7 +675,7 @@ fn router_from(
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
         queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
         streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
-        stream_stall,
+        streaming,
     };
     routes(state)
 }
@@ -806,9 +846,9 @@ fn asset_response(path: &str, body: &[u8]) -> Response {
 
 /// Bind `addr` and serve until Ctrl-C. Owns its own multi-thread Tokio runtime so the
 /// synchronous [`crate::cli::run`] can call it directly. When `open_url` is set (`lakeleto open`),
-/// the browser is launched once the socket is bound. `stream_stall` is how long a streamed answer
-/// waits for its client ([`STREAM_STALL`] unless `--stream-stall` says otherwise), held to
-/// [`STREAM_STALL_MIN`]..=[`STREAM_STALL_MAX`].
+/// the browser is launched once the socket is bound. `streaming` is how long a streamed answer waits
+/// for its client and may take in all ([`StreamLimits::default`] unless `--stream-stall` or
+/// `--stream-max-time` says otherwise), held to the bounds those flags have.
 // Ten positional settings, each an independent operator choice the three callers spell out;
 // bundling them into a struct is a refactor of every caller for no new safety.
 #[allow(clippy::too_many_arguments)]
@@ -822,9 +862,9 @@ pub fn serve(
     store: Option<Arc<dyn WorkspaceStore>>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
-    stream_stall: std::time::Duration,
+    streaming: StreamLimits,
 ) -> crate::error::Result<()> {
-    stall_within_bounds(stream_stall)?;
+    limits_within_bounds(&streaming)?;
     let loopback = is_loopback(addr);
     let root_note = root.as_ref().map(|r| r.display().to_string());
     // A server writes only where it can also read: a table it could not then open would be a
@@ -857,7 +897,7 @@ pub fn serve(
         store,
         write_dir,
         lineage,
-        stream_stall,
+        streaming,
     );
     // A non-loopback bind with no token is an open API on the network — warn loudly.
     if token.is_none() && !is_loopback(addr) {
@@ -879,11 +919,18 @@ pub fn serve(
     if let Some(to) = &lineage_note {
         eprintln!("lakeleto: each /v1/export is sent as an OpenLineage run to {to}");
     }
-    if stream_stall != STREAM_STALL {
+    if streaming.stall != STREAM_STALL {
         eprintln!(
             "lakeleto: a streamed query whose client reads none of it for {} s is cut \
              (--stream-stall)",
-            stream_stall.as_secs()
+            streaming.stall.as_secs()
+        );
+    }
+    if let Some(most) = streaming.max_time {
+        eprintln!(
+            "lakeleto: a streamed query still being delivered after {} s is cut \
+             (--stream-max-time)",
+            most.as_secs()
         );
     }
     // Precompute the URL to open (`lakeleto open`) or print (`lakeleto serve` + token), with the token
@@ -1548,7 +1595,8 @@ async fn query(
     if let Some(place) = delivery {
         let delivery = Delivery {
             place,
-            stall: st.stream_stall,
+            stall: st.streaming.stall,
+            max_time: st.streaming.max_time,
         };
         return stream_query(engine, ctx, sql, named, cap, permit, delivery).await;
     }
@@ -1594,28 +1642,60 @@ struct BodyWriter {
     /// The server's runtime, whose timer the wait for room runs on.
     runtime: tokio::runtime::Handle,
     stall: std::time::Duration,
+    /// When the stream has had its most time, and how much that was ([`StreamLimits::max_time`]):
+    /// a write waits no later than this, and none starts after it.
+    deadline: Option<(std::time::Instant, std::time::Duration)>,
+}
+
+impl BodyWriter {
+    /// The error a stream past its most time ends in.
+    fn over_time(most: std::time::Duration) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "this result took longer than {most:?} to deliver, the most a stream may take, \
+                 so it was cut"
+            ),
+        )
+    }
 }
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // The wait for room: the stall time, or what is left of the most time if that is less.
+        let wait = match self.deadline {
+            Some((at, most)) => {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(BodyWriter::over_time(most));
+                }
+                left.min(self.stall)
+            }
+            None => self.stall,
+        };
         let n = buf.len().min(STREAM_CHUNK);
         let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
         match self
             .runtime
-            .block_on(tokio::time::timeout(self.stall, self.tx.send(chunk)))
+            .block_on(tokio::time::timeout(wait, self.tx.send(chunk)))
         {
             Ok(Ok(())) => Ok(n),
             Ok(Err(_)) => Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "the client stopped reading this result",
             )),
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "the client read none of this result for {:?}, so it was cut",
-                    self.stall
-                ),
-            )),
+            Err(_) => match self.deadline {
+                Some((at, most)) if std::time::Instant::now() >= at => {
+                    Err(BodyWriter::over_time(most))
+                }
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "the client read none of this result for {:?}, so it was cut",
+                        self.stall
+                    ),
+                )),
+            },
         }
     }
 
@@ -1624,11 +1704,12 @@ impl std::io::Write for BodyWriter {
     }
 }
 
-/// A streamed answer's place among [`STREAMS_AT_ONCE`], and how long it waits for its client
-/// ([`STREAM_STALL`]).
+/// A streamed answer's place among [`STREAMS_AT_ONCE`], how long it waits for its client
+/// ([`STREAM_STALL`]), and how long it may take in all ([`StreamLimits::max_time`]).
 struct Delivery {
     place: tokio::sync::OwnedSemaphorePermit,
     stall: std::time::Duration,
+    max_time: Option<std::time::Duration>,
 }
 
 /// How a streamed answer's writer ended, for its body to tell an answer sent whole from one that
@@ -1716,17 +1797,33 @@ async fn stream_query(
         let Delivery {
             place: _place,
             stall,
+            max_time,
         } = delivery;
         let _held = held;
+        // The most time runs from here, the stream's first write: the time it takes to plan and
+        // open is the query's, and the four query places bound that.
+        let deadline = max_time.map(|most| (std::time::Instant::now() + most, most));
         // Nothing here waits on the client but a write, and a write waits the stall time at most:
         // a stream that stops for any reason says why in `ended` and returns, which closes the
         // channel and gives its places back.
-        let body = BodyWriter { tx, runtime, stall };
+        let body = BodyWriter {
+            tx,
+            runtime,
+            stall,
+            deadline,
+        };
         let mut writer = match arrow_ipc::writer::StreamWriter::try_new(body, schema.as_ref()) {
             Ok(w) => w,
             Err(e) => return ended.stopped(e),
         };
         for batch in stream {
+            // A stream past its most time stops between batches, too: an engine slow to produce
+            // them holds the place as long as a client slow to read them.
+            if let Some((at, most)) = deadline {
+                if std::time::Instant::now() >= at {
+                    return ended.stopped(BodyWriter::over_time(most));
+                }
+            }
             let outcome = batch
                 .map_err(|e| e.to_string())
                 .and_then(|b| writer.write(&b).map_err(|e| e.to_string()));
@@ -3431,7 +3528,7 @@ mod tests {
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(places)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
-            stream_stall: STREAM_STALL,
+            streaming: StreamLimits::default(),
         };
         let uri = format!(
             "/v1/export?fmt=csv&path={}",
@@ -3509,6 +3606,7 @@ mod tests {
                 Delivery {
                     place: streams.clone().try_acquire_owned().unwrap(),
                     stall: STREAM_STALL,
+                    max_time: None,
                 },
             )
             .await
@@ -3543,6 +3641,17 @@ mod tests {
         queries: &Arc<tokio::sync::Semaphore>,
         streams: &Arc<tokio::sync::Semaphore>,
     ) -> Response {
+        open_stream_limited(answers, stall, None, queries, streams).await
+    }
+
+    /// [`open_stream`], with a most time.
+    async fn open_stream_limited(
+        answers: Answers,
+        stall: std::time::Duration,
+        max_time: Option<std::time::Duration>,
+        queries: &Arc<tokio::sync::Semaphore>,
+        streams: &Arc<tokio::sync::Semaphore>,
+    ) -> Response {
         stream_query(
             Arc::new(answers),
             RequestContext::detached(),
@@ -3553,6 +3662,7 @@ mod tests {
             Delivery {
                 place: streams.clone().try_acquire_owned().unwrap(),
                 stall,
+                max_time,
             },
         )
         .await
@@ -3652,6 +3762,58 @@ mod tests {
         }
     }
 
+    /// With a most time, a client that keeps reading steadily, a chunk every tenth of a second and
+    /// never near the stall time, is still cut once its stream has been delivered that long: its
+    /// response ends in an error saying so, and its delivery place comes back. Without one it
+    /// would have read the whole answer, as the test above does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_slowly_is_cut_once_the_stream_has_had_its_most_time() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+        let most = Duration::from_secs(1);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        let resp = open_stream_limited(
+            Answers::rows(true),
+            Duration::from_secs(60),
+            Some(most),
+            &queries,
+            &streams,
+        )
+        .await;
+        let mut chunks = resp.into_body().into_data_stream();
+        let started = Instant::now();
+        let mut read = 0usize;
+        let cut = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match chunks.next().await {
+                Some(Ok(chunk)) => read += chunk.len(),
+                Some(Err(e)) => break e.to_string(),
+                None => {
+                    panic!("the whole answer ({read} bytes) was read: the stream was never cut")
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "still reading after ten seconds: the stream was never cut"
+            );
+        };
+        assert!(cut.contains("the most a stream may take"), "{cut}");
+        assert!(
+            started.elapsed() >= most,
+            "cut after {:?}, before its most time",
+            started.elapsed()
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(
+                Instant::now() < deadline,
+                "its delivery place was not given back"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Over a real connection: a client that sends its query and reads nothing has its stream cut
     /// once the stall time is up, its delivery place given back with the connection still open,
     /// and what it then reads is a response cut off — the connection closes without the last
@@ -3687,7 +3849,10 @@ mod tests {
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: streams.clone(),
-            stream_stall: stall,
+            streaming: StreamLimits {
+                stall,
+                max_time: None,
+            },
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3778,7 +3943,10 @@ mod tests {
             Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
             None,
             None,
-            Duration::from_secs(1),
+            StreamLimits {
+                stall: Duration::from_secs(1),
+                max_time: None,
+            },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3829,11 +3997,33 @@ mod tests {
             Duration::from_millis(999),
             STREAM_STALL_MAX + Duration::from_secs(1),
         ] {
-            let refused = stall_within_bounds(outside).unwrap_err().to_string();
+            let limits = StreamLimits {
+                stall: outside,
+                max_time: None,
+            };
+            let refused = limits_within_bounds(&limits).unwrap_err().to_string();
             assert!(refused.contains("stream stall"), "{refused}");
         }
         for within in [STREAM_STALL_MIN, STREAM_STALL, STREAM_STALL_MAX] {
-            stall_within_bounds(within).unwrap();
+            let limits = StreamLimits {
+                stall: within,
+                max_time: None,
+            };
+            limits_within_bounds(&limits).unwrap();
+        }
+        // And the most time, when there is one: a second to a day.
+        for (most, ok) in [
+            (Duration::ZERO, false),
+            (Duration::from_millis(999), false),
+            (Duration::from_secs(1), true),
+            (STREAM_MAX_TIME_MAX, true),
+            (STREAM_MAX_TIME_MAX + Duration::from_secs(1), false),
+        ] {
+            let limits = StreamLimits {
+                stall: STREAM_STALL,
+                max_time: Some(most),
+            };
+            assert_eq!(limits_within_bounds(&limits).is_ok(), ok, "{most:?}");
         }
     }
 
@@ -3926,7 +4116,7 @@ mod tests {
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
-            stream_stall: STREAM_STALL,
+            streaming: StreamLimits::default(),
         };
         let get = |root: Option<PathBuf>, uri: &str| {
             routes(state(root)).oneshot(

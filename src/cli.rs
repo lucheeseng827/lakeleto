@@ -469,6 +469,13 @@ pub enum Cmd {
               value_parser = clap::value_parser!(u64).range(
                   crate::api::STREAM_STALL_MIN.as_secs()..=crate::api::STREAM_STALL_MAX.as_secs()))]
         stream_stall: u64,
+        /// Seconds a streamed query may take to deliver in all, its client reading or not, before
+        /// it is cut and its place given back: 1 to 86400. Unset, as by default, a stream takes as
+        /// long as its answer takes: a client that keeps reading, however slowly, keeps its place.
+        #[arg(long, value_name = "SECONDS", env = "LAKELETO_STREAM_MAX_TIME",
+              value_parser = clap::value_parser!(u64).range(
+                  1..=crate::api::STREAM_MAX_TIME_MAX.as_secs()))]
+        stream_max_time: Option<u64>,
     },
 
     /// Open a file in the embedded SPA: start the server and launch a browser tab. Needs `--features serve`.
@@ -1332,6 +1339,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             workspace_home,
             write_dir,
             stream_stall,
+            stream_max_time,
         } => {
             let store = workspace_store(workspace_remote, workspace_remote_token, workspace_home)?;
             let write_dir = write_dir
@@ -1348,7 +1356,10 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 store,
                 write_dir,
                 serve_lineage(cli)?,
-                std::time::Duration::from_secs(*stream_stall),
+                crate::api::StreamLimits {
+                    stall: std::time::Duration::from_secs(*stream_stall),
+                    max_time: stream_max_time.map(std::time::Duration::from_secs),
+                },
             )?;
         }
         #[cfg(feature = "serve")]
@@ -1375,7 +1386,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 None,
                 None,
                 None,
-                crate::api::STREAM_STALL,
+                crate::api::StreamLimits::default(),
             )?;
         }
         #[cfg(feature = "mcp")]
@@ -2515,6 +2526,32 @@ mod tests {
                 side(argv, object).unwrap(),
                 (object.to_string(), None),
                 "{argv:?}"
+            );
+        }
+    }
+
+    /// `serve --stream-max-time` is unset unless given, and takes 1 to 86400: a stream has no most
+    /// time unless the operator gives it one.
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_stream_has_no_most_time_unless_given_and_at_most_a_day() {
+        let most = |extra: &[&str]| {
+            let mut argv = vec!["lakeleto", "serve"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(&argv).map(|cli| match cli.cmd {
+                Cmd::Serve {
+                    stream_max_time, ..
+                } => stream_max_time,
+                _ => panic!("not a serve"),
+            })
+        };
+        assert_eq!(most(&[]).unwrap(), None);
+        assert_eq!(most(&["--stream-max-time", "1"]).unwrap(), Some(1));
+        assert_eq!(most(&["--stream-max-time", "86400"]).unwrap(), Some(86_400));
+        for refused in ["0", "86401", "-1", "1h"] {
+            assert!(
+                most(&["--stream-max-time", refused]).is_err(),
+                "--stream-max-time {refused} was taken"
             );
         }
     }

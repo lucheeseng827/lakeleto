@@ -61,6 +61,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
+| `--stream-max-time <SECONDS>` | `LAKELETO_STREAM_MAX_TIME` | unset (**no limit**) | How long a streamed query may take to deliver in all, its client reading or not, before it is cut as a stalled one is: 1 to 86400. Unset, a client that keeps reading, however slowly, keeps its stream's place for as long as its answer takes. See [the query limits](#serve-httpjson-endpoints). |
 | `--stream-stall <SECONDS>` | `LAKELETO_STREAM_STALL` | `60` | How long a streamed query waits for a client that stays connected and reads none of it, before the stream is cut and its place given back: 1 to 3600. There is no "never": a stalled reader holds one of the 16 stream places until it is up. See [the query limits](#serve-httpjson-endpoints). |
 
 `open` takes the same `--addr`/`--default-scan`/`--token`/`--root` flags as `serve`
@@ -547,11 +548,15 @@ desktop app always take 60, and do not read `LAKELETO_STREAM_STALL`). The stall 
 write of at most 64 KiB, so a client that keeps reading steadily, however slowly, is not cut,
 however long its answer takes. So 16 clients that stop reading refuse every other stream (and
 nothing else) for the stall time at most (a minute by default). **A client that keeps reading, but
-slowly, keeps its place for as long as its answer takes**: there is no minimum rate and no limit
-on a stream's total time, so 16 such clients hold every place until they finish. This is the SQL
-engine's way, which reads as it writes. An engine that answers whole (a database's, or a remote
-server's) has its whole answer in memory until it is delivered, so its stream keeps its place
-among the four until then, as any other query does.
+slowly, keeps its place for as long as its answer takes, unless `--stream-max-time` gives streams
+a most time**: there is no minimum rate, and by default no limit on a stream's total time, so 16
+such clients hold every place until they finish. With `--stream-max-time`, a stream still being
+delivered that long after its first write is cut as a stalled one is, its place given back and its
+response left unfinished, however steadily its client reads; an engine slow to produce batches is
+cut at its next batch. `open` and the desktop app set none. This is the SQL engine's way, which
+reads as it writes. An engine that answers whole (a database's, or a remote server's) has its
+whole answer in memory until it is delivered, so its stream keeps its place among the four until
+then, as any other query does.
 
 ### Read endpoints
 

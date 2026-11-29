@@ -141,6 +141,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     3600: longer for clients that pause between reads, shorter for a server with many that may
     stop. `open` and the desktop app keep 60. For a program that embeds the library,
     `api::serve` takes the stall time as its last argument (`api::STREAM_STALL` is the default).
+  - **A stream can have a most time.** `serve --stream-max-time <SECONDS>`
+    (`LAKELETO_STREAM_MAX_TIME`), from 1 to 86400, cuts a stream still being delivered that long
+    after its first write, however steadily its client reads, as a stalled one is cut: its place
+    comes back and its response is left unfinished. Unset, as by default, a stream takes as long as
+    its answer takes. `api::serve` takes both times as an `api::StreamLimits` in place of the stall
+    time alone.
 
 ### Changed
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no
