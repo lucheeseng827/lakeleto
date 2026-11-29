@@ -595,7 +595,8 @@ than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). With `--co
 orders.yaml`, every row is also held to that data contract, as `lakeleto check --contract` holds a
 table (in builds with the `contracts` feature). A version that passes moves `@latest`; one that
 fails stays where it is, unpromoted, the command exits `3`, and dashboards keep showing the last
-good one.
+good one. Each promotion leaves a record in `./tables/marts/revenue/promoted/`, saying which
+version it promoted, against which, and the checks it passed, the contract among them by name.
 
 ```bash
 lakeleto head ./tables/marts/revenue@latest

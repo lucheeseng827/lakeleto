@@ -143,11 +143,26 @@ const QUERIES_AT_ONCE: usize = 4;
 /// [`QUERIES_AT_ONCE`] only while it opens (its plan and first batch, where a sort or an aggregate
 /// does its work), then is delivered as fast as its client reads, holding a blocking thread and
 /// whatever its plan buffered. A client that stays connected and stops reading holds its stream's
-/// place until it disconnects, and this bounds how many can be held so: one asked for past it is
-/// refused at once with 503, before it takes a query's place, so stalled readers never hold up
-/// other queries. A stream from an engine that answers whole keeps its query's place too, until it
-/// is delivered.
+/// place for [`STREAM_STALL`] at most, and this bounds how many can be held so meanwhile: one
+/// asked for past it is refused at once with 503, before it takes a query's place, so stalled
+/// readers never hold up other queries. A stream from an engine that answers whole keeps its
+/// query's place too, until it is delivered.
 const STREAMS_AT_ONCE: usize = 16;
+
+/// How long a streamed answer waits for its client to take the next part of it. A client that
+/// stays connected and reads none of it for this long has its stream cut: the read stops, which
+/// drops its plan; its place among [`STREAMS_AT_ONCE`] comes back, and among [`QUERIES_AT_ONCE`]
+/// for an engine that answers whole; and its response ends in an error, so what it read never
+/// passes for the whole answer. Timed per write of at most [`STREAM_CHUNK`], so a client that
+/// keeps reading steadily, however slowly, is not cut, however long its answer takes. Nor is a
+/// stream bounded by a minimum rate or a total time: a client that keeps reading, slowly, keeps
+/// its place for as long as its answer takes.
+const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most a streamed answer hands its body at once. The Arrow IPC writer writes a batch's body
+/// as one slice, megabytes for a wide or long batch, and the stall time is per write, so a client
+/// that reads steadily but slowly needs each write small enough to take within it.
+const STREAM_CHUNK: usize = 64 * 1024;
 
 /// How long a query waits for a place among [`QUERIES_AT_ONCE`] before it is refused.
 const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -243,6 +258,8 @@ pub struct AppState {
     queries: Arc<tokio::sync::Semaphore>,
     /// The streamed answers being delivered, at most [`STREAMS_AT_ONCE`].
     streams: Arc<tokio::sync::Semaphore>,
+    /// How long a streamed answer waits for its client: [`STREAM_STALL`], shorter in tests.
+    stream_stall: std::time::Duration,
 }
 
 /// Where a server sends its exports as OpenLineage runs: the endpoint `serve` was given.
@@ -564,6 +581,7 @@ pub fn router_with_lineage(
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
         queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
         streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+        stream_stall: STREAM_STALL,
     };
     routes(state)
 }
@@ -1460,7 +1478,11 @@ async fn query(
     let Some(permit) = admit_query(&st.queries).await else {
         return Ok(too_many_queries());
     };
-    if let Some(delivery) = delivery {
+    if let Some(place) = delivery {
+        let delivery = Delivery {
+            place,
+            stall: st.stream_stall,
+        };
         return stream_query(engine, ctx, sql, named, cap, permit, delivery).await;
     }
     let payload = blocking(move || {
@@ -1484,9 +1506,15 @@ async fn query(
 /// A [`std::io::Write`] that hands each chunk to axum's response body.
 ///
 /// The Arrow IPC writer is synchronous and the response body is asynchronous, so this is the
-/// join between them: the writer runs on a blocking thread and `blocking_send` applies the
-/// backpressure — a slow client simply makes the next write wait, and the query stops producing
-/// while it does.
+/// join between them: the writer runs on a blocking thread and each write waits for room in the
+/// body's channel, which applies the backpressure — a slow client simply makes the next write
+/// wait, and the query stops producing while it does.
+///
+/// **A write waits for room [`STREAM_STALL`] at most.** A client that stays connected and reads
+/// nothing makes it wait that long, and then fail with `TimedOut`: the stream is cut, as when the
+/// client hangs up, and its places come back. Each write hands the body [`STREAM_CHUNK`] at most
+/// (the IPC writer's `write_all` writes the rest next) and is timed on its own, so a client that
+/// keeps reading steadily, however slowly, is not cut.
 ///
 /// **A closed receiver is cancel-on-disconnect, and it arrives for free.** When the client hangs
 /// up, axum drops the body, the channel closes, this returns `BrokenPipe`, the IPC writer fails,
@@ -1494,19 +1522,34 @@ async fn query(
 /// physical plan. The gap document lists cancel-on-disconnect as blocked on the streaming seam,
 /// and this is why: nothing could notice a hangup while the whole response was built before the
 /// first byte.
-struct BodyWriter(tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>);
+struct BodyWriter {
+    tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    /// The server's runtime, whose timer the wait for room runs on.
+    runtime: tokio::runtime::Handle,
+    stall: std::time::Duration,
+}
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .blocking_send(Ok(axum::body::Bytes::copy_from_slice(buf)))
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "the client stopped reading this result",
-                )
-            })?;
-        Ok(buf.len())
+        let n = buf.len().min(STREAM_CHUNK);
+        let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+        match self
+            .runtime
+            .block_on(tokio::time::timeout(self.stall, self.tx.send(chunk)))
+        {
+            Ok(Ok(())) => Ok(n),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the client stopped reading this result",
+            )),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the client read none of this result for {:?}, so it was cut",
+                    self.stall
+                ),
+            )),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1514,14 +1557,53 @@ impl std::io::Write for BodyWriter {
     }
 }
 
+/// A streamed answer's place among [`STREAMS_AT_ONCE`], and how long it waits for its client
+/// ([`STREAM_STALL`]).
+struct Delivery {
+    place: tokio::sync::OwnedSemaphorePermit,
+    stall: std::time::Duration,
+}
+
+/// How a streamed answer's writer ended, for its body to tell an answer sent whole from one that
+/// stopped early.
+#[derive(Default)]
+struct Ending {
+    /// Its last batch and its end-of-stream marker were sent.
+    whole: std::sync::atomic::AtomicBool,
+    /// Why it stopped early, when it did.
+    why: std::sync::Mutex<Option<String>>,
+}
+
+impl Ending {
+    fn stopped(&self, why: impl std::fmt::Display) {
+        *self.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
+    }
+
+    /// What the body ends in once the writer is gone: nothing more for an answer sent whole, and
+    /// otherwise an error.
+    fn end(&self) -> Option<std::io::Error> {
+        if self.whole.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let why = self
+            .why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| "the result stopped before its last batch".to_string());
+        Some(std::io::Error::other(why))
+    }
+}
+
 /// `POST /v1/query` with `stream: true` — an Arrow IPC body written as the engine produces it.
 ///
 /// The plan is opened **before** the response is built, on a blocking thread, so a syntax error or
 /// a missing column is still a 4xx with a message. Only once that succeeds does a body exist, and
-/// from then on a failure can only end the stream early: the status line is already sent. An Arrow
-/// reader sees a stream with no end-of-stream marker and reports it as truncated, which is the
-/// honest signal available at that point — and the reason planning happens first is to make it the
-/// rare one.
+/// from then on a failure can only end the stream early: the status line is already sent. The body
+/// then ends in an error, so the response is cut off rather than finished, and an Arrow reader also
+/// sees a stream with no end-of-stream marker and reports it as truncated. That is the honest
+/// signal available at that point — and the reason planning happens first is to make it the rare
+/// one.
 ///
 /// Not gated on `sql`: the engine behind this is whichever one the handler picked, and a backend
 /// that cannot produce incrementally takes the trait's buffered default — the response still
@@ -1535,9 +1617,9 @@ async fn stream_query(
     // A query's place, held while the plan opens: its first batch is computed then, which is
     // where a sort or an aggregate does its work.
     permit: tokio::sync::OwnedSemaphorePermit,
-    // A place among [`STREAMS_AT_ONCE`], held until the last batch is written or the client is
-    // gone.
-    delivery: tokio::sync::OwnedSemaphorePermit,
+    // A place among [`STREAMS_AT_ONCE`], held until the last batch is written, the client is
+    // gone, or it reads nothing for the stall time.
+    delivery: Delivery,
 ) -> Result<Response, ApiError> {
     // The opening holds the query's place, and frees it when it ends, on the blocking pool: a
     // client that hangs up while it runs drops this future, not that work. An engine that
@@ -1559,42 +1641,51 @@ async fn stream_query(
 
     // Two chunks in flight: enough that the writer is not woken per batch, small enough that a
     // client that stops reading stops the query rather than buying it a buffer to fill.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(2);
+    let ending = Arc::new(Ending::default());
+    let ended = ending.clone();
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let _delivery = delivery;
+        let Delivery {
+            place: _place,
+            stall,
+        } = delivery;
         let _held = held;
-        let mut writer =
-            match arrow_ipc::writer::StreamWriter::try_new(BodyWriter(tx.clone()), schema.as_ref())
-            {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-                    return;
-                }
-            };
+        // Nothing here waits on the client but a write, and a write waits the stall time at most:
+        // a stream that stops for any reason says why in `ended` and returns, which closes the
+        // channel and gives its places back.
+        let body = BodyWriter { tx, runtime, stall };
+        let mut writer = match arrow_ipc::writer::StreamWriter::try_new(body, schema.as_ref()) {
+            Ok(w) => w,
+            Err(e) => return ended.stopped(e),
+        };
         for batch in stream {
             let outcome = batch
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|b| {
-                    writer
-                        .write(&b)
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                });
+                .map_err(|e| e.to_string())
+                .and_then(|b| writer.write(&b).map_err(|e| e.to_string()));
             if let Err(e) = outcome {
-                // Ending the stream is all that is left — the status is long sent. A send failure
-                // here means the client is already gone, which is the same outcome by another road.
-                let _ = tx.blocking_send(Err(e));
-                return;
+                return ended.stopped(e);
             }
         }
         // The end-of-stream marker. Its absence is exactly how a reader tells a complete result
         // from an abandoned one, so it must not be skipped on the happy path.
-        if let Err(e) = writer.finish() {
-            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+        match writer.finish() {
+            Ok(()) => ended.whole.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => ended.stopped(e),
         }
     });
 
-    let body = axum::body::Body::from_stream(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    // What was sent, then, once the writer is gone, an error unless it sent the answer whole: a
+    // response that stopped early is cut off, never finished, so it cannot pass for the whole one.
+    let mut ending = Some(ending);
+    let body =
+        axum::body::Body::from_stream(futures::stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(chunk)) => std::task::Poll::Ready(Some(Ok(chunk))),
+            std::task::Poll::Ready(None) => {
+                std::task::Poll::Ready(ending.take().and_then(|e| e.end()).map(Err))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }));
     Response::builder()
         .header(header::CONTENT_TYPE, ARROW_STREAM_MIME)
         .header(H_ROW_CAP, hv_usize(cap))
@@ -2973,10 +3064,21 @@ mod tests {
         assert!(admit_diff(&diffs).is_some());
     }
 
-    /// An engine that answers `query` with batches big enough that an unread stream of them
-    /// fills its channel; whether it says it streams as it reads is the test's.
+    /// An engine that answers `query` with eight batches of 50 000 rows, big enough that an
+    /// unread stream of them fills its channel: `columns` of them, each an `Int64` counting rows.
+    /// Whether it says it streams as it reads is the test's.
     struct Answers {
         incremental: bool,
+        columns: usize,
+    }
+
+    impl Answers {
+        fn rows(incremental: bool) -> Answers {
+            Answers {
+                incremental,
+                columns: 1,
+            }
+        }
     }
 
     impl Engine for Answers {
@@ -3011,13 +3113,17 @@ mod tests {
         fn query(&self, _: &RequestContext, _: &str, _: &[NamedSource]) -> crate::Result<RowBatch> {
             use arrow_array::{ArrayRef, Int64Array, RecordBatch};
             use arrow_schema::{DataType, Field, Schema};
-            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let schema = Arc::new(Schema::new(
+                (0..self.columns)
+                    .map(|c| Field::new(format!("c{c}"), DataType::Int64, false))
+                    .collect::<Vec<_>>(),
+            ));
             let batches = (0..8)
                 .map(|b| {
                     let ids: ArrayRef = Arc::new(Int64Array::from(
                         (b * 50_000..(b + 1) * 50_000).collect::<Vec<_>>(),
                     ));
-                    RecordBatch::try_new(schema.clone(), vec![ids]).unwrap()
+                    RecordBatch::try_new(schema.clone(), vec![ids; self.columns]).unwrap()
                 })
                 .collect();
             Ok(RowBatch { schema, batches })
@@ -3037,13 +3143,16 @@ mod tests {
             let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
             let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
             let resp = stream_query(
-                Arc::new(Answers { incremental }),
+                Arc::new(Answers::rows(incremental)),
                 RequestContext::detached(),
                 "SELECT id FROM t".into(),
                 Vec::new(),
                 1_000_000,
                 queries.clone().try_acquire_owned().unwrap(),
-                streams.clone().try_acquire_owned().unwrap(),
+                Delivery {
+                    place: streams.clone().try_acquire_owned().unwrap(),
+                    stall: STREAM_STALL,
+                },
             )
             .await
             .unwrap_or_else(|e| panic!("{}", e.0));
@@ -3067,6 +3176,214 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+
+    /// A stream of `answers` whose client waits `stall` at most, opened as the handler opens one:
+    /// with a query's place from `queries` and a delivery place from `streams`.
+    async fn open_stream(
+        answers: Answers,
+        stall: std::time::Duration,
+        queries: &Arc<tokio::sync::Semaphore>,
+        streams: &Arc<tokio::sync::Semaphore>,
+    ) -> Response {
+        stream_query(
+            Arc::new(answers),
+            RequestContext::detached(),
+            "SELECT id FROM t".into(),
+            Vec::new(),
+            1_000_000,
+            queries.clone().try_acquire_owned().unwrap(),
+            Delivery {
+                place: streams.clone().try_acquire_owned().unwrap(),
+                stall,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0))
+    }
+
+    /// A client that stays connected and reads nothing has its stream cut once the stall time is
+    /// up, and not before: its delivery place comes back, and its query's place too from an engine
+    /// that answers whole. What it reads then ends in an error, never as a whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_its_client_reads_nothing_of_is_cut_once_the_stall_time_is_up() {
+        use std::time::{Duration, Instant};
+        let stall = Duration::from_secs(2);
+        for incremental in [true, false] {
+            let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+            let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+            let opened = Instant::now();
+            let resp = open_stream(Answers::rows(incremental), stall, &queries, &streams).await;
+            // Nothing is read. Before the stall time is up, the stream keeps what it holds.
+            tokio::time::sleep(stall / 4).await;
+            assert_eq!(
+                STREAMS_AT_ONCE - streams.available_permits(),
+                1,
+                "incremental: {incremental}: its delivery place, before the stall time"
+            );
+            assert_eq!(
+                QUERIES_AT_ONCE - queries.available_permits(),
+                usize::from(!incremental),
+                "incremental: {incremental}: its query's place, before the stall time"
+            );
+            // Once it is up, both come back with the response still unread.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while queries.available_permits() < QUERIES_AT_ONCE
+                || streams.available_permits() < STREAMS_AT_ONCE
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "incremental: {incremental}: not given back"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                opened.elapsed() >= stall,
+                "incremental: {incremental}: given back before the stall time"
+            );
+            let err = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect_err("a cut stream ends in an error");
+            assert!(
+                err.to_string().contains("read none of this result"),
+                "incremental: {incremental}: {err}"
+            );
+        }
+    }
+
+    /// The stall time is per write, and a write is [`STREAM_CHUNK`] at most, however big the
+    /// batch: a client that takes a chunk every fifth of the stall time, for longer than it in
+    /// all, is never cut, and gets the whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_keeps_reading_slowly_is_never_cut() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+        let stall = Duration::from_secs(2);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        let resp = open_stream(Answers::rows(true), stall, &queries, &streams).await;
+        let mut chunks = resp.into_body().into_data_stream();
+        let mut bytes = Vec::new();
+        let started = Instant::now();
+        for _ in 0..6 {
+            tokio::time::sleep(stall / 5).await;
+            let chunk = chunks.next().await.expect("more to read").expect("not cut");
+            assert!(chunk.len() <= STREAM_CHUNK, "a chunk of {}", chunk.len());
+            bytes.extend_from_slice(&chunk);
+        }
+        assert!(
+            started.elapsed() > stall,
+            "read for longer than the stall time"
+        );
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.expect("not cut");
+            // A batch here is 400 000 bytes of values, which the IPC writer writes as one slice.
+            assert!(chunk.len() <= STREAM_CHUNK, "a chunk of {}", chunk.len());
+            bytes.extend_from_slice(&chunk);
+        }
+        let answer = crate::render::from_arrow_ipc(&bytes).expect("a whole IPC stream");
+        assert_eq!(answer.num_rows(), 400_000);
+        assert_eq!(streams.available_permits(), STREAMS_AT_ONCE);
+    }
+
+    /// Over a real connection: a client that sends its query and reads nothing has its stream cut
+    /// once the stall time is up, its delivery place given back with the connection still open,
+    /// and what it then reads is a response cut off — the connection closes without the last
+    /// chunk, so it cannot pass for a finished one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_connection_is_cut_and_its_response_left_unfinished() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let stall = Duration::from_secs(2);
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        // 100 000 rows (the cap) of 20 `Int64` columns: 16 MB, far more than the sockets and the
+        // server's buffers hold between them.
+        let state = AppState {
+            engines: EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())).with_sql(
+                Arc::new(Answers {
+                    incremental: true,
+                    columns: 20,
+                }),
+            ),
+            default_scan: 10,
+            token: None,
+            root: None,
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: streams.clone(),
+            stream_stall: stall,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes(state)).await });
+
+        // A small receive buffer, so the server's writes back up soon. Blocking from here: the
+        // client only writes its request, then reads once the stream is cut.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut conn = socket.connect(addr).await.unwrap().into_std().unwrap();
+        conn.set_nonblocking(false).unwrap();
+        let body = serde_json::json!({
+            "sql": "SELECT * FROM t", "file": csv, "limit": QUERY_CAP, "stream": true
+        })
+        .to_string();
+        conn.write_all(
+            format!(
+                "POST /v1/query HTTP/1.1\r\nHost: {addr}\r\nAccept: {ARROW_STREAM_MIME}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() == STREAMS_AT_ONCE {
+            assert!(Instant::now() < deadline, "the stream never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let started = Instant::now();
+        tokio::time::sleep(stall / 4).await;
+        assert_eq!(
+            STREAMS_AT_ONCE - streams.available_permits(),
+            1,
+            "held while its client reads nothing, before the stall time"
+        );
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(Instant::now() < deadline, "not given back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            started.elapsed() >= stall / 2,
+            "given back long before the stall time"
+        );
+
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).map(|_| got)
+        })
+        .await
+        .unwrap()
+        .expect("the server closes the connection");
+        let head = String::from_utf8_lossy(&got[..got.len().min(300)]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        assert!(
+            !got.ends_with(b"\r\n0\r\n\r\n"),
+            "the response was finished, as if the answer were whole"
+        );
+        assert!(got.len() < 16_000_000, "the whole answer was sent");
     }
 
     /// At most [`QUERIES_AT_ONCE`] queries run. One more waits for a place and takes it as soon as
@@ -3158,6 +3475,7 @@ mod tests {
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            stream_stall: STREAM_STALL,
         };
         let get = |root: Option<PathBuf>, uri: &str| {
             routes(state(root)).oneshot(

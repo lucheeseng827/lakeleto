@@ -536,12 +536,18 @@ first batch, which is where a sort or an aggregate does its work. Then it is del
 its client reads, and a client that stops reading stops it without holding up anyone else's query.
 At most 16 streams are delivered at once, each holding a thread and whatever its plan keeps in
 memory (a sort's sorted rows); a 17th is refused at once with `503` and `Retry-After: 5`, before
-it takes one of the four places. A client that stays connected without reading holds its
-stream's place until it disconnects: there is no delivery deadline, so 16 such clients refuse
-every other stream (and nothing else) until they go. This is the SQL engine's way, which reads as
-it writes. An engine that answers whole (a database's, or a remote server's) has its whole answer
-in memory until it is delivered, so its stream keeps its place among the four until then, as any
-other query does.
+it takes one of the four places. **A client that stays connected and reads none of its stream
+for 60 seconds has it cut**: the read stops, its place comes back, and its response is cut off
+rather than finished, so what it read never passes for the whole answer (the connection closes
+without the last chunk, and the Arrow stream has no end-of-stream marker). The 60 seconds are
+timed per write of at most 64 KiB, so a client that keeps reading steadily, however slowly, is
+not cut, however long its answer takes. So 16 clients that stop reading refuse every other
+stream (and nothing else) for a minute at most. **A client that keeps reading, but slowly, keeps
+its place for as long as its answer takes**: there is no minimum rate and no limit on a stream's
+total time, so 16 such clients hold every place until they finish. This is the SQL engine's way,
+which reads as it writes. An engine that answers whole (a database's, or a remote server's) has
+its whole answer in memory until it is delivered, so its stream keeps its place among the four
+until then, as any other query does.
 
 ### Read endpoints
 
@@ -894,7 +900,7 @@ tables/marts/revenue/
   .lakeleto-mart              says the directory is a mart
   v20261129T040000Z.parquet   a version, named by the UTC second it was written
   v20261130T040000Z.parquet
-  promoted/000001.json        a promotion record: which version, checked against which
+  promoted/000001.json        a promotion record: which version, checked against which, by what
   promoted/000002.json
   v20261130T040000Z.withdrawn a withdrawal
 ```
@@ -927,6 +933,33 @@ tables/marts/revenue/
   feature, which the release binaries don't have. A refresh without `--contract` checks no
   contract, whatever the one before it checked. `check`'s nulls, files and freshness gates are
   not part of promotion.
+- **A promotion record** keeps what was promoted, when, by which Lakeleto, and the checks it
+  passed: each gate's `gate`, `status` (`pass`, or `skipped` for a first version, with nothing
+  to compare it with), `reason` and `details`, as the refresh reported them. A `contract` check
+  names its contract (`id`, `version` and the `model` the version was checked as) and says
+  `"partial": true` when rules were left unchecked under `--allow-unenforced`, its details saying
+  which. A version promoted without `--contract` has no `contract` check, so the records tell
+  the two apart. A record is never rewritten, and the mart's records are its trail:
+
+  ```json
+  {
+    "record": 2,
+    "version": "v20261130T040000Z",
+    "baseline": "v20261129T040000Z",
+    "promoted_at_ms": 1796011200000,
+    "lakeleto_version": "0.6.0",
+    "checks": [
+      { "gate": "schema", "status": "pass", "reason": "no column removed or changed" },
+      { "gate": "row-count", "status": "pass", "reason": "1200 → 1188 rows: 12 fewer (1.00%), within the 10% allowed" },
+      { "gate": "contract", "status": "pass", "reason": "no violation in 1188 rows",
+        "contract": { "id": "orders", "version": "1.0.0", "model": "orders" } }
+    ]
+  }
+  ```
+
+  The contract is named by its id and version, not its text: a contract edited without a new
+  version reads the same here. Gate names and statuses are text, so a reader ignores a gate it
+  does not know, and a record a later Lakeleto writes with one still reads.
 - **One promotion at a time.** A record is created only if its number is free. A promotion that
   loses its number to another reads the records again, checks against the winner, and tries the
   next number, five times at most. Only a version newer than `@latest` may be promoted, so a slow
@@ -964,8 +997,8 @@ tables/marts/revenue/
 - **Nothing is deleted.** Lakeleto keeps every version in 0.6. Whatever prunes must keep the
   version `@latest` resolves to, however old: if refreshes stop, it is what dashboards show.
 - **`-o json`** prints the refresh: `mart`, `version`, `table` (as a new table's), `state`
-  (`promoted` or `unpromoted`), `record`, `baseline`, `gates` (as `check -o json` writes them)
-  and `latest`.
+  (`promoted` or `unpromoted`), `record`, `baseline`, `gates` (as `check -o json` writes them),
+  `contract` (with `--contract`: its `id`, `version` and `model`) and `latest`.
 
 #### A mart's version on an export
 

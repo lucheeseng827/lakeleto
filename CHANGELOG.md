@@ -31,6 +31,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     breaks it more than the contract allows is not promoted (exit 3). The contract is read and
     compiled, and the SQL engine found, before anything is written, so a refresh that could not
     be checked leaves no version. Needs the `contracts` feature, as `check --contract` does.
+  - **A promotion record names the checks it passed**: each gate's name, status, reason and
+    details, a contract by its id, version and model, and whether its pass was partial. A version
+    promoted without `--contract` has no contract check, so its record says so. `-o json` names
+    the contract too.
   - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion, the web app
     lists no versions, and Open in dagpane doesn't offer a mart.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
@@ -109,6 +113,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `503`, before it takes one of the four places. A stream from an engine that answers whole
     (database, remote) keeps its place until it is delivered, since its answer is in memory
     until then (`Engine::streams_incrementally`).
+  - **A stream its client stops reading is cut after 60 seconds.** A client that stays
+    connected and reads none of its stream for that long has it cut: the read stops, its places
+    come back, and its response is cut off rather than finished (no last chunk, no Arrow
+    end-of-stream marker), so it never passes for the whole answer. The time is per write of at
+    most 64 KiB: a client that keeps reading steadily, however slowly, is not cut, and keeps its
+    place for as long as its answer takes (there is no minimum rate or total time).
 
 ### Changed
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no

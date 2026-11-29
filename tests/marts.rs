@@ -114,6 +114,37 @@ fn refreshes_that_pass_move_latest_and_one_that_fails_leaves_it() {
 
     let source = Source::resolve(latest(&wd, "marts/revenue"), None).unwrap();
     assert_eq!(source.path, Path::new(&second.table.path));
+
+    // Each promotion's record keeps the checks it passed; the refused versions have none.
+    let records = Mart::at(&wd.path().join("marts/revenue"))
+        .unwrap()
+        .promotions()
+        .unwrap();
+    let checks = |r: &mart::Promotion| {
+        r.checks
+            .iter()
+            .map(|c| (c.gate.clone(), c.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    let pair = |g: &str, s: &str| (g.to_string(), s.to_string());
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        checks(&records[0]),
+        [pair("schema", "skipped"), pair("row-count", "skipped")]
+    );
+    assert_eq!(
+        checks(&records[1]),
+        [pair("schema", "pass"), pair("row-count", "pass")]
+    );
+    assert!(
+        records[1].checks[1].reason.contains("4 → 4 rows"),
+        "{:?}",
+        records[1]
+    );
+    assert!(records
+        .iter()
+        .flat_map(|r| &r.checks)
+        .all(|c| c.contract.is_none()));
 }
 
 /// A name another writer took between choosing it and publishing is never replaced: the rows are
@@ -486,6 +517,24 @@ mod contract {
         amount:\n        type: float\n        required: true\n        min: 0\n      \
         currency:\n        type: string\n        required: true\n        allowed: [USD, EUR]\n";
 
+    /// Promotion record `number` of the mart, as written.
+    #[cfg(feature = "contracts")]
+    fn record(dir: &Path, number: u64) -> serde_json::Value {
+        let path = dir.join(format!("wd/marts/orders/promoted/{number:06}.json"));
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    }
+
+    /// The check named `gate` in a promotion record.
+    #[cfg(feature = "contracts")]
+    fn check(record: &serde_json::Value, gate: &str) -> Option<serde_json::Value> {
+        record["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["gate"] == gate)
+            .cloned()
+    }
+
     /// The versions written so far: nothing a refused refresh may add to.
     fn versions(dir: &Path) -> usize {
         std::fs::read_dir(dir.join("wd/marts/orders"))
@@ -567,6 +616,17 @@ mod contract {
         let first = json(&first);
         assert_eq!(first["state"], "promoted");
         assert_eq!(gate(&first, "contract")["status"], "pass");
+        let named = serde_json::json!({ "id": "orders", "version": "1.0.0", "model": "orders" });
+        assert_eq!(first["contract"], named);
+        // Its record names the contract it was held to, with the other checks it passed.
+        let kept = record(d, 1);
+        let contract = check(&kept, "contract").expect("a contract check");
+        assert_eq!(
+            (&contract["status"], &contract["contract"]),
+            (&serde_json::json!("pass"), &named),
+            "{kept}"
+        );
+        assert!(check(&kept, "schema").is_some() && check(&kept, "row-count").is_some());
 
         // Breaking the contract is the only thing wrong with it: refused, kept, `@latest` stays.
         // The contract read it while it was unpromoted, without `--unpromoted`.
@@ -601,6 +661,10 @@ mod contract {
             .unwrap()
             .iter()
             .all(|g| g["name"] != "contract"));
+        // And its record says so: no contract check, where the first has one.
+        let kept = record(d, 2);
+        assert!(check(&kept, "contract").is_none(), "{kept}");
+        assert!(check(&kept, "row-count").is_some(), "{kept}");
     }
 
     /// Nothing is removed, so a refresh that could never be checked writes nothing: a contract
@@ -705,6 +769,18 @@ mod contract {
         assert!(
             stdout.contains("partially: some contract rules were left unchecked"),
             "{stdout}"
+        );
+        assert!(
+            stdout.contains("contract orders 1.0.0, model orders"),
+            "{stdout}"
+        );
+        // Its record keeps that the contract's pass was partial, and what was left unchecked.
+        let kept = record(d, 2);
+        let contract = check(&kept, "contract").expect("a contract check");
+        assert_eq!(contract["partial"], true, "{kept}");
+        assert!(
+            contract["reason"].as_str().unwrap().contains("unique"),
+            "{kept}"
         );
     }
 

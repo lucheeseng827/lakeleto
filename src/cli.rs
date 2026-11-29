@@ -1273,13 +1273,14 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 };
                 // The contract is about the version alone, so it reads its rows once, however many
                 // times another promotion makes this one check again.
-                let mut contract_gate: Option<check::Gate> = None;
+                let mut contract_gate: Option<(check::Gate, crate::mart::ContractRef)> = None;
                 let refresh = crate::mart::refresh(&wd, name, rows, from, |mart, v, baseline| {
-                    let mut gates =
+                    let gates =
                         crate::mart::gates(&ctx, &engines, mart, v, baseline, *max_row_drop)?;
+                    let mut checked = crate::mart::Checked::from(gates);
                     if let Some(prepared) = &prepared {
-                        let gate = match &contract_gate {
-                            Some(gate) => gate.clone(),
+                        let (gate, contract) = match &contract_gate {
+                            Some(done) => done.clone(),
                             None => {
                                 let source = Source::with_format(
                                     mart.version_path(v),
@@ -1287,14 +1288,22 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                                 );
                                 let result =
                                     check::run_contract(&ctx, &engines, &source, prepared)?;
-                                let gate = check::contract_gate(&result);
-                                contract_gate = Some(gate.clone());
-                                gate
+                                let done = (
+                                    check::contract_gate(&result),
+                                    crate::mart::ContractRef {
+                                        id: result.contract,
+                                        version: result.version,
+                                        model: result.model,
+                                    },
+                                );
+                                contract_gate = Some(done.clone());
+                                done
                             }
                         };
-                        gates.push(gate);
+                        checked.gates.push(gate);
+                        checked.contract = Some(contract);
                     }
-                    Ok(gates)
+                    Ok(checked)
                 })?;
                 write!(sink, "{}", render_refresh(&refresh, output)?)?;
                 code = refresh.exit_code();
@@ -2091,6 +2100,21 @@ fn render_refresh(refresh: &crate::mart::Refresh, output: Output) -> Result<Stri
             gate.name.name(),
             visible(&gate.reason)
         );
+        if let Some(c) = refresh
+            .contract
+            .as_ref()
+            .filter(|_| gate.name == crate::check::GateName::Contract)
+        {
+            let _ = writeln!(
+                out,
+                "  {:<8} {:<10}   contract {} {}, model {}",
+                "",
+                "",
+                visible(&c.id),
+                visible(&c.version),
+                visible(&c.model)
+            );
+        }
         for detail in &gate.details {
             let _ = writeln!(out, "  {:<8} {:<10}   {}", "", "", visible(detail));
         }

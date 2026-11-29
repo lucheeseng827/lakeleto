@@ -69,7 +69,8 @@ const WITHDRAWN: &str = "withdrawn";
 /// How many times a name or a promotion number is tried before giving up.
 pub const ATTEMPTS: usize = 5;
 
-/// A promotion: which version, checked against which, when. Its file's number orders it.
+/// A promotion: which version, checked against which and by what, when. Its file's number orders
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Promotion {
     /// The record's number: its file is `promoted/<number, six digits>.json`.
@@ -81,6 +82,87 @@ pub struct Promotion {
     pub baseline: Option<String>,
     pub promoted_at_ms: i64,
     pub lakeleto_version: String,
+    /// The checks it passed against `baseline`, in the order they ran. A version promoted with
+    /// `--contract` has a `contract` check naming its contract; one promoted without it has none.
+    #[serde(default)]
+    pub checks: Vec<Passed>,
+}
+
+/// A check a promoted version passed, as its record keeps it: one of the gates its refresh
+/// reported. Names and statuses are text, not the gates this Lakeleto knows, so a record that a
+/// later Lakeleto writes with a gate added still reads here: `@latest` reads the records it passes,
+/// and one it cannot read is an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passed {
+    /// `schema`, `row-count` or `contract`.
+    pub gate: String,
+    /// `pass`, or `skipped` when there was nothing to compare it with (a mart's first version).
+    pub status: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    /// Part of what the gate was asked went unchecked, and was accepted with `--allow-unenforced`:
+    /// a contract's rules this checker cannot enforce, or its `unique` rules past
+    /// `--unique-memory`. Its details say which.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// The contract a `contract` gate held the version to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractRef>,
+}
+
+/// A data contract, as a promotion names it: its id and version, and the model the version was
+/// checked as. They name the contract, not its text: a contract edited without a new version
+/// reads the same here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractRef {
+    pub id: String,
+    pub version: String,
+    pub model: String,
+}
+
+/// What a version's checks came to, for [`Mart::promote`]: promote it, keeping the checks it
+/// passed in its record, or refuse it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Promote(Vec<Passed>),
+    Refuse,
+}
+
+/// The gates a version was checked by, and the contract one of them held it to, if any.
+#[derive(Debug, Clone, Default)]
+pub struct Checked {
+    pub gates: Vec<Gate>,
+    pub contract: Option<ContractRef>,
+}
+
+impl From<Vec<Gate>> for Checked {
+    fn from(gates: Vec<Gate>) -> Checked {
+        Checked {
+            gates,
+            contract: None,
+        }
+    }
+}
+
+impl Checked {
+    /// The gates as a record keeps them.
+    fn passed(&self) -> Vec<Passed> {
+        self.gates
+            .iter()
+            .map(|g| Passed {
+                gate: g.name.name().to_string(),
+                status: g.status.name().to_string(),
+                reason: g.reason.clone(),
+                details: g.details.clone(),
+                partial: g.partial,
+                contract: self
+                    .contract
+                    .clone()
+                    .filter(|_| g.name == GateName::Contract),
+            })
+            .collect()
+    }
 }
 
 /// Where a version stands.
@@ -304,16 +386,17 @@ impl Mart {
     }
 
     /// Promote `version`, which must be here and unpromoted, if `check` passes it against the
-    /// version `@latest` resolves to (`None` for the first). `check` answers `Ok(true)` to
-    /// promote, `Ok(false)` to refuse, and an error when it could not tell.
+    /// version `@latest` resolves to (`None` for the first). `check` answers
+    /// [`Verdict::Promote`] with the checks it passed, which the record keeps,
+    /// [`Verdict::Refuse`], or an error when it could not tell.
     ///
     /// The record is created only if its number is free; when another promotion takes it first,
     /// the records are read again and `check` runs again against the new baseline, [`ATTEMPTS`]
-    /// times at most.
+    /// times at most. A record keeps the checks of the run against the baseline it names.
     pub fn promote(
         &self,
         version: &str,
-        mut check: impl FnMut(Option<&str>) -> Result<bool>,
+        mut check: impl FnMut(Option<&str>) -> Result<Verdict>,
     ) -> Result<Outcome> {
         if !self.version_path(version).is_file() {
             return Err(EngineError::Other(format!(
@@ -337,9 +420,10 @@ impl Mart {
                      newer version can be promoted, so that `@latest` stays the newest promoted"
                 )));
             }
-            if !check(latest.as_deref())? {
-                return Ok(Outcome::Refused { baseline: latest });
-            }
+            let checks = match check(latest.as_deref())? {
+                Verdict::Promote(checks) => checks,
+                Verdict::Refuse => return Ok(Outcome::Refused { baseline: latest }),
+            };
             let number = records.last().map_or(1, |r| r.record + 1);
             let record = Promotion {
                 record: number,
@@ -347,6 +431,7 @@ impl Mart {
                 baseline: latest,
                 promoted_at_ms: crate::check::now_ms(),
                 lakeleto_version: env!("CARGO_PKG_VERSION").to_string(),
+                checks,
             };
             let body = serde_json::to_vec_pretty(&record)
                 .map_err(|e| EngineError::Other(format!("encode a promotion record: {e}")))?;
@@ -436,6 +521,9 @@ pub struct Refresh {
     pub baseline: Option<String>,
     /// The checks it was promoted or refused by.
     pub gates: Vec<Gate>,
+    /// The contract its `contract` gate held it to, when one did (`--contract`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractRef>,
     /// What `@latest` resolves to now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest: Option<String>,
@@ -458,14 +546,15 @@ impl Refresh {
 /// - `rows` is called once per name tried: a name another writer took first is never replaced,
 ///   so the rows are written again under the next name, [`ATTEMPTS`] times at most.
 /// - `check` gets the mart, the version and the baseline (`None` for the first) and returns the
-///   gates; any that failed refuse the promotion, and any that could not tell is an error, the
-///   version left unpromoted either way.
-pub fn refresh(
+///   gates, with the contract one of them held the version to ([`Checked`]; a `Vec<Gate>` when
+///   none did); any that failed refuse the promotion, and any that could not tell is an error,
+///   the version left unpromoted either way. The record of a promotion keeps the gates it passed.
+pub fn refresh<C: Into<Checked>>(
     wd: &WriteDir,
     name: &str,
     mut rows: impl FnMut() -> Result<RowStream>,
     from: Origin,
-    mut check: impl FnMut(&Mart, &str, Option<&str>) -> Result<Vec<Gate>>,
+    mut check: impl FnMut(&Mart, &str, Option<&str>) -> Result<C>,
 ) -> Result<Refresh> {
     let mart = open_in(wd, name)?;
     let mut written = None;
@@ -488,16 +577,18 @@ pub fn refresh(
             mart.dir().display()
         )));
     };
-    let mut gates = Vec::new();
+    // The checks of the last run, which is the one against the baseline the outcome names.
+    let mut checked = Checked::default();
     let outcome = mart.promote(&version, |baseline| {
-        gates = check(&mart, &version, baseline)?;
-        match crate::check::overall(&gates) {
-            Status::Pass | Status::Skipped => Ok(true),
-            Status::Fail => Ok(false),
+        checked = check(&mart, &version, baseline)?.into();
+        match crate::check::overall(&checked.gates) {
+            Status::Pass | Status::Skipped => Ok(Verdict::Promote(checked.passed())),
+            Status::Fail => Ok(Verdict::Refuse),
             Status::Unknown => Err(EngineError::Other(format!(
                 "{version} of {} stays unpromoted: a check could not tell whether it passed ({})",
                 mart.dir().display(),
-                gates
+                checked
+                    .gates
                     .iter()
                     .filter(|g| g.status == Status::Unknown)
                     .map(|g| g.reason.as_str())
@@ -518,7 +609,8 @@ pub fn refresh(
         state,
         record,
         baseline,
-        gates,
+        gates: checked.gates,
+        contract: checked.contract,
     })
 }
 
@@ -777,6 +869,11 @@ mod tests {
 
     const T: i64 = 1_796_000_000; // 2026-11-30T00:53:20Z
 
+    /// A verdict that promotes, with no checks to keep.
+    fn pass() -> Verdict {
+        Verdict::Promote(Vec::new())
+    }
+
     #[test]
     fn version_names_round_trip_and_sort_in_time() {
         assert_eq!(version_name(0), "v19700101T000000Z");
@@ -827,7 +924,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut check = |base: Option<&str>| {
             seen.push(base.map(str::to_string));
-            Ok(true)
+            Ok(pass())
         };
         assert!(
             matches!(m.promote(&a, &mut check).unwrap(), Outcome::Promoted(p) if p.record == 1)
@@ -844,13 +941,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not newer than"), "{err}");
-        let err = m.promote(&c, |_| Ok(true)).unwrap_err().to_string();
+        let err = m.promote(&c, |_| Ok(pass())).unwrap_err().to_string();
         assert!(err.contains("already promoted"), "{err}");
 
         // A failed check: the version stays, unpromoted, and @latest does not move.
         let d = version(&m, T + 30);
         assert_eq!(
-            m.promote(&d, |_| Ok(false)).unwrap(),
+            m.promote(&d, |_| Ok(Verdict::Refuse)).unwrap(),
             Outcome::Refused {
                 baseline: Some(c.clone())
             }
@@ -866,7 +963,7 @@ mod tests {
     fn a_promotion_that_loses_its_number_rechecks_against_the_winner() {
         let (_d, m) = mart();
         let (base, rival, mine) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
-        m.promote(&base, |_| Ok(true)).unwrap();
+        m.promote(&base, |_| Ok(pass())).unwrap();
 
         let mut baselines = Vec::new();
         let outcome = m
@@ -874,9 +971,17 @@ mod tests {
                 baselines.push(b.map(str::to_string));
                 if baselines.len() == 1 {
                     // While this one checks, another promotion takes record 2.
-                    m.promote(&rival, |_| Ok(true)).unwrap();
+                    m.promote(&rival, |_| Ok(pass())).unwrap();
                 }
-                Ok(true)
+                // Each run says what it was checked against.
+                Ok(Verdict::Promote(vec![Passed {
+                    gate: "schema".into(),
+                    status: "pass".into(),
+                    reason: format!("against {}", b.unwrap_or("nothing")),
+                    details: Vec::new(),
+                    partial: false,
+                    contract: None,
+                }]))
             })
             .unwrap();
         assert_eq!(baselines, vec![Some(base.clone()), Some(rival.clone())]);
@@ -884,6 +989,11 @@ mod tests {
             panic!("{outcome:?}")
         };
         assert_eq!((p.record, p.baseline.as_deref()), (3, Some(rival.as_str())));
+        // The record keeps the checks of the run against the baseline it names, the winner's,
+        // not the first run's, and reads back as it was written.
+        let reasons: Vec<&str> = p.checks.iter().map(|c| c.reason.as_str()).collect();
+        assert_eq!(reasons, vec![format!("against {rival}")]);
+        assert_eq!(m.promotions().unwrap().last(), Some(&p));
         let records: Vec<String> = m
             .promotions()
             .unwrap()
@@ -902,9 +1012,9 @@ mod tests {
         let err = m
             .promote(&mine, |_| {
                 if m.latest().unwrap().is_none() {
-                    m.promote(&rival, |_| Ok(true)).unwrap();
+                    m.promote(&rival, |_| Ok(pass())).unwrap();
                 }
-                Ok(true)
+                Ok(pass())
             })
             .unwrap_err()
             .to_string();
@@ -919,8 +1029,8 @@ mod tests {
     fn withdrawing_falls_back_to_the_promotion_before() {
         let (_d, m) = mart();
         let (a, b, c) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
-        m.promote(&a, |_| Ok(true)).unwrap();
-        m.promote(&b, |_| Ok(true)).unwrap();
+        m.promote(&a, |_| Ok(pass())).unwrap();
+        m.promote(&b, |_| Ok(pass())).unwrap();
         assert!(m.withdraw(&b).unwrap());
         assert!(!m.withdraw(&b).unwrap(), "already withdrawn");
         assert_eq!(m.latest().unwrap().as_deref(), Some(a.as_str()));
@@ -930,7 +1040,7 @@ mod tests {
         let mut base = None;
         m.promote(&c, |b| {
             base = b.map(str::to_string);
-            Ok(true)
+            Ok(pass())
         })
         .unwrap();
         assert_eq!(base.as_deref(), Some(a.as_str()));
@@ -940,12 +1050,44 @@ mod tests {
         assert_eq!(m.latest().unwrap(), None);
     }
 
+    /// A record from a later Lakeleto, with a gate, a status and fields this one does not know,
+    /// still reads, and so does one with no checks at all: `@latest` resolves past both.
+    #[test]
+    fn records_with_checks_this_lakeleto_does_not_know_still_read() {
+        let (_d, m) = mart();
+        let (a, b) = (version(&m, T), version(&m, T + 10));
+        let records = m.dir().join(RECORDS);
+        std::fs::create_dir_all(&records).unwrap();
+        let record = |number: u64, v: &str, checks: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "record": number, "version": v, "baseline": null, "promoted_at_ms": 0,
+                "lakeleto_version": "9.0.0", "approved_by": "someone",
+            });
+            if !checks.is_null() {
+                body["checks"] = checks;
+            }
+            std::fs::write(records.join(format!("{number:06}.json")), body.to_string()).unwrap();
+        };
+        record(1, &a, serde_json::Value::Null);
+        assert_eq!(m.latest().unwrap().as_deref(), Some(a.as_str()));
+        assert!(m.promotions().unwrap()[0].checks.is_empty());
+        record(
+            2,
+            &b,
+            serde_json::json!([{
+                "gate": "approval", "status": "attested", "reason": "signed off", "by": "ci"
+            }]),
+        );
+        assert_eq!(m.latest().unwrap().as_deref(), Some(b.as_str()));
+        assert_eq!(m.promotions().unwrap()[1].checks[0].gate, "approval");
+    }
+
     /// A record that cannot be read leaves the latest version unknown, never an older one.
     #[test]
     fn an_unreadable_record_is_an_error_not_a_fallback() {
         let (_d, m) = mart();
         let a = version(&m, T);
-        m.promote(&a, |_| Ok(true)).unwrap();
+        m.promote(&a, |_| Ok(pass())).unwrap();
         std::fs::write(m.dir().join(RECORDS).join("000002.json"), b"{ half").unwrap();
         let err = m.latest().unwrap_err().to_string();
         assert!(err.contains("000002.json"), "{err}");
@@ -961,6 +1103,7 @@ mod tests {
                 baseline: None,
                 promoted_at_ms: 0,
                 lakeleto_version: "x".into(),
+                checks: Vec::new(),
             })
             .unwrap(),
         )
@@ -976,10 +1119,10 @@ mod tests {
         let (a, c, b) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
         let between = version(&m, T + 5);
         let newest = version(&m, T + 30);
-        m.promote(&a, |_| Ok(true)).unwrap(); // record 1
-        m.promote(&b, |_| Ok(true)).unwrap(); // record 2
+        m.promote(&a, |_| Ok(pass())).unwrap(); // record 1
+        m.promote(&b, |_| Ok(pass())).unwrap(); // record 2
         m.withdraw(&b).unwrap();
-        m.promote(&c, |_| Ok(true)).unwrap(); // record 3, older than record 2's
+        m.promote(&c, |_| Ok(pass())).unwrap(); // record 3, older than record 2's
         assert_eq!(m.latest().unwrap().as_deref(), Some(c.as_str()));
         assert_eq!(m.state(&a).unwrap(), State::Promoted);
         assert_eq!(m.state(&c).unwrap(), State::Promoted);
@@ -1023,8 +1166,8 @@ mod tests {
         let err = resolve_path(&latest, false).unwrap_err().to_string();
         assert!(err.contains("no promoted version"), "{err}");
 
-        m.promote(&a, |_| Ok(true)).unwrap();
-        m.promote(&b, |_| Ok(true)).unwrap();
+        m.promote(&a, |_| Ok(pass())).unwrap();
+        m.promote(&b, |_| Ok(pass())).unwrap();
         assert_eq!(
             resolve_path(&latest, false).unwrap(),
             Some(m.version_path(&b))
