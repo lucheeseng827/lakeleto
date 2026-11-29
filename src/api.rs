@@ -21,7 +21,7 @@
 //! | GET  | `/v1/profile?path=&scan=&format=&distributions=` | [`TableProfile`] |
 //! | GET  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=&cols=` | grid window (filter→sort→page→project; or Arrow, see below) |
 //! | GET  | `/v1/stats?path=&filter=` | column profile over the *filtered* view |
-//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote) |
+//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote, `lakeleto-mart` for a mart's version) |
 //! | GET  | `/v1/list?dir=` | file browser: subdirs + readable data files |
 //! | POST | `/v1/query` | `{sql, file?, tables[], limit?}` → `{columns, rows, capped}` (or Arrow, see below; needs `sql`) |
 //! | GET/POST | `/v1/workspaces` | list / create a workspace (the "Postman" data plane) |
@@ -1790,8 +1790,13 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             })
             .flatten()
             .and_then(|p| p.header_value());
+        // A mart's version says which it is, for a dashboard reading `@latest`; information too.
+        // The read was let through, and a server reads no unpromoted version, so no promotion
+        // record need be read to say where it stands.
+        let mart = crate::mart::served_version(&source.path)
+            .map(|(version, state)| format!("version=\"{version}\", state=\"{}\"", state.name()));
         let out = export_body(&rb, &fmt)?;
-        Ok::<_, EngineError>((out.0, out.1, out.2, provenance))
+        Ok::<_, EngineError>((out.0, out.1, out.2, provenance, mart))
     })
     .await;
     #[cfg(feature = "openlineage")]
@@ -1802,7 +1807,7 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             exported: exported.is_ok(),
         });
     }
-    let (body, mime, ext, provenance) = exported?;
+    let (body, mime, ext, provenance, mart) = exported?;
 
     let headers = [
         (header::CONTENT_TYPE, mime.to_string()),
@@ -1817,6 +1822,11 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             HeaderName::from_static(crate::protocol::PROVENANCE_HEADER),
             value,
         );
+    }
+    if let Some(value) = mart.and_then(|v| HeaderValue::from_str(&v).ok()) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(crate::protocol::MART_HEADER), value);
     }
     Ok(response)
 }

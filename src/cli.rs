@@ -72,6 +72,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FORMAT")]
     pub format: Option<String>,
 
+    /// Read a mart's unpromoted versions too: one that failed its checks, or is still being
+    /// checked, read by its name on the machine that holds it, to see why. Without it such a
+    /// version is refused, as every server refuses it; with it, reading one says so on stderr.
+    /// Not with `--remote-url`, nor with a command that serves (`serve`, `open`, `mcp`, `flight`).
+    #[arg(long, global = true)]
+    pub unpromoted: bool,
+
     /// Read a JSON source's rows from this place inside the document instead of detecting it:
     /// a JSON Pointer (`/data`, `/response/items`) or a top-level member name (`data`). `""`
     /// reads the document as it is, unwrapping nothing.
@@ -126,6 +133,17 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// The context a one-shot command reads under: nothing to say about the call, but whether it
+    /// may read a mart's unpromoted versions (`--unpromoted`).
+    pub fn context(&self) -> RequestContext {
+        let ctx = RequestContext::detached();
+        if self.unpromoted {
+            ctx.with_unpromoted()
+        } else {
+            ctx
+        }
+    }
+
     /// The output format: `-o` when given, else the one `--out`'s extension names, else `table`.
     pub fn output(&self) -> Output {
         self.output
@@ -357,6 +375,29 @@ pub enum Cmd {
         /// Shorthand for a single table registered as `t`.
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Write the result as a new version of the mart `<name>` (1 or 2 parts), and promote it
+        /// if it passes its checks against the version `<name>@latest` resolves to: no
+        /// column removed or changed, and no more than `--max-row-drop` percent of the rows gone.
+        /// A version that fails stays, unpromoted, and the command exits 3. See CONFIG "Marts".
+        #[arg(long)]
+        version: bool,
+        /// With `--version`: the share of rows a new version may lose against `@latest`, in
+        /// percent, before it is not promoted.
+        #[arg(
+            long,
+            value_name = "PCT",
+            requires = "version",
+            default_value_t = crate::check::DEFAULT_MAX_ROW_DROP
+        )]
+        max_row_drop: u32,
+        /// Withdraw this promoted version of the mart `<name>`: `@latest` falls back to the version
+        /// promoted before it. The version stays readable by its name. Reads no table.
+        #[arg(
+            long,
+            value_name = "VERSION",
+            conflicts_with_all = ["version", "sql", "sql_file", "tables", "file"]
+        )]
+        withdraw: Option<String>,
     },
 
     /// Serve the HTTP/JSON API + embedded SPA (the backend the UI + Lakeleto Cloud speak). Needs `--features serve`.
@@ -683,7 +724,8 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
     // mid-write. That needs a portable signal handler, which std does not have and which is
     // not worth a dependency on the lean default build; when `serve` is compiled in, its
     // tokio signal handling could supply one.
-    let ctx = RequestContext::detached();
+    let ctx = cli.context();
+    refuse_unpromoted_elsewhere(cli)?;
     crate::source::set_max_decompressed(cli.max_decompressed);
     let output = cli.output();
     check_output(
@@ -1039,6 +1081,9 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             sql_file,
             tables,
             file,
+            version,
+            max_row_drop,
+            withdraw,
         } => {
             use crate::table_out::{Origin, OriginTable, WriteDir};
             // A server caps the rows it returns (`query` without a limit gets its default, a
@@ -1059,6 +1104,42 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             let wd = WriteDir::open(write_dir)?;
             // Checked before anything is read, so a bad name costs no query.
             wd.target(name)?;
+            if let Some(withdraw) = withdraw {
+                // A version's name, checked before it is any part of a path.
+                if crate::mart::parse_version(withdraw).is_none() {
+                    return Err(EngineError::Other(format!(
+                        "`{withdraw}` is not a version's name: a version is named \
+                         v<YYYYMMDD>T<HHMMSS>Z, as `create-table --version` prints it"
+                    )));
+                }
+                let dir = wd.existing_dir(name).map_err(|e| match e {
+                    // Not there at all: no mart of that name.
+                    EngineError::Forbidden(_)
+                        if !wd.target(name).is_ok_and(|t| t.with_extension("").exists()) =>
+                    {
+                        EngineError::Other(format!(
+                            "there is no mart `{name}` under {}",
+                            wd.path().display()
+                        ))
+                    }
+                    e => e,
+                })?;
+                let mart = crate::mart::Mart::at(&dir).ok_or_else(|| {
+                    EngineError::Other(format!(
+                        "{} is not a mart, so it has no version to withdraw",
+                        dir.display()
+                    ))
+                })?;
+                let withdrawn = mart.withdraw(withdraw)?;
+                let latest = mart.latest()?;
+                write!(
+                    sink,
+                    "{}",
+                    render_withdrawal(&mart, withdraw, withdrawn, latest.as_deref(), output)?
+                )?;
+                sink.finish()?;
+                return Ok(code);
+            }
             let from_file = match sql_file {
                 Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
                     EngineError::Other(format!("--sql-file {}: {e}", path.display()))
@@ -1080,37 +1161,57 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                     })
                     .collect(),
             };
-            let stream = match sql {
-                Some(q) => {
-                    if cli.engine == EngineChoice::Local {
-                        return Err(EngineError::UnsupportedOperation {
-                            engine: "local".to_string(),
-                            op: "run SQL".to_string(),
-                            hint: "the local reader has no SQL planner — use `--engine sql` \
-                                   (build with `--features sql`) or `--engine remote`, or leave \
-                                   out `--sql` to copy one table"
-                                .to_string(),
-                        });
-                    }
-                    let engine = engines_for(cli)?.resolve(Need::Query(&named))?;
+            match sql {
+                Some(_) if cli.engine == EngineChoice::Local => {
+                    return Err(EngineError::UnsupportedOperation {
+                        engine: "local".to_string(),
+                        op: "run SQL".to_string(),
+                        hint: "the local reader has no SQL planner — use `--engine sql` (build \
+                               with `--features sql`) or `--engine remote`, or leave out `--sql` \
+                               to copy one table"
+                            .to_string(),
+                    });
+                }
+                None if named.len() != 1 => {
+                    return Err(EngineError::Other(
+                        "without `--sql` a new table is a copy of one table — give exactly one, \
+                         or the SQL that combines them"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
+            let engines = engines_for(cli)?;
+            // Called again for each name a version tries, since a name taken by another writer is
+            // never replaced.
+            let rows = || -> Result<RowStream> {
+                match sql {
                     // Streamed and uncapped, as `query` is: the rows go to disk as the engine
                     // produces them, so memory is one batch however big the table.
-                    engine.query_stream(&ctx, q, &named, None)?
-                }
-                None => {
-                    let [one] = named.as_slice() else {
-                        return Err(EngineError::Other(
-                            "without `--sql` a new table is a copy of one table — give exactly \
-                             one, or the SQL that combines them"
-                                .to_string(),
-                        ));
-                    };
-                    let engine = engines_for(cli)?.resolve(Need::Read(&one.source))?;
-                    RowStream::from_batch(engine.preview(&ctx, &one.source, usize::MAX)?)
+                    Some(q) => engines
+                        .resolve(Need::Query(&named))?
+                        .query_stream(&ctx, q, &named, None),
+                    None => {
+                        let one = &named[0].source;
+                        let engine = engines.resolve(Need::Read(one))?;
+                        Ok(RowStream::from_batch(engine.preview(
+                            &ctx,
+                            one,
+                            usize::MAX,
+                        )?))
+                    }
                 }
             };
-            let table = wd.write(name, stream, from)?;
-            write!(sink, "{}", render_new_table(&table, output)?)?;
+            if *version {
+                let refresh = crate::mart::refresh(&wd, name, rows, from, |mart, v, baseline| {
+                    crate::mart::gates(&ctx, &engines, mart, v, baseline, *max_row_drop)
+                })?;
+                write!(sink, "{}", render_refresh(&refresh, output)?)?;
+                code = refresh.exit_code();
+            } else {
+                let table = wd.write(name, rows()?, from)?;
+                write!(sink, "{}", render_new_table(&table, output)?)?;
+            }
         }
         #[cfg(feature = "serve")]
         Cmd::Serve {
@@ -1322,6 +1423,62 @@ fn random_suffix() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
+}
+
+/// `--unpromoted` reads a mart's unpromoted versions on the machine that holds them. A server
+/// never serves one, so a command that serves refuses it, and `--remote-url` reads another
+/// machine's, which its server would refuse.
+fn refuse_unpromoted_elsewhere(cli: &Cli) -> Result<()> {
+    if !cli.unpromoted {
+        return Ok(());
+    }
+    let serves = match &cli.cmd {
+        #[cfg(feature = "serve")]
+        Cmd::Serve { .. } | Cmd::Open { .. } => true,
+        #[cfg(feature = "mcp")]
+        Cmd::Mcp { .. } => true,
+        #[cfg(feature = "flight")]
+        Cmd::Flight { .. } => true,
+        _ => false,
+    };
+    if serves {
+        return Err(EngineError::Other(format!(
+            "`{} --unpromoted`: a mart's unpromoted version failed its checks or is still being \
+             checked, and nothing serves one — read it with the CLI on this machine instead",
+            command_name(&cli.cmd)
+        )));
+    }
+    if uses_remote(cli) {
+        return Err(EngineError::Other(
+            "`--unpromoted` with `--remote-url`: a server never serves a mart's unpromoted \
+             version — read it with the CLI on the machine that holds it"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `source` resolved as this command reads: under its context, so `--unpromoted` reaches the
+/// mart check, with a note on stderr when what it names is an unpromoted version.
+fn resolve_local(cli: &Cli, path: &Path, format: Option<&str>) -> Result<Source> {
+    let source = Source::resolve_in(
+        path,
+        format,
+        &cli.context(),
+        crate::source::RemoteProbe::Ambient,
+    )?;
+    if cli.unpromoted {
+        if let Ok(Some((mart, version, crate::mart::State::Unpromoted))) =
+            crate::mart::version_of(&source.path)
+        {
+            eprintln!(
+                "lakeleto: reading {version} of the mart {}, which is NOT promoted: it failed its \
+                 checks or is still being checked",
+                mart.dir().display()
+            );
+        }
+    }
+    Ok(source)
 }
 
 /// The subcommand's name as it is typed, for messages.
@@ -1665,7 +1822,7 @@ fn diff_side(cli: &Cli, path: &Path) -> Result<(Source, Option<crate::snapshot::
         let source = if remote {
             Source::unresolved(path, format)?
         } else {
-            Source::resolve(path, format)?
+            resolve_local(cli, path, format)?
         };
         with_source_flags(cli, source)
     })
@@ -1688,7 +1845,7 @@ fn source_for(cli: &Cli, path: &Path) -> Result<Source> {
     let source = if uses_remote(cli) {
         Source::unresolved(path, cli.format.as_deref())?
     } else {
-        Source::resolve(path, cli.format.as_deref())?
+        resolve_local(cli, path, cli.format.as_deref())?
     };
     with_source_flags(cli, source)
 }
@@ -1795,6 +1952,112 @@ fn render_new_table(table: &crate::table_out::NewTable, output: Output) -> Resul
             table.rows,
             table.bytes,
             table.columns.join(", ")
+        )),
+    }
+}
+
+/// `create-table --version`'s report: the version, what it was checked against, and whether
+/// `@latest` moved to it.
+#[cfg(feature = "parquet-out")]
+fn render_refresh(refresh: &crate::mart::Refresh, output: Output) -> Result<String> {
+    use std::fmt::Write as _;
+
+    use crate::diff::visible;
+    use crate::mart::State;
+
+    let json = |v: std::result::Result<String, serde_json::Error>| {
+        v.map(|s| s + "\n")
+            .map_err(|e| EngineError::Other(format!("encode the refresh: {e}")))
+    };
+    match output {
+        Output::Json => return json(serde_json::to_string_pretty(refresh)),
+        Output::Ndjson => return json(serde_json::to_string(refresh)),
+        _ => {}
+    }
+    let t = &refresh.table;
+    let mut out = String::new();
+    let _ = writeln!(out, "mart      {}", visible(&refresh.mart));
+    let _ = writeln!(
+        out,
+        "version   {}  ({} rows, {} bytes)",
+        refresh.version, t.rows, t.bytes
+    );
+    let _ = writeln!(out, "  path:    {}", visible(&t.path));
+    let _ = writeln!(out, "  columns: {}", visible(&t.columns.join(", ")));
+    match &refresh.baseline {
+        Some(b) => {
+            let _ = writeln!(out, "checked   against {b}, what `@latest` resolved to");
+        }
+        None => {
+            let _ = writeln!(out, "checked   against nothing: the mart's first promotion");
+        }
+    }
+    out.push('\n');
+    for gate in &refresh.gates {
+        let _ = writeln!(
+            out,
+            "  {:<8} {:<10} {}",
+            gate.status.name().to_ascii_uppercase(),
+            gate.name.name(),
+            visible(&gate.reason)
+        );
+        for detail in &gate.details {
+            let _ = writeln!(out, "  {:<8} {:<10}   {}", "", "", visible(detail));
+        }
+    }
+    out.push('\n');
+    let latest = refresh.latest.as_deref().unwrap_or("nothing");
+    match refresh.state {
+        State::Promoted => {
+            let _ = writeln!(
+                out,
+                "result    PROMOTED (record {}): `@latest` is {latest}",
+                refresh.record.unwrap_or_default()
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "result    NOT PROMOTED: `@latest` is still {latest}. The version stays, \
+                 unpromoted: read it with `--unpromoted` to see why"
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// `create-table --withdraw`'s report.
+#[cfg(feature = "parquet-out")]
+fn render_withdrawal(
+    mart: &crate::mart::Mart,
+    version: &str,
+    withdrawn: bool,
+    latest: Option<&str>,
+    output: Output,
+) -> Result<String> {
+    let mart_dir = mart.dir().display().to_string();
+    let body = serde_json::json!({
+        "mart": mart_dir,
+        "version": version,
+        "withdrawn": withdrawn,
+        "latest": latest,
+    });
+    let json = |v: std::result::Result<String, serde_json::Error>| {
+        v.map(|s| s + "\n")
+            .map_err(|e| EngineError::Other(format!("encode the withdrawal: {e}")))
+    };
+    match output {
+        Output::Json => json(serde_json::to_string_pretty(&body)),
+        Output::Ndjson => json(serde_json::to_string(&body)),
+        _ => Ok(format!(
+            "{} {version} of {}\n`@latest` is {}\n",
+            if withdrawn {
+                "withdrew"
+            } else {
+                "already withdrawn:"
+            },
+            crate::diff::visible(&mart_dir),
+            latest.unwrap_or("nothing: no promoted version is left")
         )),
     }
 }

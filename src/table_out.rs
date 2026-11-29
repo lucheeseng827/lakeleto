@@ -210,8 +210,45 @@ impl WriteDir {
 
     /// Write `stream` as the new table `name`, recording `from` as its origin.
     ///
-    /// The rows are written as they arrive, so memory is one batch however large the result.
+    /// The rows are written as they arrive, so memory is one batch however large the result. A
+    /// name inside a mart ([`crate::mart`]) is refused: a mart holds only its versions.
     pub fn write(&self, name: &str, stream: RowStream, from: Origin) -> Result<NewTable> {
+        self.write_as(name, stream, from, Landing::Table)
+    }
+
+    /// Write `stream` as a version of the mart it is named inside: `name` is `<mart>/<version>`,
+    /// and the directory it lands in must be a mart. What `create-table --version` writes with.
+    pub(crate) fn write_version(
+        &self,
+        name: &str,
+        stream: RowStream,
+        from: Origin,
+    ) -> Result<NewTable> {
+        self.write_as(name, stream, from, Landing::Mart)
+    }
+
+    /// The directory `name` names, which must exist, resolved and inside the root: a mart that
+    /// is already there, reached through no symlink to elsewhere.
+    #[cfg(feature = "parquet-out")]
+    pub(crate) fn existing_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.target(name)?.with_extension("");
+        self.confine(name, &dir)
+    }
+
+    /// The directory `name` names, its parts all directories, created inside the root as a
+    /// table's directories are, and resolved: where a mart is kept.
+    pub(crate) fn create_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.target(name)?.with_extension("");
+        self.make_dir(name, &dir)
+    }
+
+    fn write_as(
+        &self,
+        name: &str,
+        stream: RowStream,
+        from: Origin,
+        into: Landing,
+    ) -> Result<NewTable> {
         let dest = self.target(name)?;
         if dest.symlink_metadata().is_ok() {
             // Checked again, atomically, at the publish; this is only the early, cheap answer that
@@ -221,23 +258,24 @@ impl WriteDir {
         let parent = dest
             .parent()
             .expect("a target is always inside the write dir");
-        // Checked before anything is created: `create_dir_all` follows a symlink it meets, so a
-        // part of the name that is already a symlink to elsewhere would have it build directories
-        // outside the root before any later check could refuse. The deepest part that exists, a
-        // symlink included, must resolve inside the root. The root itself always exists, so the
-        // walk ends there at the latest.
-        let mut existing = parent;
-        while existing.symlink_metadata().is_err() {
-            existing = existing
-                .parent()
-                .expect("a target's ancestors lead to the write dir, which exists");
+        let real_parent = self.make_dir(name, parent)?;
+        match (into, crate::mart::Mart::at(&real_parent).is_some()) {
+            (Landing::Table, true) => {
+                return Err(EngineError::Conflict(format!(
+                    "`{name}` would be written inside the mart {}, which holds only its \
+                     versions — write a version with `lakeleto create-table <mart> --version`, \
+                     or pick a name outside it",
+                    real_parent.display()
+                )))
+            }
+            (Landing::Mart, false) => {
+                return Err(EngineError::Other(format!(
+                    "{} is not a mart, so `{name}` is not a version of one",
+                    real_parent.display()
+                )))
+            }
+            _ => {}
         }
-        self.confine(name, existing)?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| EngineError::Other(format!("create the directory for `{name}`: {e}")))?;
-        // And again after, on the directory the table actually lands in, for a symlink put in
-        // place between the check above and the creation.
-        let real_parent = self.confine(name, parent)?;
         let dest = real_parent.join(dest.file_name().expect("a target names a file"));
 
         let mut tmp = TempFile::create(&real_parent)?;
@@ -328,7 +366,37 @@ fn conform(name: &str, schema: &SchemaRef, i: usize, batch: RecordBatch) -> Resu
     )
 }
 
+/// What a write may land in.
+#[derive(Debug, Clone, Copy)]
+enum Landing {
+    /// Anywhere but a mart.
+    Table,
+    /// A mart: the write is one of its versions.
+    Mart,
+}
+
 impl WriteDir {
+    /// Create `dir`, inside the root, for `name`, and return it resolved.
+    ///
+    /// Checked before anything is created: `create_dir_all` follows a symlink it meets, so a part
+    /// of the name that is already a symlink to elsewhere would have it build directories outside
+    /// the root before any later check could refuse. The deepest part that exists, a symlink
+    /// included, must resolve inside the root. The root itself always exists, so the walk ends
+    /// there at the latest. And checked again after, on the directory itself, for a symlink put in
+    /// place between the check and the creation.
+    fn make_dir(&self, name: &str, dir: &Path) -> Result<PathBuf> {
+        let mut existing = dir;
+        while existing.symlink_metadata().is_err() {
+            existing = existing
+                .parent()
+                .expect("a target's ancestors lead to the write dir, which exists");
+        }
+        self.confine(name, existing)?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| EngineError::Other(format!("create the directory for `{name}`: {e}")))?;
+        self.confine(name, dir)
+    }
+
     /// `path`, resolved, when it is inside the root; a refusal naming `name` when it is not, or
     /// cannot be resolved (a dangling symlink).
     fn confine(&self, name: &str, path: &Path) -> Result<PathBuf> {
@@ -436,6 +504,28 @@ fn random_suffix() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
+}
+
+/// Publish `bytes` as the new file `dest` in `dir`: written whole to a hidden temporary file
+/// beside it, synced, and given its name by the create-only hard link a table gets, so it appears
+/// whole or not at all and never replaces a file. `AlreadyExists` when `dest` is taken.
+pub(crate) fn publish_file(dir: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = TempFile::create(dir).map_err(|e| match e {
+        EngineError::Io(e) => e,
+        e => std::io::Error::other(e.to_string()),
+    })?;
+    {
+        let file = tmp.file.as_mut().expect("a fresh temp file is open");
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    tmp.publish_new(dest)?;
+    // The new name is in the directory, which is synced too: a promotion record or a withdrawal
+    // reported made must survive a power loss, or `@latest` would move back without a word.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// The hidden file a table is written to before it has a name, removed unless published.

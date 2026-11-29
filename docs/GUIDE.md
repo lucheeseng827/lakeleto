@@ -579,6 +579,32 @@ That writes `./tables/marts/revenue_by_city.parquet`. Lakeleto never replaces a 
 again and it refuses, so pick a new name (`marts/revenue_by_city_2026_07`). `--sql-file
 mart.sql` reads the SQL from a file.
 
+### Refresh a table every day: a mart
+
+An answer a dashboard reads every morning is a **mart**: each run writes a new version, and
+`@latest` names the newest one that passed its checks.
+
+```bash
+lakeleto create-table marts/revenue --version --write-dir ./tables \
+  --table orders=./orders.parquet --sql-file revenue.sql
+```
+
+The first run writes `./tables/marts/revenue/v<UTC timestamp>.parquet` and promotes it. Each run
+after that checks its version against the one before: no column removed or changed, and no more
+than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). A version that passes moves
+`@latest`; one that fails stays where it is, unpromoted, the command exits `3`, and dashboards
+keep showing the last good one.
+
+```bash
+lakeleto head ./tables/marts/revenue@latest
+lakeleto head --unpromoted ./tables/marts/revenue/v20261130T040000Z.parquet   # why did it fail?
+lakeleto create-table marts/revenue --write-dir ./tables --withdraw v20261130T040000Z
+```
+
+A server reads it the same way: `/v1/export?path=./tables/marts/revenue@latest` is always the
+latest good version, and its `lakeleto-mart` header says which. A version that failed its checks
+is never served. CONFIG's "Marts" has the rest.
+
 In the browser, start the server with `lakeleto serve --write-dir ./tables`, and **Save as
 table…** appears in two places:
 

@@ -1,0 +1,768 @@
+//! Marts: versions written by `create-table --version`, promoted by their checks, read by
+//! `@latest` — through the library, the CLI and the server.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use lakeleto::error::EngineError;
+use lakeleto::mart::{self, Mart, Refresh, State};
+use lakeleto::table_out::{Origin, WriteDir};
+use lakeleto::{EngineRegistry, LocalReaderEngine, RequestContext, RowStream, Source};
+
+/// `rows` cities and their revenue; `extra` adds a column.
+fn batch(rows: usize, extra: bool) -> RecordBatch {
+    let mut fields = vec![
+        Field::new("city", DataType::Utf8, false),
+        Field::new("revenue", DataType::Int64, false),
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(
+            (0..rows).map(|i| format!("city{i}")).collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            (0..rows as i64).map(|i| i * 10).collect::<Vec<_>>(),
+        )),
+    ];
+    if extra {
+        fields.push(Field::new("orders", DataType::Int64, false));
+        columns.push(Arc::new(Int64Array::from(vec![1; rows])));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+fn stream(b: &RecordBatch) -> RowStream {
+    RowStream::from_batch(lakeleto::RowBatch {
+        schema: b.schema(),
+        batches: vec![b.clone()],
+    })
+}
+
+fn engines() -> EngineRegistry {
+    EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+}
+
+/// Refresh the mart `name` under `wd` with `b`, checked as `create-table --version` checks.
+fn refresh(wd: &WriteDir, name: &str, b: &RecordBatch) -> Refresh {
+    let engines = engines();
+    let ctx = RequestContext::detached();
+    mart::refresh(
+        wd,
+        name,
+        || Ok(stream(b)),
+        Origin::Query {
+            sql: None,
+            tables: Vec::new(),
+        },
+        |m, v, baseline| mart::gates(&ctx, &engines, m, v, baseline, 10),
+    )
+    .unwrap()
+}
+
+fn write_dir() -> (tempfile::TempDir, WriteDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let wd = WriteDir::open(dir.path()).unwrap();
+    (dir, wd)
+}
+
+fn latest(wd: &WriteDir, name: &str) -> PathBuf {
+    wd.path().join(format!("{name}{}", mart::LATEST))
+}
+
+// ---- the library ----------------------------------------------------------------------------
+
+#[test]
+fn refreshes_that_pass_move_latest_and_one_that_fails_leaves_it() {
+    let (_d, wd) = write_dir();
+    let first = refresh(&wd, "marts/revenue", &batch(4, false));
+    assert_eq!(first.state, State::Promoted);
+    assert_eq!((first.record, first.baseline.as_deref()), (Some(1), None));
+    assert_eq!(first.exit_code(), 0);
+
+    // A column added is allowed; the second is checked against the first.
+    let second = refresh(&wd, "marts/revenue", &batch(4, true));
+    assert_eq!(second.state, State::Promoted, "{:?}", second.gates);
+    assert_eq!(second.baseline.as_deref(), Some(first.version.as_str()));
+    assert!(second.version > first.version, "names only increase");
+    assert_eq!(second.latest.as_deref(), Some(second.version.as_str()));
+
+    // Three of four rows gone: past the 10% allowed. The version stays, unpromoted.
+    let third = refresh(&wd, "marts/revenue", &batch(1, true));
+    assert_eq!(third.state, State::Unpromoted);
+    assert_eq!(third.exit_code(), 3);
+    assert_eq!(third.latest.as_deref(), Some(second.version.as_str()));
+    assert!(Path::new(&third.table.path).is_file());
+    let fail: Vec<_> = third
+        .gates
+        .iter()
+        .filter(|g| g.status == lakeleto::check::Status::Fail)
+        .map(|g| g.name.name())
+        .collect();
+    assert_eq!(fail, ["row-count"]);
+
+    // A column removed fails the schema gate, against the version `@latest` still is.
+    let fourth = refresh(&wd, "marts/revenue", &batch(4, false));
+    assert_eq!(fourth.state, State::Unpromoted);
+    assert_eq!(fourth.baseline.as_deref(), Some(second.version.as_str()));
+
+    // The provenance in a version's footer names the version.
+    let prov = lakeleto::table_out::read_provenance(Path::new(&second.table.path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prov.name, format!("marts/revenue/{}", second.version));
+
+    let source = Source::resolve(latest(&wd, "marts/revenue"), None).unwrap();
+    assert_eq!(source.path, Path::new(&second.table.path));
+}
+
+/// A name another writer took between choosing it and publishing is never replaced: the rows are
+/// written again under a later name.
+#[test]
+fn a_name_another_writer_took_is_written_again_under_the_next() {
+    let (_d, wd) = write_dir();
+    let first = refresh(&wd, "revenue", &batch(4, false));
+    let dir = wd.path().join("revenue");
+    let b = batch(4, false);
+    let mut calls = 0;
+    let mut planted = Vec::new();
+    let engines = engines();
+    let ctx = RequestContext::detached();
+    let out = mart::refresh(
+        &wd,
+        "revenue",
+        || {
+            calls += 1;
+            if calls == 1 {
+                // The name chosen just now is the later of this second, give or take one, and the
+                // second after the newest version: take every name it could be.
+                let m = Mart::at(&dir).unwrap();
+                let newest = mart::parse_version(m.versions().unwrap().last().unwrap()).unwrap();
+                let now = lakeleto::check::now_ms() / 1000;
+                for secs in (newest + 1).max(now - 1)..=now + 1 {
+                    let v = mart::version_name(secs);
+                    std::fs::write(m.version_path(&v), b"PAR1").unwrap();
+                    planted.push(v);
+                }
+            }
+            Ok(stream(&b))
+        },
+        Origin::Query {
+            sql: None,
+            tables: Vec::new(),
+        },
+        |m, v, baseline| mart::gates(&ctx, &engines, m, v, baseline, 10),
+    )
+    .unwrap();
+    assert_eq!(calls, 2, "written twice");
+    assert!(
+        planted.iter().all(|p| out.version > *p),
+        "{planted:?} {out:?}"
+    );
+    assert_eq!(out.state, State::Promoted);
+    assert_eq!(out.baseline.as_deref(), Some(first.version.as_str()));
+}
+
+#[test]
+fn nothing_but_a_version_is_written_inside_a_mart() {
+    let (_d, wd) = write_dir();
+    refresh(&wd, "marts/revenue", &batch(2, false));
+    // A table named like a version would sort every later version after it.
+    let err = wd
+        .write(
+            "marts/revenue/v20991231T235959Z",
+            stream(&batch(1, false)),
+            Origin::Query {
+                sql: None,
+                tables: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Conflict(_)), "{err}");
+    assert!(err.to_string().contains("inside the mart"), "{err}");
+
+    // A mart's name has room for its versions, and is not inside another mart.
+    let err = mart::open_in(&wd, "a/b/c").unwrap_err().to_string();
+    assert!(err.contains("1 to 2"), "{err}");
+    refresh(&wd, "outer", &batch(2, false));
+    let err = mart::open_in(&wd, "outer/inner").unwrap_err().to_string();
+    assert!(err.contains("inside the mart"), "{err}");
+    // A table beside a mart, of the mart's own name, is another file.
+    wd.write(
+        "marts/revenue",
+        stream(&batch(1, false)),
+        Origin::Query {
+            sql: None,
+            tables: Vec::new(),
+        },
+    )
+    .unwrap();
+}
+
+/// A directory read follows symlinked directories, so a mart reached through one is found by the
+/// walk that read makes, detected or with a format named.
+#[cfg(unix)]
+#[test]
+fn a_mart_through_a_symlinked_directory_is_not_read_as_part_of_one_table() {
+    let (_d, wd) = write_dir();
+    refresh(&wd, "revenue", &batch(2, false));
+    let lake = tempfile::tempdir().unwrap();
+    std::fs::create_dir(lake.path().join("part=1")).unwrap();
+    std::fs::copy(
+        wd.path().join("revenue").join(format!(
+            "{}.parquet",
+            Mart::at(&wd.path().join("revenue"))
+                .unwrap()
+                .versions()
+                .unwrap()[0]
+        )),
+        lake.path().join("part=1/data.parquet"),
+    )
+    .unwrap();
+    // A plain partitioned directory reads.
+    Source::resolve(lake.path(), None).unwrap();
+    std::os::unix::fs::symlink(wd.path().join("revenue"), lake.path().join("part=2")).unwrap();
+    for format in [None, Some("parquet")] {
+        let err = Source::resolve(lake.path(), format)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("holds the mart"), "{format:?}: {err}");
+    }
+}
+
+#[test]
+fn an_unpromoted_version_is_read_only_by_who_asks_and_a_remote_name_is_not_resolved_here() {
+    let (_d, wd) = write_dir();
+    refresh(&wd, "revenue", &batch(4, false));
+    let bad = refresh(&wd, "revenue", &batch(1, false));
+    let path = Path::new(&bad.table.path);
+    for format in [None, Some("parquet")] {
+        let err = Source::resolve(path, format).unwrap_err();
+        assert!(
+            matches!(err, EngineError::Forbidden(_)),
+            "{format:?}: {err}"
+        );
+    }
+    let ctx = RequestContext::detached().with_unpromoted();
+    Source::resolve_in(path, None, &ctx, lakeleto::RemoteProbe::Ambient).unwrap();
+
+    // `--remote-url` sends the name as it is: the server resolves its own marts.
+    let remote = Source::unresolved("marts/revenue@latest", Some("parquet")).unwrap();
+    assert_eq!(remote.path, Path::new("marts/revenue@latest"));
+    let remote = Source::unresolved("marts/revenue@latest", None).unwrap();
+    assert_eq!(remote.path, Path::new("marts/revenue@latest"));
+}
+
+// ---- the CLI --------------------------------------------------------------------------------
+
+#[cfg(feature = "parquet-out")]
+mod cli {
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    fn lakeleto(dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_lakeleto"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("lakeleto runs")
+    }
+
+    fn json(out: &Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    fn csv(dir: &Path, name: &str, rows: usize) {
+        let mut text = "city,revenue\n".to_string();
+        for i in 0..rows {
+            text.push_str(&format!("c{i},{}\n", i * 10));
+        }
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    /// `create-table <mart> --version` copying `file`, as JSON, and its exit code.
+    fn refresh(dir: &Path, file: &str) -> (i32, serde_json::Value) {
+        let out = lakeleto(
+            dir,
+            &[
+                "create-table",
+                "marts/revenue",
+                "--version",
+                "--write-dir",
+                "wd",
+                "--file",
+                file,
+                "-o",
+                "json",
+            ],
+        );
+        (out.status.code().unwrap(), json(&out))
+    }
+
+    #[test]
+    fn two_refreshes_move_latest_a_failing_one_exits_3_and_a_withdrawal_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join("wd")).unwrap();
+        csv(d, "four.csv", 4);
+        csv(d, "one.csv", 1);
+
+        let (code, first) = refresh(d, "four.csv");
+        assert_eq!((code, first["state"].as_str()), (0, Some("promoted")));
+        let (code, second) = refresh(d, "four.csv");
+        assert_eq!((code, second["record"].as_u64()), (0, Some(2)));
+        assert_eq!(second["baseline"], first["version"]);
+        let (code, failed) = refresh(d, "one.csv");
+        assert_eq!((code, failed["state"].as_str()), (3, Some("unpromoted")));
+        assert_eq!(failed["latest"], second["version"]);
+
+        let read = |path: &str, extra: &[&str]| {
+            let mut args = vec!["head", path, "-o", "json"];
+            args.extend_from_slice(extra);
+            lakeleto(d, &args)
+        };
+        let rows = json(&read("wd/marts/revenue@latest", &[]));
+        assert_eq!(rows.as_array().map(Vec::len), Some(4), "{rows}");
+
+        // The unpromoted version, refused unless asked for, and labelled when it is.
+        let unpromoted = format!(
+            "wd/marts/revenue/{}.parquet",
+            failed["version"].as_str().unwrap()
+        );
+        let out = read(&unpromoted, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("is not promoted"));
+        let out = read(&unpromoted, &["--unpromoted"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("NOT promoted"));
+        assert_eq!(json(&out).as_array().map(Vec::len), Some(1));
+
+        // Withdrawn: `@latest` falls back; the version still reads by its name.
+        let withdraw = |v: &serde_json::Value| {
+            lakeleto(
+                d,
+                &[
+                    "create-table",
+                    "marts/revenue",
+                    "--write-dir",
+                    "wd",
+                    "--withdraw",
+                    v.as_str().unwrap(),
+                    "-o",
+                    "json",
+                ],
+            )
+        };
+        let out = json(&withdraw(&second["version"]));
+        assert_eq!(out["withdrawn"], true);
+        assert_eq!(out["latest"], first["version"]);
+        assert_eq!(json(&withdraw(&second["version"]))["withdrawn"], false);
+        let out = withdraw(&failed["version"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "an unpromoted version has nothing to withdraw"
+        );
+        let pinned = format!(
+            "wd/marts/revenue/{}.parquet",
+            second["version"].as_str().unwrap()
+        );
+        assert!(read(&pinned, &[]).status.success());
+
+        // A diff of two marts' latest versions reads them whole, not as snapshots.
+        let out = lakeleto(d, &["diff", "wd/marts/revenue@latest", &pinned]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // The mart's directory, and the one holding it, are not one table.
+        for dir_read in ["wd/marts/revenue", "wd/marts"] {
+            let out = read(dir_read, &[]);
+            assert_eq!(out.status.code(), Some(1), "{dir_read}");
+        }
+    }
+
+    #[test]
+    fn unpromoted_is_refused_where_nothing_could_serve_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = lakeleto(
+            dir.path(),
+            &[
+                "head",
+                "x",
+                "--unpromoted",
+                "--remote-url",
+                "http://127.0.0.1:9",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--remote-url"));
+        #[cfg(feature = "serve")]
+        {
+            // Refused before it binds: the address is one no server could take.
+            let out = lakeleto(
+                dir.path(),
+                &["serve", "--unpromoted", "--addr", "not-an-address"],
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("serve --unpromoted"), "{err}");
+        }
+        // A withdrawal names a version, checked before it is any part of a path.
+        std::fs::create_dir(dir.path().join("wd")).unwrap();
+        let out = lakeleto(
+            dir.path(),
+            &[
+                "create-table",
+                "m",
+                "--write-dir",
+                "wd",
+                "--withdraw",
+                "../../etc",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not a version's name"));
+        let out = lakeleto(
+            dir.path(),
+            &[
+                "create-table",
+                "m",
+                "--write-dir",
+                "wd",
+                "--withdraw",
+                "v20261130T040000Z",
+            ],
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no mart `m`"));
+        // And `--max-row-drop` means nothing without `--version`.
+        let out = lakeleto(
+            dir.path(),
+            &[
+                "create-table",
+                "t",
+                "--write-dir",
+                ".",
+                "--file",
+                "x.csv",
+                "--max-row-drop",
+                "5",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+// ---- the server -----------------------------------------------------------------------------
+
+#[cfg(feature = "serve")]
+mod server {
+    use std::sync::Arc;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use lakeleto::workspace::{LocalStore, WorkspaceStore};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn app(root: Option<&Path>, write_dir: Option<&Path>) -> axum::Router {
+        let store_dir = tempfile::tempdir().unwrap().keep();
+        let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(store_dir).unwrap());
+        lakeleto::api::router_with_writes(
+            engines(),
+            10_000,
+            None,
+            root.map(|r| std::fs::canonicalize(r).unwrap()),
+            true,
+            store,
+            write_dir.map(|w| WriteDir::open(w).unwrap()),
+        )
+    }
+
+    async fn call(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let req = Request::builder().method(method).uri(uri);
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        };
+        let resp = app.oneshot(req.unwrap()).await.unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn q(path: &Path) -> String {
+        url_escape(&path.display().to_string())
+    }
+
+    fn url_escape(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn latest_is_served_and_the_export_names_the_version() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "marts/revenue", &batch(4, false));
+        let second = refresh(&wd, "marts/revenue", &batch(5, false));
+        let at = latest(&wd, "marts/revenue");
+
+        let (st, _, body) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/schema?path={}", q(&at)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, headers, body) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/export?path={}&fmt=csv", q(&at)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body.lines().count(), 6, "a header and five rows: {body}");
+        let mart = headers
+            .get(lakeleto::protocol::MART_HEADER)
+            .expect("the mart header")
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            mart,
+            format!("version=\"{}\", state=\"promoted\"", second.version)
+        );
+        let provenance = headers
+            .get(lakeleto::protocol::PROVENANCE_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            provenance.contains(&format!("name=\"marts/revenue/{}\"", second.version)),
+            "{provenance}"
+        );
+
+        // Withdrawn, it is still read by its name, and the export says it was withdrawn.
+        let m = Mart::at(&wd.path().join("marts/revenue")).unwrap();
+        m.withdraw(&second.version).unwrap();
+        let (st, headers, _) = call(
+            app(None, None),
+            "GET",
+            &format!(
+                "/v1/export?path={}&fmt=csv",
+                q(Path::new(&second.table.path))
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(headers[lakeleto::protocol::MART_HEADER]
+            .to_str()
+            .unwrap()
+            .contains("state=\"withdrawn\""));
+        // A file that is no mart's version says nothing about one.
+        let plain = wd.path().join("plain.csv");
+        std::fs::write(&plain, "a\n1\n").unwrap();
+        let (_, headers, _) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/export?path={}&fmt=csv", q(&plain)),
+            None,
+        )
+        .await;
+        assert!(headers.get(lakeleto::protocol::MART_HEADER).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unpromoted_version_and_a_mart_directory_are_refused_on_every_route() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "revenue", &batch(4, false));
+        let bad = refresh(&wd, "revenue", &batch(1, false));
+        let unpromoted = Path::new(&bad.table.path);
+        for route in ["schema", "preview", "export", "profile"] {
+            for format in ["", "&format=parquet"] {
+                let uri = format!("/v1/{route}?path={}{format}", q(unpromoted));
+                let (st, _, body) = call(app(None, None), "GET", &uri, None).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {body}");
+                assert!(body.contains("not promoted"), "{uri}: {body}");
+            }
+        }
+        let dir = wd.path().join("revenue");
+        for path in [dir.as_path(), wd.path()] {
+            for format in ["", "&format=parquet"] {
+                let uri = format!("/v1/preview?path={}{format}", q(path));
+                let (st, _, body) = call(app(None, None), "GET", &uri, None).await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            }
+        }
+        // `@latest` on what is not a mart, and on a mart with nothing promoted.
+        let (st, _, _) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/preview?path={}", q(&wd.path().join("nothing@latest"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        mart::open_in(&wd, "empty").unwrap();
+        let (st, _, _) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/preview?path={}", q(&latest(&wd, "empty"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Under `--root`, `@latest` inside it is served, and a mart reached through a symlink to
+    /// outside it is not: the version it resolves to is checked like any other file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn latest_is_confined_to_the_root() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "revenue", &batch(4, false));
+        let (st, _, body) = call(
+            app(Some(wd.path()), None),
+            "GET",
+            &format!("/v1/preview?path={}", q(&latest(&wd, "revenue"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("revenue");
+        std::os::unix::fs::symlink(wd.path().join("revenue"), &link).unwrap();
+        let at = root.path().join(format!("revenue{}", mart::LATEST));
+        let (st, _, body) = call(
+            app(Some(root.path()), None),
+            "GET",
+            &format!("/v1/preview?path={}", q(&at)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let uniform = "outside the server root";
+        assert!(body.contains(uniform), "{body}");
+
+        // Outside the root, whatever is there — a mart, nothing, a mart through a symlink to a
+        // directory that is not one — the refusal is the same, told before anything is read.
+        std::os::unix::fs::symlink(wd.path(), root.path().join("notamart")).unwrap();
+        for path in [
+            latest(&wd, "revenue"),
+            latest(&wd, "nothing"),
+            root.path().join(format!("notamart{}", mart::LATEST)),
+        ] {
+            let (st, _, body) = call(
+                app(Some(root.path()), None),
+                "GET",
+                &format!("/v1/preview?path={}", q(&path)),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{}: {body}", path.display());
+            assert!(body.contains(uniform), "{}: {body}", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_is_not_written_inside_a_mart_over_http() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "marts/revenue", &batch(2, false));
+        let csv = wd.path().join("in.csv");
+        std::fs::write(&csv, "a\n1\n").unwrap();
+        let (st, _, body) = call(
+            app(None, Some(wd.path())),
+            "POST",
+            "/v1/tables",
+            Some(serde_json::json!({
+                "name": "marts/revenue/v20991231T235959Z",
+                "file": csv.display().to_string(),
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("inside the mart"), "{body}");
+    }
+    /// One server, running while the mart is refreshed: the next export of `@latest` is the new
+    /// version's rows, not the old one's, and the listing still shows the directory and the
+    /// versions in it.
+    #[tokio::test]
+    async fn a_running_server_serves_the_new_version_on_its_next_request() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "marts/revenue", &batch(4, false));
+        let server = app(None, None);
+        let at = latest(&wd, "marts/revenue");
+        let export = |server: axum::Router| {
+            let uri = format!("/v1/export?path={}&fmt=csv", q(&at));
+            async move { call(server, "GET", &uri, None).await }
+        };
+        let (st, headers, before) = export(server.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{before}");
+        assert_eq!(before.lines().count(), 5, "{before}");
+        let first = headers[lakeleto::protocol::MART_HEADER].clone();
+
+        let second = refresh(&wd, "marts/revenue", &batch(6, false));
+        let (st, headers, after) = export(server.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{after}");
+        assert_eq!(after.lines().count(), 7, "the new version's rows: {after}");
+        assert_ne!(headers[lakeleto::protocol::MART_HEADER], first);
+        assert!(headers[lakeleto::protocol::MART_HEADER]
+            .to_str()
+            .unwrap()
+            .contains(&second.version));
+
+        let (st, _, body) = call(
+            server.clone(),
+            "GET",
+            &format!("/v1/list?dir={}", q(&wd.path().join("marts"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains("\"revenue\""), "{body}");
+        let (st, _, body) = call(
+            server,
+            "GET",
+            &format!("/v1/list?dir={}", q(&wd.path().join("marts/revenue"))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(&format!("{}.parquet", second.version)),
+            "{body}"
+        );
+    }
+}

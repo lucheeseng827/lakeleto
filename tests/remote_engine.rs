@@ -684,6 +684,7 @@ async fn engines_lists_a_live_server() {
             flatten: None,
             max_decompressed: lakeleto::source::DEFAULT_MAX_DECOMPRESSED,
             openlineage: None,
+            unpromoted: false,
             cmd: lakeleto::cli::Cmd::Engines,
         };
         assert_eq!(lakeleto::cli::run(cli).unwrap(), 0);

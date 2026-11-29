@@ -1,0 +1,1064 @@
+//! Marts: a table refreshed by versions, none of them ever replaced (ADR-0003, "Decided:
+//! refresh").
+//!
+//! A monthly pack or a live dashboard needs "revenue by month" to mean the latest good version,
+//! which changes every run, while Lakeleto creates tables and never replaces one. A **mart** is a
+//! directory of versions under the write directory, and `marts/revenue@latest` is how a reader
+//! asks for the newest one that passed its checks:
+//!
+//! ```text
+//! marts/revenue/
+//!   .lakeleto-mart              says the directory is a mart
+//!   v20261129T040000Z.parquet   a version: a new table, named by the second it was written
+//!   v20261130T040000Z.parquet
+//!   promoted/000001.json        a promotion record: which version, checked against which
+//!   promoted/000002.json
+//!   v20261130T040000Z.withdrawn a withdrawal
+//! ```
+//!
+//! Every file is created once, by the create-only publish a table gets, and never replaced or
+//! removed.
+//!
+//! - **Versions** are named by the UTC second they were written in, and the names only increase:
+//!   a new one takes the later of the current second and the second after the newest version
+//!   there, so a clock that steps back cannot sort a new version before an old one.
+//! - **A promotion is a numbered record**, and the number is what promotions compete for. One
+//!   reads the records, takes the version [`Mart::latest`] resolves to as its baseline, runs its
+//!   checks against it, and creates the next-numbered record. If the number is taken, another
+//!   promotion won: this one reads again, checks against the winner, and tries the next number, a
+//!   few times at most. So two refreshes that overlap cannot both promote against one baseline.
+//! - **`@latest`** is the version named by the highest-numbered record whose version is not
+//!   withdrawn. Only a version that sorts after it may be promoted, so it is also the newest
+//!   promoted version that is not withdrawn.
+//! - **A version is promoted** when a record names it, **withdrawn** when it has a `.withdrawn`
+//!   marker, and otherwise **unpromoted**: it failed its checks, or is still being checked.
+//!   [`resolve_path`] serves an unpromoted version to no one who did not ask for it
+//!   (`--unpromoted` on the CLI); a withdrawn one stays readable by its exact name, so a pack that
+//!   pinned it still opens, and `@latest` never returns it.
+//! - **Reading the mart's directory as one table** is refused, and so is reading a directory that
+//!   holds one: a Parquet directory is read with every file under it, which would union every
+//!   version.
+//!
+//! A record or a listing that cannot be read is an error: `@latest` never falls back to an older
+//! version because it could not read a newer one's record.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::check::{Counting, Gate, GateName, Limits, Status};
+use crate::engine::registry::EngineRegistry;
+use crate::engine::RowStream;
+use crate::error::{EngineError, Result};
+use crate::source::{Format, Source};
+use crate::table_out::{NewTable, Origin, WriteDir, MAX_NAME_PARTS};
+use crate::RequestContext;
+
+/// The hidden file that marks a directory as a mart.
+pub const MARKER: &str = ".lakeleto-mart";
+
+/// The directory, inside a mart, that holds its promotion records.
+pub const RECORDS: &str = "promoted";
+
+/// What a path ends in to name a mart's latest promoted version.
+pub const LATEST: &str = "@latest";
+
+/// The extension of a version's withdrawal marker.
+const WITHDRAWN: &str = "withdrawn";
+
+/// How many times a name or a promotion number is tried before giving up.
+pub const ATTEMPTS: usize = 5;
+
+/// A promotion: which version, checked against which, when. Its file's number orders it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promotion {
+    /// The record's number: its file is `promoted/<number, six digits>.json`.
+    pub record: u64,
+    /// The version promoted, `v<timestamp>`.
+    pub version: String,
+    /// The version it was checked against: what `@latest` resolved to when it was promoted.
+    /// `None` for a mart's first.
+    pub baseline: Option<String>,
+    pub promoted_at_ms: i64,
+    pub lakeleto_version: String,
+}
+
+/// Where a version stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Promoted,
+    Withdrawn,
+    /// It failed its checks, or is still being checked.
+    Unpromoted,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Promoted => "promoted",
+            State::Withdrawn => "withdrawn",
+            State::Unpromoted => "unpromoted",
+        }
+    }
+}
+
+/// What [`Mart::promote`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The version is promoted: `@latest` now resolves to it.
+    Promoted(Promotion),
+    /// Its checks against `baseline` failed: it stays, unpromoted.
+    Refused { baseline: Option<String> },
+}
+
+/// A mart's directory.
+#[derive(Debug, Clone)]
+pub struct Mart {
+    dir: PathBuf,
+}
+
+impl Mart {
+    /// The mart at `dir`, or `None` when `dir` is not one.
+    pub fn at(dir: &Path) -> Option<Mart> {
+        dir.join(MARKER).is_file().then(|| Mart {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Make `dir`, which must exist, a mart: create its marker, unless it is one already. A
+    /// directory that is not a mart and already holds anything is refused: whatever is there was
+    /// not written as a version.
+    pub fn create(dir: &Path) -> Result<Mart> {
+        if let Some(mart) = Mart::at(dir) {
+            return Ok(mart);
+        }
+        // Hidden entries are not counted: another refresh making this a mart at the same moment
+        // has its marker's temporary file (`.lakeleto.*.tmp`) here before the marker.
+        let mut entries = std::fs::read_dir(dir)?;
+        if entries.any(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.'))) {
+            return Err(EngineError::Conflict(format!(
+                "{} already holds files and is not a mart — a mart's directory holds only its \
+                 versions; pick another name",
+                dir.display()
+            )));
+        }
+        let body = serde_json::json!({ "mart": 1 }).to_string();
+        match crate::table_out::publish_file(dir, &dir.join(MARKER), body.as_bytes()) {
+            Ok(()) => {}
+            // Another writer made it a mart first: as good.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(EngineError::Io(e)),
+        }
+        Ok(Mart {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Where the version `version` is.
+    pub fn version_path(&self, version: &str) -> PathBuf {
+        self.dir.join(format!("{version}.parquet"))
+    }
+
+    /// Every version's name, oldest first.
+    pub fn versions(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".parquet")) else {
+                continue;
+            };
+            if parse_version(stem).is_some() {
+                out.push(stem.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Every promotion record, in number order. One that cannot be read is an error.
+    pub fn promotions(&self) -> Result<Vec<Promotion>> {
+        self.record_numbers()?
+            .into_iter()
+            .map(|n| self.record(n))
+            .collect()
+    }
+
+    /// The numbers of the promotion records, lowest first.
+    fn record_numbers(&self) -> Result<Vec<u64>> {
+        let dir = self.dir.join(RECORDS);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(EngineError::Io(e)),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(number) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                .filter(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                out.push(number);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// The promotion record numbered `number`. One that cannot be read, or says another number
+    /// than its name, is an error.
+    fn record(&self, number: u64) -> Result<Promotion> {
+        let path = self.dir.join(RECORDS).join(format!("{number:06}.json"));
+        let bad = |why: String| {
+            EngineError::Other(format!(
+                "the promotion record {} cannot be read ({why}): the mart's latest version is not \
+                 known",
+                path.display()
+            ))
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| bad(e.to_string()))?;
+        let record: Promotion = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        if record.record != number || parse_version(&record.version).is_none() {
+            return Err(bad("it does not say what its name says".to_string()));
+        }
+        Ok(record)
+    }
+
+    /// Whether `version` has been withdrawn. A marker that cannot be looked for is an error, not
+    /// "not withdrawn": `@latest` must not return a withdrawn version because its marker could not
+    /// be read.
+    pub fn is_withdrawn(&self, version: &str) -> Result<bool> {
+        Ok(self.withdrawal_path(version).try_exists()?)
+    }
+
+    fn withdrawal_path(&self, version: &str) -> PathBuf {
+        self.dir.join(format!("{version}.{WITHDRAWN}"))
+    }
+
+    /// The version `@latest` resolves to: the one named by the highest-numbered record whose
+    /// version is not withdrawn. `None` before the first promotion, or when every one is
+    /// withdrawn.
+    ///
+    /// Records are read from the highest number down, and only as far as the first version not
+    /// withdrawn, so a mart refreshed for years costs one listing and a record or two. One that
+    /// cannot be read on the way is an error: `@latest` never passes over it to an older version.
+    pub fn latest(&self) -> Result<Option<String>> {
+        for number in self.record_numbers()?.into_iter().rev() {
+            let record = self.record(number)?;
+            if !self.is_withdrawn(&record.version)? {
+                return Ok(Some(record.version));
+            }
+        }
+        Ok(None)
+    }
+
+    fn latest_of(&self, records: &[Promotion]) -> Result<Option<String>> {
+        for r in records.iter().rev() {
+            if !self.is_withdrawn(&r.version)? {
+                return Ok(Some(r.version.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where `version` stands.
+    ///
+    /// Records are read from the highest number down, and only until one names a version older
+    /// than `version`: below it, none names `version` unless `version` was withdrawn, which is
+    /// told first. Each promotion's version is newer than `@latest` was, which is the newest
+    /// version not withdrawn, so among the versions not withdrawn a higher record always names a
+    /// newer one. A record that cannot be read on the way is an error.
+    pub fn state(&self, version: &str) -> Result<State> {
+        if self.is_withdrawn(version)? {
+            return Ok(State::Withdrawn);
+        }
+        for number in self.record_numbers()?.into_iter().rev() {
+            let record = self.record(number)?;
+            if record.version == version {
+                return Ok(State::Promoted);
+            }
+            if record.version.as_str() < version {
+                break;
+            }
+        }
+        Ok(State::Unpromoted)
+    }
+
+    /// The name the next version takes, writing at `now_ms`: the later of that second and the
+    /// second after the newest version here.
+    pub fn next_version(&self, now_ms: i64) -> Result<String> {
+        let now = now_ms.div_euclid(1000);
+        let after = self
+            .versions()?
+            .last()
+            .and_then(|v| parse_version(v))
+            .map_or(i64::MIN, |s| s + 1);
+        Ok(version_name(now.max(after)))
+    }
+
+    /// Promote `version`, which must be here and unpromoted, if `check` passes it against the
+    /// version `@latest` resolves to (`None` for the first). `check` answers `Ok(true)` to
+    /// promote, `Ok(false)` to refuse, and an error when it could not tell.
+    ///
+    /// The record is created only if its number is free; when another promotion takes it first,
+    /// the records are read again and `check` runs again against the new baseline, [`ATTEMPTS`]
+    /// times at most.
+    pub fn promote(
+        &self,
+        version: &str,
+        mut check: impl FnMut(Option<&str>) -> Result<bool>,
+    ) -> Result<Outcome> {
+        if !self.version_path(version).is_file() {
+            return Err(EngineError::Other(format!(
+                "{} has no version {version}",
+                self.dir.display()
+            )));
+        }
+        let records_dir = self.dir.join(RECORDS);
+        std::fs::create_dir_all(&records_dir)?;
+        for _ in 0..ATTEMPTS {
+            let records = self.promotions()?;
+            if records.iter().any(|r| r.version == version) {
+                return Err(EngineError::Conflict(format!(
+                    "{version} is already promoted"
+                )));
+            }
+            let latest = self.latest_of(&records)?;
+            if let Some(latest) = latest.as_deref().filter(|l| version <= *l) {
+                return Err(EngineError::Conflict(format!(
+                    "{version} is not newer than {latest}, which `@latest` resolves to: only a \
+                     newer version can be promoted, so that `@latest` stays the newest promoted"
+                )));
+            }
+            if !check(latest.as_deref())? {
+                return Ok(Outcome::Refused { baseline: latest });
+            }
+            let number = records.last().map_or(1, |r| r.record + 1);
+            let record = Promotion {
+                record: number,
+                version: version.to_string(),
+                baseline: latest,
+                promoted_at_ms: crate::check::now_ms(),
+                lakeleto_version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            let body = serde_json::to_vec_pretty(&record)
+                .map_err(|e| EngineError::Other(format!("encode a promotion record: {e}")))?;
+            let dest = records_dir.join(format!("{number:06}.json"));
+            match crate::table_out::publish_file(&records_dir, &dest, &body) {
+                Ok(()) => return Ok(Outcome::Promoted(record)),
+                // Another promotion took the number: check against it, and try the next.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(EngineError::Io(e)),
+            }
+        }
+        Err(EngineError::Other(format!(
+            "{ATTEMPTS} other promotions of {} won the number this one tried: it stays \
+             unpromoted — run one refresh of a mart at a time",
+            self.dir.display()
+        )))
+    }
+
+    /// Withdraw `version`, which must be promoted: `@latest` falls back to the promoted version
+    /// before it. `Ok(false)` when it was withdrawn already.
+    pub fn withdraw(&self, version: &str) -> Result<bool> {
+        match self.state(version)? {
+            State::Withdrawn => return Ok(false),
+            State::Unpromoted => {
+                return Err(EngineError::Other(format!(
+                    "{version} of {} is not promoted, so `@latest` never resolves to it — there is \
+                     nothing to withdraw",
+                    self.dir.display()
+                )))
+            }
+            State::Promoted => {}
+        }
+        let body = serde_json::json!({
+            "version": version,
+            "withdrawn_at_ms": crate::check::now_ms(),
+        })
+        .to_string();
+        match crate::table_out::publish_file(
+            &self.dir,
+            &self.withdrawal_path(version),
+            body.as_bytes(),
+        ) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(EngineError::Io(e)),
+        }
+    }
+}
+
+// ---- refreshing ------------------------------------------------------------------------------
+
+/// The mart `name` under `wd`, made one if it is not yet: `name` is one or two parts, since its
+/// versions take the third a table's name may have. A directory inside another mart is refused.
+pub fn open_in(wd: &WriteDir, name: &str) -> Result<Mart> {
+    if name.split('/').count() >= MAX_NAME_PARTS {
+        return Err(EngineError::Other(format!(
+            "a mart's name is 1 to {} `/`-separated parts, not `{name}`: its versions are the last \
+             of the {MAX_NAME_PARTS} a table's name may have",
+            MAX_NAME_PARTS - 1
+        )));
+    }
+    let dir = wd.create_dir(name)?;
+    if let Some(outer) = dir.ancestors().skip(1).find(|d| Mart::at(d).is_some()) {
+        return Err(EngineError::Conflict(format!(
+            "`{name}` would be inside the mart {}, which holds only its versions — pick a name \
+             outside it",
+            outer.display()
+        )));
+    }
+    Mart::create(&dir)
+}
+
+/// What one refresh of a mart came to: `-o json` writes it as it is.
+#[derive(Debug, Clone, Serialize)]
+pub struct Refresh {
+    /// The mart's directory.
+    pub mart: String,
+    /// The version written, `v<timestamp>`.
+    pub version: String,
+    pub table: NewTable,
+    pub state: State,
+    /// The promotion record's number, when it was promoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<u64>,
+    /// The version it was checked against, when there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// The checks it was promoted or refused by.
+    pub gates: Vec<Gate>,
+    /// What `@latest` resolves to now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+}
+
+impl Refresh {
+    /// `0` when the version was promoted, [`crate::check::EXIT_FAILED`] when its checks refused
+    /// it.
+    pub fn exit_code(&self) -> i32 {
+        match self.state {
+            State::Promoted => 0,
+            _ => crate::check::EXIT_FAILED,
+        }
+    }
+}
+
+/// Refresh the mart `name` under `wd`: write a new version of `rows`, check it against the version
+/// `@latest` resolves to with `check`, and promote it if every gate passes.
+///
+/// - `rows` is called once per name tried: a name another writer took first is never replaced,
+///   so the rows are written again under the next name, [`ATTEMPTS`] times at most.
+/// - `check` gets the mart, the version and the baseline (`None` for the first) and returns the
+///   gates; any that failed refuse the promotion, and any that could not tell is an error, the
+///   version left unpromoted either way.
+pub fn refresh(
+    wd: &WriteDir,
+    name: &str,
+    mut rows: impl FnMut() -> Result<RowStream>,
+    from: Origin,
+    mut check: impl FnMut(&Mart, &str, Option<&str>) -> Result<Vec<Gate>>,
+) -> Result<Refresh> {
+    let mart = open_in(wd, name)?;
+    let mut written = None;
+    for _ in 0..ATTEMPTS {
+        let version = mart.next_version(crate::check::now_ms())?;
+        match wd.write_version(&format!("{name}/{version}"), rows()?, from.clone()) {
+            Ok(table) => {
+                written = Some((version, table));
+                break;
+            }
+            // Another refresh took the name: the next one is a second later.
+            Err(EngineError::Conflict(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((version, table)) = written else {
+        return Err(EngineError::Other(format!(
+            "{ATTEMPTS} other writers took the version names this refresh of {} tried — run one \
+             refresh of a mart at a time",
+            mart.dir().display()
+        )));
+    };
+    let mut gates = Vec::new();
+    let outcome = mart.promote(&version, |baseline| {
+        gates = check(&mart, &version, baseline)?;
+        match crate::check::overall(&gates) {
+            Status::Pass | Status::Skipped => Ok(true),
+            Status::Fail => Ok(false),
+            Status::Unknown => Err(EngineError::Other(format!(
+                "{version} of {} stays unpromoted: a check could not tell whether it passed ({})",
+                mart.dir().display(),
+                gates
+                    .iter()
+                    .filter(|g| g.status == Status::Unknown)
+                    .map(|g| g.reason.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))),
+        }
+    })?;
+    let (state, record, baseline) = match outcome {
+        Outcome::Promoted(p) => (State::Promoted, Some(p.record), p.baseline),
+        Outcome::Refused { baseline } => (State::Unpromoted, None, baseline),
+    };
+    Ok(Refresh {
+        mart: mart.dir().display().to_string(),
+        latest: mart.latest()?,
+        version,
+        table,
+        state,
+        record,
+        baseline,
+        gates,
+    })
+}
+
+/// The checks a version is promoted by, against `baseline`: its columns ([`GateName::Schema`]:
+/// none removed or changed) and its rows ([`GateName::RowCount`]: no more than
+/// `max_row_drop_pct` percent fewer). Both are read from the Parquet footers, so a check costs no
+/// scan. The first version has nothing to compare with, and passes.
+pub fn gates(
+    ctx: &RequestContext,
+    engines: &EngineRegistry,
+    mart: &Mart,
+    version: &str,
+    baseline: Option<&str>,
+    max_row_drop_pct: u32,
+) -> Result<Vec<Gate>> {
+    let now = crate::check::now_ms();
+    let measure = |v: &str| {
+        let source = Source::with_format(mart.version_path(v), Format::Parquet);
+        crate::check::measure(ctx, engines, &source, Counting::Footer, now)
+    };
+    let measured = measure(version)?;
+    let base = baseline.map(measure).transpose()?;
+    let limits = Limits {
+        max_row_drop_pct,
+        ..Limits::default()
+    };
+    let (gates, _) = crate::check::judge(
+        &measured.fingerprint,
+        base.as_ref().map(|b| &b.fingerprint),
+        &limits,
+        now,
+        "the mart's first version: nothing to compare it with",
+    );
+    Ok(gates
+        .into_iter()
+        .filter(|g| matches!(g.name, GateName::Schema | GateName::RowCount))
+        .collect())
+}
+
+/// A version's name for the UTC second `secs`: `v20261129T040000Z`.
+pub fn version_name(secs: i64) -> String {
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "v{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+/// The UTC second a version's name says, or `None` for a name that is not a version's.
+pub fn parse_version(name: &str) -> Option<i64> {
+    let b = name.as_bytes();
+    if b.len() != 17 || b[0] != b'v' || b[9] != b'T' || b[16] != b'Z' {
+        return None;
+    }
+    let digits = |from: usize, to: usize| -> Option<i64> {
+        let s = name.get(from..to)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = (digits(1, 5)?, digits(5, 7)?, digits(7, 9)?);
+    let (hh, mm, ss) = (digits(10, 12)?, digits(12, 14)?, digits(14, 16)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let secs = days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss;
+    // A day past its month's end (`0231`) would name another day: not a version's name.
+    (version_name(secs) == name).then_some(secs)
+}
+
+/// Days since the epoch to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// A civil date to days since the epoch (the inverse of [`civil_from_days`]).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The version `path` is, when it is one: its mart, its name and where it stands. A mart whose
+/// records cannot be read is an error, not "not a version": an unpromoted version must not be
+/// served because its state could not be told.
+pub fn version_of(path: &Path) -> Result<Option<(Mart, String, State)>> {
+    let Some(mart) = path.parent().and_then(Mart::at) else {
+        return Ok(None);
+    };
+    let Some(version) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".parquet"))
+        .filter(|v| parse_version(v).is_some())
+    else {
+        return Ok(None);
+    };
+    let state = mart.state(version)?;
+    Ok(Some((mart, version.to_string(), state)))
+}
+
+/// The version `path` is and whether it was withdrawn, for a read [`resolve_path`] already let
+/// through to a caller that may not read unpromoted versions (every server): what it serves is
+/// then promoted unless withdrawn, so no promotion record is read. `None` for a path that is no
+/// mart's version.
+pub fn served_version(path: &Path) -> Option<(String, State)> {
+    let mart = Mart::at(path.parent()?)?;
+    let version = path.file_name()?.to_str()?.strip_suffix(".parquet")?;
+    parse_version(version)?;
+    // A marker that cannot be looked for leaves the state untold: no header, not a wrong one.
+    let state = if mart.is_withdrawn(version).ok()? {
+        State::Withdrawn
+    } else {
+        State::Promoted
+    };
+    Some((version.to_string(), state))
+}
+
+/// What `path` names once marts have had their say, for the path catalog every read goes
+/// through: `Some` with the version a `<mart>@latest` resolves to, `None` when the path stands as
+/// it is, or a refusal.
+///
+/// - `<mart>@latest` is the mart's latest promoted version; a name ending in `@latest` that is not
+///   a mart's is refused, as is one in an object store or a database, where no mart is kept.
+/// - A mart's directory is refused, and so is a directory holding one (Delta and Iceberg tables,
+///   read through their metadata, are not walked).
+/// - An unpromoted version is refused unless `unpromoted` says the reader asked for one.
+pub fn resolve_path(path: &Path, unpromoted: bool) -> Result<Option<PathBuf>> {
+    resolve_path_with(path, unpromoted, true)
+}
+
+/// [`resolve_path`]. With `walk` false, a directory that holds a mart is left for the caller to
+/// refuse in the walk it reads the directory by ([`crate::source::parquet_files_outside_marts`]),
+/// as detection does, so that a directory read walks its tree once.
+pub(crate) fn resolve_path_with(
+    path: &Path,
+    unpromoted: bool,
+    walk: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(text) = path.to_str() else {
+        return Ok(None);
+    };
+    if let Some(base) = text.strip_suffix(LATEST) {
+        if crate::source::is_object_uri(base)
+            || crate::source::is_database_uri(base)
+            || crate::catalog::is_catalog_uri(base)
+        {
+            return Err(EngineError::Other(format!(
+                "{text}: `@latest` names a mart, and marts are kept in a local write directory by \
+                 `lakeleto create-table --version`, not in an object store, a database or a \
+                 catalog"
+            )));
+        }
+        let base = Path::new(base);
+        let Some(mart) = Mart::at(base) else {
+            return Err(EngineError::Other(format!(
+                "{} is not a mart, so it has no `@latest`: a mart is written by `lakeleto \
+                 create-table <name> --version`",
+                base.display()
+            )));
+        };
+        return match mart.latest()? {
+            Some(version) => Ok(Some(mart.version_path(&version))),
+            None => Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "the mart {} has no promoted version, so `@latest` names none yet",
+                    base.display()
+                ),
+            ))),
+        };
+    }
+    if path.is_dir() {
+        if Mart::at(path).is_some() {
+            return Err(EngineError::Other(format!(
+                "{} is a mart: read `{}{LATEST}` for its latest promoted version, or one of its \
+                 versions by name",
+                path.display(),
+                path.display()
+            )));
+        }
+        if walk {
+            if let Some(inner) = mart_within(path) {
+                return Err(holds_mart(path, &inner));
+            }
+        }
+        return Ok(None);
+    }
+    if let Some((mart, version, State::Unpromoted)) = version_of(path)? {
+        if !unpromoted {
+            return Err(EngineError::Forbidden(format!(
+                "{version} of the mart {} is not promoted: it failed its checks or is still being \
+                 checked, so nothing serves it — inspect it with the CLI on the machine that holds \
+                 it (`--unpromoted`)",
+                mart.dir().display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal for reading `dir`, which holds the mart `inner`, as one table.
+pub(crate) fn holds_mart(dir: &Path, inner: &Path) -> EngineError {
+    EngineError::Other(format!(
+        "{} holds the mart {}, and read as one table it would read every version of it: read \
+         the mart by `@latest` or by version instead",
+        dir.display(),
+        inner.display()
+    ))
+}
+
+/// A mart in or under `dir`, the first found: what a Parquet directory read of `dir` would union,
+/// found by the same walk that read makes, symlinked directories included. A Delta or Iceberg
+/// table is read through its metadata, never walked, so neither is searched.
+fn mart_within(dir: &Path) -> Option<PathBuf> {
+    if dir.join("_delta_log").is_dir() || dir.join("metadata").is_dir() {
+        return None;
+    }
+    crate::source::parquet_files_outside_marts(dir).err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mart() -> (tempfile::TempDir, Mart) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revenue");
+        std::fs::create_dir(&path).unwrap();
+        let mart = Mart::create(&path).unwrap();
+        (dir, mart)
+    }
+
+    /// A version file, as `create-table --version` would leave it (its bytes do not matter here).
+    fn version(mart: &Mart, secs: i64) -> String {
+        let v = version_name(secs);
+        std::fs::write(mart.version_path(&v), b"PAR1").unwrap();
+        v
+    }
+
+    const T: i64 = 1_796_000_000; // 2026-11-30T00:53:20Z
+
+    #[test]
+    fn version_names_round_trip_and_sort_in_time() {
+        assert_eq!(version_name(0), "v19700101T000000Z");
+        assert_eq!(version_name(T), "v20261130T005320Z");
+        for secs in [0, 59, 86_399, 951_782_400, T, 4_102_444_800] {
+            let name = version_name(secs);
+            assert_eq!(parse_version(&name), Some(secs), "{name}");
+        }
+        assert!(version_name(T) < version_name(T + 1));
+        assert!(version_name(T + 86_399) < version_name(T + 86_400));
+        for bad in [
+            "v20260231T000000Z",
+            "v20261301T000000Z",
+            "v20261129T240000Z",
+            "v2026112T0000000Z",
+            "20261129T000000Z",
+            "v20261129T000000",
+            "v20261129t000000Z",
+            "v+0261129T000000Z",
+        ] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+    }
+
+    /// A new version's name is the later of now and the second after the newest one, so a clock
+    /// that steps back cannot sort it before the versions already there.
+    #[test]
+    fn version_names_only_increase() {
+        let (_d, m) = mart();
+        assert_eq!(m.next_version(T * 1000).unwrap(), version_name(T));
+        version(&m, T + 100);
+        assert_eq!(m.next_version(T * 1000).unwrap(), version_name(T + 101));
+        assert_eq!(
+            m.next_version((T + 500) * 1000 + 999).unwrap(),
+            version_name(T + 500)
+        );
+    }
+
+    /// Each promotion is checked against the one before it, and `@latest` follows the records;
+    /// a version older than `@latest`, or promoted already, is refused; a failed check promotes
+    /// nothing.
+    #[test]
+    fn promotions_are_checked_against_the_one_before() {
+        let (_d, m) = mart();
+        let (a, b, c) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
+        assert_eq!(m.latest().unwrap(), None);
+
+        let mut seen = Vec::new();
+        let mut check = |base: Option<&str>| {
+            seen.push(base.map(str::to_string));
+            Ok(true)
+        };
+        assert!(
+            matches!(m.promote(&a, &mut check).unwrap(), Outcome::Promoted(p) if p.record == 1)
+        );
+        assert!(
+            matches!(m.promote(&c, &mut check).unwrap(), Outcome::Promoted(p) if p.record == 2 && p.baseline.as_deref() == Some(a.as_str()))
+        );
+        assert_eq!(seen, vec![None, Some(a.clone())]);
+        assert_eq!(m.latest().unwrap().as_deref(), Some(c.as_str()));
+
+        // Older than @latest: refused before any check runs.
+        let err = m
+            .promote(&b, |_| panic!("not checked"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not newer than"), "{err}");
+        let err = m.promote(&c, |_| Ok(true)).unwrap_err().to_string();
+        assert!(err.contains("already promoted"), "{err}");
+
+        // A failed check: the version stays, unpromoted, and @latest does not move.
+        let d = version(&m, T + 30);
+        assert_eq!(
+            m.promote(&d, |_| Ok(false)).unwrap(),
+            Outcome::Refused {
+                baseline: Some(c.clone())
+            }
+        );
+        assert_eq!(m.state(&d).unwrap(), State::Unpromoted);
+        assert_eq!(m.latest().unwrap().as_deref(), Some(c.as_str()));
+        assert_eq!(m.state(&c).unwrap(), State::Promoted);
+    }
+
+    /// Two promotions racing for one number cannot both win: the one that loses reads again,
+    /// checks against the winner, and claims the next number.
+    #[test]
+    fn a_promotion_that_loses_its_number_rechecks_against_the_winner() {
+        let (_d, m) = mart();
+        let (base, rival, mine) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
+        m.promote(&base, |_| Ok(true)).unwrap();
+
+        let mut baselines = Vec::new();
+        let outcome = m
+            .promote(&mine, |b| {
+                baselines.push(b.map(str::to_string));
+                if baselines.len() == 1 {
+                    // While this one checks, another promotion takes record 2.
+                    m.promote(&rival, |_| Ok(true)).unwrap();
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(baselines, vec![Some(base.clone()), Some(rival.clone())]);
+        let Outcome::Promoted(p) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!((p.record, p.baseline.as_deref()), (3, Some(rival.as_str())));
+        let records: Vec<String> = m
+            .promotions()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(records, vec![base, rival, mine]);
+    }
+
+    /// The rival promotes a version that sorts after this one: this one is then older than
+    /// `@latest`, and refused rather than promoted behind it.
+    #[test]
+    fn a_rival_newer_version_wins_and_this_one_is_refused() {
+        let (_d, m) = mart();
+        let (mine, rival) = (version(&m, T), version(&m, T + 10));
+        let err = m
+            .promote(&mine, |_| {
+                if m.latest().unwrap().is_none() {
+                    m.promote(&rival, |_| Ok(true)).unwrap();
+                }
+                Ok(true)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not newer than"), "{err}");
+        assert_eq!(m.latest().unwrap().as_deref(), Some(rival.as_str()));
+    }
+
+    /// A withdrawal is a create: `@latest` falls back to the promoted version before it, and the
+    /// withdrawn one stays readable by name; withdrawing twice is not an error, and an unpromoted
+    /// version has nothing to withdraw.
+    #[test]
+    fn withdrawing_falls_back_to_the_promotion_before() {
+        let (_d, m) = mart();
+        let (a, b, c) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
+        m.promote(&a, |_| Ok(true)).unwrap();
+        m.promote(&b, |_| Ok(true)).unwrap();
+        assert!(m.withdraw(&b).unwrap());
+        assert!(!m.withdraw(&b).unwrap(), "already withdrawn");
+        assert_eq!(m.latest().unwrap().as_deref(), Some(a.as_str()));
+        assert_eq!(m.state(&b).unwrap(), State::Withdrawn);
+        assert!(m.withdraw(&c).is_err(), "not promoted");
+        // A version newer than the withdrawn one is checked against what @latest is now.
+        let mut base = None;
+        m.promote(&c, |b| {
+            base = b.map(str::to_string);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(base.as_deref(), Some(a.as_str()));
+        assert_eq!(m.latest().unwrap().as_deref(), Some(c.as_str()));
+        assert!(m.withdraw(&a).unwrap());
+        assert!(m.withdraw(&c).unwrap());
+        assert_eq!(m.latest().unwrap(), None);
+    }
+
+    /// A record that cannot be read leaves the latest version unknown, never an older one.
+    #[test]
+    fn an_unreadable_record_is_an_error_not_a_fallback() {
+        let (_d, m) = mart();
+        let a = version(&m, T);
+        m.promote(&a, |_| Ok(true)).unwrap();
+        std::fs::write(m.dir().join(RECORDS).join("000002.json"), b"{ half").unwrap();
+        let err = m.latest().unwrap_err().to_string();
+        assert!(err.contains("000002.json"), "{err}");
+        // Nor is a version whose state cannot be told served as if it were promoted.
+        let b = version(&m, T + 10);
+        assert!(resolve_path(&m.version_path(&b), false).is_err());
+        // Nor a record that says another number than its name.
+        std::fs::write(
+            m.dir().join(RECORDS).join("000002.json"),
+            serde_json::to_vec(&Promotion {
+                record: 7,
+                version: a.clone(),
+                baseline: None,
+                promoted_at_ms: 0,
+                lakeleto_version: "x".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(m.latest().is_err());
+    }
+
+    /// `state` reads records only down to one naming an older version, and still tells every
+    /// version right after a withdrawal let an older version be promoted after a newer one.
+    #[test]
+    fn a_version_is_told_by_the_records_above_it() {
+        let (_d, m) = mart();
+        let (a, c, b) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
+        let between = version(&m, T + 5);
+        let newest = version(&m, T + 30);
+        m.promote(&a, |_| Ok(true)).unwrap(); // record 1
+        m.promote(&b, |_| Ok(true)).unwrap(); // record 2
+        m.withdraw(&b).unwrap();
+        m.promote(&c, |_| Ok(true)).unwrap(); // record 3, older than record 2's
+        assert_eq!(m.latest().unwrap().as_deref(), Some(c.as_str()));
+        assert_eq!(m.state(&a).unwrap(), State::Promoted);
+        assert_eq!(m.state(&c).unwrap(), State::Promoted);
+        assert_eq!(m.state(&b).unwrap(), State::Withdrawn);
+        assert_eq!(m.state(&between).unwrap(), State::Unpromoted);
+        assert_eq!(m.state(&newest).unwrap(), State::Unpromoted);
+        // Below the record that stops it, an unreadable one is never reached; above it, it is an
+        // error, never "unpromoted".
+        std::fs::write(m.dir().join(RECORDS).join("000001.json"), b"{ half").unwrap();
+        assert_eq!(m.state(&newest).unwrap(), State::Unpromoted);
+        assert!(m.state(&between).is_err());
+    }
+
+    /// Another refresh making the directory a mart at the same moment leaves its marker's
+    /// temporary file there first: that does not make the directory "already holds files".
+    #[test]
+    fn a_marker_being_written_does_not_stop_another_making_the_mart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".lakeleto.123-00ff.tmp"), b"").unwrap();
+        Mart::create(dir.path()).unwrap();
+        assert!(Mart::at(dir.path()).is_some());
+    }
+
+    /// A directory holding files that are not versions does not become a mart.
+    #[test]
+    fn a_directory_with_files_is_not_made_a_mart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.parquet"), b"PAR1").unwrap();
+        let err = Mart::create(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("not a mart"), "{err}");
+        assert!(Mart::at(dir.path()).is_none());
+    }
+
+    /// What a path names: `@latest` resolves; the mart, or a directory holding one, is refused;
+    /// an unpromoted version only for a reader who asked; a withdrawn one by its name.
+    #[test]
+    fn paths_resolve_through_the_mart() {
+        let (d, m) = mart();
+        let (a, b, c) = (version(&m, T), version(&m, T + 10), version(&m, T + 20));
+        let latest = d.path().join("revenue@latest");
+        let err = resolve_path(&latest, false).unwrap_err().to_string();
+        assert!(err.contains("no promoted version"), "{err}");
+
+        m.promote(&a, |_| Ok(true)).unwrap();
+        m.promote(&b, |_| Ok(true)).unwrap();
+        assert_eq!(
+            resolve_path(&latest, false).unwrap(),
+            Some(m.version_path(&b))
+        );
+        m.withdraw(&b).unwrap();
+        assert_eq!(
+            resolve_path(&latest, false).unwrap(),
+            Some(m.version_path(&a))
+        );
+        // A withdrawn version is still read by its name; an unpromoted one only when asked for.
+        assert_eq!(resolve_path(&m.version_path(&b), false).unwrap(), None);
+        let err = resolve_path(&m.version_path(&c), false).unwrap_err();
+        assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+        assert_eq!(resolve_path(&m.version_path(&c), true).unwrap(), None);
+
+        // The mart's directory, and the directory above it: every version at once.
+        let err = resolve_path(m.dir(), false).unwrap_err().to_string();
+        assert!(err.contains("is a mart"), "{err}");
+        let err = resolve_path(d.path(), false).unwrap_err().to_string();
+        assert!(err.contains("holds the mart"), "{err}");
+
+        // `@latest` on what is not a mart, or where no mart is kept.
+        let err = resolve_path(&d.path().join("nothing@latest"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a mart"), "{err}");
+        let err = resolve_path(Path::new("s3://bucket/marts/revenue@latest"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local write directory"), "{err}");
+
+        // Anything else stands as it is.
+        let plain = d.path().join("plain.csv");
+        std::fs::write(&plain, "a\n1\n").unwrap();
+        assert_eq!(resolve_path(&plain, false).unwrap(), None);
+    }
+}

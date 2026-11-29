@@ -8,8 +8,8 @@ use super::{is_catalog_uri, Catalog, TableHandle};
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::source::{
-    codec_of, format_from_name, is_database_uri, is_object_uri, list_parquet_files, sniff_magic,
-    DirEntry, DirListing, Format, RemoteProbe, Source,
+    codec_of, format_from_name, is_database_uri, is_object_uri, sniff_magic, DirEntry, DirListing,
+    Format, RemoteProbe, Source,
 };
 
 /// The catalog of names that are locations: a local file or directory, an object-store URI, or a
@@ -49,33 +49,41 @@ impl PathCatalog {
         path: &Path,
         format: Option<&str>,
     ) -> Result<Source> {
+        // Detection decides marts itself (see `load_table`).
+        let Some(format) = format else {
+            return self.load_table(ctx, path).map(TableHandle::into_source);
+        };
+        // A mart is read by `@latest` or by version, and an unpromoted version by no one who did
+        // not ask for it: decided before a named format, which would otherwise skip straight past
+        // detection.
+        let resolved = crate::mart::resolve_path(path, ctx.unpromoted())?;
+        let path = resolved.as_deref().unwrap_or(path);
+        PathCatalog::resolve_as(path, format)
+    }
+
+    /// `path` read as `format`, with no mart resolved: for a reference that is another machine's
+    /// to resolve ([`Source::unresolved`]), where this machine's marts mean nothing.
+    pub(crate) fn resolve_as(path: &Path, format: &str) -> Result<Source> {
         // A catalog says what its tables are, so a format that disagrees is a mistake to report,
         // not an override to apply.
         if path.to_str().is_some_and(is_catalog_uri) {
-            let source = self.load_table(ctx, path)?.into_source();
-            return match format.map(|f| (f, Format::parse(f))) {
-                Some((_, Some(f))) if f != source.format => Err(EngineError::UnsupportedFormat {
+            let source = catalog_table(path)?.into_source();
+            return match Format::parse(format) {
+                Some(f) if f != source.format => Err(EngineError::UnsupportedFormat {
                     detail: format!(
                         "{} is a catalog table, which its catalog serves as {}; drop `--format {f}`",
                         path.display(),
                         source.format
                     ),
                 }),
-                Some((f, None)) => Err(EngineError::UnsupportedFormat {
-                    detail: format!("unknown format `{f}` (expected parquet/csv/tsv/json/iceberg)"),
-                }),
-                _ => Ok(source),
+                None => Err(unknown_format(format)),
+                Some(_) => Ok(source),
             };
         }
-        match format {
-            // The name still says how the bytes are compressed, whatever format they hold.
-            Some(f) => Format::parse(f)
-                .map(|fmt| Source::with_format(path, fmt).with_codec(codec_of(path)))
-                .ok_or_else(|| EngineError::UnsupportedFormat {
-                    detail: format!("unknown format `{f}` (expected parquet/csv/tsv/json/iceberg)"),
-                }),
-            None => self.load_table(ctx, path).map(TableHandle::into_source),
-        }
+        // The name still says how the bytes are compressed, whatever format they hold.
+        Format::parse(format)
+            .map(|fmt| Source::with_format(path, fmt).with_codec(codec_of(path)))
+            .ok_or_else(|| unknown_format(format))
     }
 
     /// List an object-store prefix as the call's identity, else as this catalog's posture allows.
@@ -180,7 +188,13 @@ impl Catalog for PathCatalog {
     /// reaches nobody else's data.
     #[cfg_attr(not(feature = "object-store"), allow(unused_variables))]
     fn load_table(&self, ctx: &RequestContext, table: &Path) -> Result<TableHandle> {
-        let path = table;
+        // A mart is read by `@latest` or by version, and an unpromoted version by no one who did
+        // not ask for it ([`crate::mart::resolve_path`]): decided before anything is detected,
+        // since a mart's directory would otherwise be read as one table of every version.
+        // A directory holding a mart is told in the walk below, which a directory read makes
+        // anyway.
+        let resolved = crate::mart::resolve_path_with(table, ctx.unpromoted(), false)?;
+        let path = resolved.as_deref().unwrap_or(table);
 
         // A snapshot address (`<table>@<snapshot>`) is `diff`'s to read, which splits it off
         // first. Anywhere else it is refused saying so, rather than reported as a file that is not
@@ -300,8 +314,13 @@ impl Catalog for PathCatalog {
             }
             // Otherwise a directory of `.parquet` files (incl. Hive-partitioned subdirs, and the
             // `foo.parquet/part-*.parquet` split-file shape) is read as one multi-file dataset.
-            if !list_parquet_files(path).is_empty() {
-                return Ok(TableHandle::new(path, Format::Parquet));
+            // A mart under it would be read as every one of its versions at once.
+            match crate::source::parquet_files_outside_marts(path) {
+                Ok(files) if !files.is_empty() => {
+                    return Ok(TableHandle::new(path, Format::Parquet));
+                }
+                Ok(_) => {}
+                Err(inner) => return Err(crate::mart::holds_mart(path, &inner)),
             }
             return Err(EngineError::UnsupportedFormat {
                 detail: format!(
@@ -346,6 +365,12 @@ fn catalog_table(path: &Path) -> Result<TableHandle> {
             path.display()
         ),
     })
+}
+
+fn unknown_format(f: &str) -> EngineError {
+    EngineError::UnsupportedFormat {
+        detail: format!("unknown format `{f}` (expected parquet/csv/tsv/json/iceberg)"),
+    }
 }
 
 /// The refusal for listing a catalog reference as a path: its catalog lists it, in a build that

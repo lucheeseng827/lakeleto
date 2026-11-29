@@ -49,6 +49,8 @@ pub mod icon;
 /// OpenLineage events: a run of `check`, `diff` or an export, sent where one is asked for.
 #[cfg(feature = "openlineage")]
 pub mod lineage;
+/// Marts: a table refreshed by versions, none replaced, read by `@latest`.
+pub mod mart;
 /// `lakeleto mcp`: the tables, read-only, to an AI agent over the Model Context Protocol.
 #[cfg(feature = "mcp")]
 pub mod mcp;

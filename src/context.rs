@@ -194,6 +194,9 @@ pub struct RequestContext {
     /// *carrier* costs nothing in a build with no database support, and gating it would mean the
     /// plane's context assembly changed shape with the OSS crate's feature flags.
     db_credentials: Option<Arc<DbCredentials>>,
+    /// Whether this caller may read a mart's unpromoted versions ([`crate::mart`]): the CLI's
+    /// `--unpromoted`, and nothing a server sets.
+    unpromoted: bool,
 }
 
 impl RequestContext {
@@ -289,6 +292,18 @@ impl RequestContext {
     pub fn with_database_credentials(mut self, credentials: DbCredentials) -> Self {
         self.db_credentials = Some(Arc::new(credentials));
         self
+    }
+
+    /// Let this caller read a mart's unpromoted versions: what `--unpromoted` asks for, on the
+    /// machine that holds them. No server sets it.
+    pub fn with_unpromoted(mut self) -> Self {
+        self.unpromoted = true;
+        self
+    }
+
+    /// Whether this caller may read a mart's unpromoted versions.
+    pub fn unpromoted(&self) -> bool {
+        self.unpromoted
     }
 
     /// What this caller may connect to a database as, if the caller said.

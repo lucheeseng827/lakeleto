@@ -7,6 +7,27 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Marts: a table refreshed by versions, read by `@latest` (protocol `1.5`).** `lakeleto
+  create-table marts/revenue --version` writes the result as a new version,
+  `marts/revenue/v<UTC timestamp>.parquet`, and promotes it if it passes its checks against the
+  version `marts/revenue@latest` resolves to: no column removed or changed, and no more than
+  `--max-row-drop` percent (10) of the rows gone, both read from the footers. A version that fails
+  stays, unpromoted, and the command exits 3. Nothing is replaced or removed: a promotion is a
+  numbered, create-only record that overlapping refreshes compete for, and the loser checks again
+  against the winner. CONFIG's "Marts" has the rules.
+  - **`<mart>@latest`** resolves on every read, by the CLI and every server route, to the newest
+    promoted version not withdrawn. A record that cannot be read is an error, never a fall back
+    to an older version.
+  - **`create-table <mart> --withdraw <version>`** withdraws a promoted version: `@latest` falls
+    back to the one before it, and the version stays readable by its name.
+  - **An unpromoted version is served by no one**: `403` over HTTP, exit 1 on the CLI, unless
+    `--unpromoted` asks for it on the machine that holds it (and stderr says it is unpromoted).
+    `--unpromoted` is refused with `--remote-url` and by `serve`, `open`, `mcp` and `flight`.
+  - **`lakeleto-mart: version="v…", state="promoted"`** on `GET /v1/export` of a version, so a
+    dashboard reading `@latest` can say which it shows; `state="withdrawn"` for a withdrawn one
+    read by name.
+  - **Not yet:** `check`'s nulls, files and freshness gates and a data contract are not part of
+    promotion, the web app lists no versions, and Open in dagpane doesn't offer a mart.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
   shape of its values: a `histogram` for a number, date or time, the ten most frequent
   `top_values` for text and booleans. The web app draws them beside each column's type in the
@@ -77,6 +98,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server takes, dashboards refreshing a saved query among them. Another waits up to 10 seconds
   for one to end, then is refused with `503` and `Retry-After: 5`. Grid windows, previews and
   profiles are not counted; diffs keep their own limit of two.
+
+### Changed
+- **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no
+  longer read by that name, on the CLI or a server: `@latest` on anything but a mart is refused.
+- **A mart's directory is not read as one table**, nor is a directory holding one: a directory is
+  read with every Parquet file under it, which would union every version. And no table is written
+  inside a mart (`409` from `POST /v1/tables`).
+- **The protocol is `1.5`**: `@latest`, the `403` for an unpromoted version, and the
+  `lakeleto-mart` header.
 
 ### Fixed
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and

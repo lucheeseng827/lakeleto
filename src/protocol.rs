@@ -34,9 +34,27 @@
 //!   `diff` asks for it); a server from before ignores it and sends them. And `distributions=`
 //!   and `shift_threshold=` on `GET /v1/diff`: the report's `distributions`, absent without them,
 //!   and `distribution` among the kinds `found` lists.
+//! - `1.5` — marts ([`crate::mart`]): a path ending in `@latest` names a mart's latest promoted
+//!   version, on every route that takes a path, and a mart's unpromoted version is refused with
+//!   `403`. And the [`MART_HEADER`] on `GET /v1/export` of a mart's version. A name ending in
+//!   `@latest` that is not a mart's is refused, where a server before read a file by that name.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.4";
+pub const PROTOCOL_VERSION: &str = "1.5";
+
+/// The response header `GET /v1/export` adds when the exported view is a version of a mart
+/// (`Lakeleto-Mart`): which version, and where it stands, as an
+/// [RFC 8941](https://www.rfc-editor.org/rfc/rfc8941) dictionary —
+///
+/// ```text
+/// lakeleto-mart: version="v20261130T040000Z", state="promoted"
+/// ```
+///
+/// `state` is `promoted`, or `withdrawn` for a version read by its name after it was withdrawn
+/// (`@latest` never resolves to one). It names what was read, so a dashboard reading
+/// `marts/revenue@latest` can say which version it shows. Members may be added; a client ignores
+/// members it does not know, and must not require the header.
+pub const MART_HEADER: &str = "lakeleto-mart";
 
 /// The response header `GET /v1/export` adds when the exported view is one table Lakeleto wrote
 /// (`Lakeleto-Provenance`): a summary of the provenance in the table's footer, as an
@@ -235,7 +253,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 4)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 5)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

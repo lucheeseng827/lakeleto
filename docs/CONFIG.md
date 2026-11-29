@@ -658,13 +658,13 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.4`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.5`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
 doesn't know.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.4`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.5`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
@@ -673,7 +673,11 @@ header on an export of a new table. `1.3` added [`GET /v1/diff`](#diff-over-http
 offers only when `endpoints` lists it. `1.4` added a column's [distribution](#distributions) to
 a profile: `histogram` and `top_values`, each absent when the profile has none to give, and
 `values`, the count a share of the column is over; [`viz`](#a-saved-querys-chart) on a saved
-query; and [a saved query's export](#a-saved-querys-export).
+query; and [a saved query's export](#a-saved-querys-export). `1.5` added [marts](#marts): a
+path ending in `@latest` names a mart's latest promoted version on every route, a mart's
+unpromoted version is a `403`, and an export of a version carries `lakeleto-mart`. It is the
+one minor that changed what a path means: a file literally named `…@latest` is no longer read by
+that name, and a directory holding a mart is no longer read as one table.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -861,3 +865,95 @@ history and cached results under `$LAKELETO_HOME`, is separate and unchanged by 
   `lakeleto create-table` streams to disk and has no cap.
 - **Self-describing.** The Parquet footer carries `lakeleto.provenance`: the name, the SQL and the
   tables it read (or the workspace run), the row count, the time and the Lakeleto version.
+
+### Marts
+
+A mart is a table refreshed by versions, none of them ever replaced: `marts/revenue@latest` is
+the newest version that passed its checks, and each version stays readable by its own name, so a
+monthly pack can pin the one it showed. It is the [new-table](#new-tables) write, run again on a
+schedule, with checks that decide what `@latest` becomes (ADR-0003, "Decided: refresh").
+
+```bash
+lakeleto create-table marts/revenue --version --write-dir ./tables \
+  --table orders=./orders.parquet --sql-file revenue.sql
+```
+
+```text
+tables/marts/revenue/
+  .lakeleto-mart              says the directory is a mart
+  v20261129T040000Z.parquet   a version, named by the UTC second it was written
+  v20261130T040000Z.parquet
+  promoted/000001.json        a promotion record: which version, checked against which
+  promoted/000002.json
+  v20261130T040000Z.withdrawn a withdrawal
+```
+
+- **A version** is a new table, `<mart>/v<timestamp>`, with the version in its provenance's
+  `name`. Names only increase: a version takes the later of the current second and the second
+  after the newest one there, so a clock that steps back cannot hide a new version behind an old
+  one. A name another writer took first is never replaced; the rows are written again under the
+  next one, five times at most, then the command fails. A mart's name is one or two parts, since
+  its versions take the third.
+- **Promotion.** Once written, the version is checked against the version `@latest` resolves to:
+  - **schema**: no column removed, and none changed in type or nullability (a column added
+    passes);
+  - **row-count**: no more than `--max-row-drop` percent of the rows gone (10 unless given).
+
+  Both are read from the Parquet footers, so a check reads no rows. The first version has nothing
+  to compare with and is promoted. A version that passes gets the next numbered record in
+  `promoted/`; one that fails stays, unpromoted, and the command exits `3`. A check that can't
+  tell is an error (exit `1`), and the version stays unpromoted too. `check`'s nulls, files and
+  freshness gates and a data contract are not part of promotion yet.
+- **One promotion at a time.** A record is created only if its number is free. A promotion that
+  loses its number to another reads the records again, checks against the winner, and tries the
+  next number, five times at most. Only a version newer than `@latest` may be promoted, so a slow
+  refresh overtaken by a newer one exits `1` with its version unpromoted. Schedule one refresh of
+  a mart at a time. A withdrawal takes no number: one made while a refresh's checks run leaves
+  that refresh checked against the version just withdrawn, so withdraw between refreshes.
+- **`<mart>@latest`** is the version named by the highest-numbered record whose version is not
+  withdrawn, resolved on each read, by the CLI and by every server route (`/v1/export?path=
+  ./tables/marts/revenue@latest`, in a dagpane `http` source, say). A mart with nothing promoted
+  is a `404`. `@latest` on anything but a mart, or on an object-store, database or catalog URI,
+  is refused. A record that cannot be read is an error: `@latest` never passes over it to an
+  older version. `lakeleto flight --table rev=…@latest` is the exception: Flight resolves its
+  tables once, when it starts, so it serves the version that was latest then until it is
+  restarted.
+- **An unpromoted version** is refused (`403` over HTTP, exit `1` on the CLI) to anyone who did
+  not ask for it. On the machine that holds it, `--unpromoted` reads it, saying on stderr that it
+  is not promoted: `lakeleto head --unpromoted ./tables/marts/revenue/v20261130T040000Z.parquet`.
+  `--unpromoted` is refused with `--remote-url` and by `serve`, `open`, `mcp` and `flight`:
+  nothing serves an unpromoted version.
+- **Withdrawal.** `lakeleto create-table marts/revenue --write-dir ./tables --withdraw
+  v20261130T040000Z` creates `v20261130T040000Z.withdrawn`, and `@latest` falls back to the
+  version promoted before it. The version stays readable by its name, so a pack that pinned it
+  still opens. Only a promoted version can be withdrawn; withdrawing one twice says so and
+  changes nothing. With every promoted version withdrawn, `@latest` names nothing (`404`), and
+  the next refresh is promoted as a first one, with nothing to check it against.
+- **The mart's directory is not a table.** Reading `marts/revenue`, or a directory holding it
+  (`marts`), is refused: a directory is read with every Parquet file under it, which would union
+  every version. And no table is written inside a mart: `create-table` and `POST /v1/tables`
+  refuse a name there (`409`), since a table named like a version would sort after every real
+  one.
+- **Under `--root`**, `<mart>@latest` is confined by `<mart>`, before its marker or records are
+  read, and the version it resolves to is confined like any file: a mart outside the root, or
+  reached through a symlink to outside it, is refused with the same `403` as any other path
+  there.
+- **Nothing is deleted.** Lakeleto keeps every version in 0.6. Whatever prunes must keep the
+  version `@latest` resolves to, however old: if refreshes stop, it is what dashboards show.
+- **`-o json`** prints the refresh: `mart`, `version`, `table` (as a new table's), `state`
+  (`promoted` or `unpromoted`), `record`, `baseline`, `gates` (as `check -o json` writes them)
+  and `latest`.
+
+#### A mart's version on an export
+
+An export of a mart's version, by `@latest` or by name, says which version it is, as an
+[RFC 8941](https://www.rfc-editor.org/rfc/rfc8941) dictionary beside
+[`lakeleto-provenance`](#provenance-on-an-export):
+
+```text
+lakeleto-mart: version="v20261130T040000Z", state="promoted"
+```
+
+`state` is `promoted`, or `withdrawn` for a version read by its name after it was withdrawn.
+Members may be added; a client ignores members it does not know, and must not require the
+header (protocol `1.5`).

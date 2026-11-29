@@ -506,7 +506,9 @@ impl Source {
     /// programming error and is refused with a message that says so.
     pub fn unresolved(path: impl AsRef<Path>, format: Option<&str>) -> Result<Source> {
         match format {
-            Some(f) => Source::resolve(path, Some(f)),
+            // Read as named, with no mart resolved: the name is the server's, and so are its
+            // marts.
+            Some(f) => PathCatalog::resolve_as(path.as_ref(), f),
             None => Ok(Source::with_format(path, Format::Unknown)),
         }
     }
@@ -657,12 +659,43 @@ pub fn size_on_disk(path: &Path) -> Option<u64> {
 /// `_` (`_SUCCESS`, `_common_metadata`, `.crc`, …) are skipped.
 pub fn list_parquet_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_parquet_files(dir, &mut out);
+    collect_parquet_files(dir, &mut out, None);
     out.sort();
     out
 }
 
-fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// [`list_parquet_files`], unless `dir` is or holds a mart ([`crate::mart`]): then the first
+/// mart's directory found, whose every version reading `dir` as one table would union. The same
+/// walk a directory read makes, so telling it costs a marker check per directory, not a walk.
+pub(crate) fn parquet_files_outside_marts(
+    dir: &Path,
+) -> std::result::Result<Vec<PathBuf>, PathBuf> {
+    let mut out = Vec::new();
+    let mut mart = None;
+    collect_parquet_files(dir, &mut out, Some(&mut mart));
+    match mart {
+        Some(mart) => Err(mart),
+        None => {
+            out.sort();
+            Ok(out)
+        }
+    }
+}
+
+fn collect_parquet_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    mut mart: Option<&mut Option<PathBuf>>,
+) {
+    if let Some(found) = mart.as_deref_mut() {
+        if found.is_some() {
+            return;
+        }
+        if crate::mart::Mart::at(dir).is_some() {
+            *found = Some(dir.to_path_buf());
+            return;
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -674,7 +707,7 @@ fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_parquet_files(&path, out);
+            collect_parquet_files(&path, out, mart.as_deref_mut());
         } else if path
             .extension()
             .and_then(|x| x.to_str())

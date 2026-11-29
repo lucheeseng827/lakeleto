@@ -42,6 +42,10 @@ pub fn entry(root: Option<&Path>, path: &str) -> Result<()> {
     if is_reference(path) {
         return Err(out_of_root());
     }
+    // `<mart>@latest` is read from `<mart>`: its marker and records are read to resolve it, so
+    // that is the path confined, before any of them is (a symlinked `<mart>` included), and the
+    // refusal is the same whatever is or isn't there.
+    let path = path.strip_suffix(crate::mart::LATEST).unwrap_or(path);
     // Walk up to the nearest existing ancestor and canonicalize it (symlinks resolved). If that
     // lies under the root the request is in-root (a missing leaf 404s later); otherwise — or when
     // nothing along the path exists — it's refused with the same error, leaking nothing.
@@ -93,6 +97,11 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
             // The planner memoizes, so this replay and the engine's own share one pass over the log.
             crate::engine::delta::plan_with_root(&source.path, Some(root))?;
         }
+        // A single file. [`entry`] checked the path it was asked for, which is this one but for a
+        // mart's `<mart>@latest`: that resolves to a version file, reached through whatever
+        // symlink the mart's directory is, and checked here like any member. A file that is not
+        // there is left for the reader to report, as `entry` leaves it.
+        _ if source.path.is_file() => canonical(root, &source.path)?,
         _ => {}
     }
     Ok(())
