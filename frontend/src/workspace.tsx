@@ -4,7 +4,7 @@
 // `Tab.view` (opaque grid state), so open tabs + their sort/filter/sql survive a reload.
 import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode, type SyntheticEvent } from "react";
 import type { Conn, DiffReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
-import { Button, Chip, filterRows, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
+import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath, isDatabaseUri } from "./api";
 import { answerNote, ResultPane } from "./chart";
 import { asChart, type ChartSpec, type ResultMode } from "./chartmath";
@@ -157,12 +157,16 @@ export function docToTabs(ws: Workspace): OpenTab[] {
 // ======================================================================
 // Workspace bar — title, switcher, and workspace-level actions
 // ======================================================================
-export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy }: {
+export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy, editing, onRenameDone, onDeleteDone }: {
   conn: Conn; engineName: string; sqlAvailable: boolean;
   workspaces: WsMeta[]; wsId: string | null;
   onSelect: (id: string) => void; onNew: () => void; onRename: () => void; onDelete: () => void;
   onExport: () => void; onImport: (file: File) => void; busy?: boolean;
+  /** The workspace's name being typed where the switcher was, or its deletion being asked. */
+  editing?: "name" | "delete" | null;
+  onRenameDone?: (typed: string | null) => void; onDeleteDone?: (yes: boolean) => void;
 }) {
+  const current = workspaces.find((w) => w.id === wsId);
   const header: CSSProperties = { display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap", padding: "var(--pad-chrome)", borderBottom: "var(--border-hairline)", background: "var(--panel)", flex: "0 0 auto" };
   return (
     <header style={header}>
@@ -178,8 +182,10 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
         </div>
       </div>
       <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>workspace</span>
-      <Select value={wsId || ""} onChange={onSelect} options={workspaces.map((w) => ({ value: w.id, label: w.name }))} title="switch workspace" style={{ minWidth: 160 }} />
-      <Button size="sm" onClick={onNew} title="new workspace">＋ New</Button>
+      {editing === "name" && current && onRenameDone
+        ? <InlineEdit key={current.id} value={current.name} label="workspace name" width={180} onDone={onRenameDone} />
+        : <Select value={wsId || ""} onChange={onSelect} options={workspaces.map((w) => ({ value: w.id, label: w.name }))} title="switch workspace" style={{ minWidth: 160 }} />}
+      <Button size="sm" onClick={onNew} title="new workspace: made at once, its name ready to type">＋ New</Button>
       <Button size="sm" onClick={onRename} disabled={!wsId} title="rename this workspace">Rename</Button>
       <Button size="sm" onClick={onExport} disabled={!wsId} title="download this workspace as a portable bundle">Export</Button>
       <label style={{ display: "inline-flex" }} title="import a workspace bundle">
@@ -187,7 +193,9 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
         <input type="file" accept=".json,application/json" style={{ display: "none" }}
           onChange={(e) => { const f = e.target.files && e.target.files[0]; if (f) onImport(f); e.currentTarget.value = ""; }} />
       </label>
-      <Button size="sm" onClick={onDelete} disabled={!wsId} title="delete this workspace">Delete</Button>
+      {editing === "delete" && current && onDeleteDone
+        ? <InlineConfirm question={`Delete "${current.name}", with its history and cached results?`} yes="Delete" onDone={onDeleteDone} />
+        : <Button size="sm" onClick={onDelete} disabled={!wsId} title="delete this workspace">Delete</Button>}
       <span style={{ flex: 1 }} />
       {busy && <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>saving…</span>}
       <ThemeToggle />
@@ -203,9 +211,11 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
 // ======================================================================
 // Tab strip — the open-tab bar
 // ======================================================================
-export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, onReorder }: {
+export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, onReorder, renamingId, onRenameDone }: {
   tabs: OpenTab[]; activeId: string | null; onSelect: (id: string) => void; onClose: (id: string) => void; onNew: () => void; onRename?: (id: string) => void;
   onReorder?: (fromId: string, toId: string) => void;
+  /** The tab whose title is being typed in place, and where the typing goes. */
+  renamingId?: string | null; onRenameDone?: (id: string, typed: string | null) => void;
 }) {
   const bar: CSSProperties = { display: "flex", alignItems: "stretch", gap: 0, borderBottom: "var(--border-hairline)", background: "var(--panel)", overflowX: "auto", flex: "0 0 auto" };
   const [dragId, setDragId] = useState<string | null>(null);
@@ -217,7 +227,7 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
         const isOver = onReorder && overId === t.id && dragId != null && dragId !== t.id;
         return (
           <div key={t.id} onClick={() => onSelect(t.id)} title={displayPath(t.path)}
-            draggable={!!onReorder}
+            draggable={!!onReorder && renamingId !== t.id}
             onDragStart={() => onReorder && setDragId(t.id)}
             onDragEnd={() => { setDragId(null); setOverId(null); }}
             onDragOver={(e) => { if (onReorder && dragId && dragId !== t.id) { e.preventDefault(); if (overId !== t.id) setOverId(t.id); } }}
@@ -228,7 +238,9 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
               opacity: dragId === t.id ? 0.5 : 1,
               background: active ? "var(--bg)" : "transparent", color: active ? "var(--fg)" : "var(--muted)", fontSize: "var(--text-12)", maxWidth: 220 }}>
             <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.kind === "mart" ? "◈" : t.sub === "SQL" ? "λ" : "▦"}</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>
+            {renamingId === t.id && onRenameDone
+              ? <InlineEdit value={t.title} label="tab title" width={150} onDone={(typed) => onRenameDone(t.id, typed)} />
+              : <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>}
             <span role="button" tabIndex={0} aria-label="close tab"
               onClick={(e) => { e.stopPropagation(); onClose(t.id); }}
               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onClose(t.id); } }}
@@ -242,9 +254,11 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
 }
 
 // ---- a hoverable sidebar row with optional pin / edit / delete actions ----
-function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, title, indent, extra }: {
+function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, editing, title, indent, extra }: {
   icon: string; label: string; sub?: string; onClick: () => void; onDelete?: () => void;
   onPin?: () => void; pinned?: boolean; onEdit?: () => void; title?: string; indent?: boolean;
+  /** The description being typed in place, under the label. */
+  editing?: { value: string; onDone: (typed: string | null) => void };
   /** One more action, shown on hover beside the others. */
   extra?: { glyph: string; lbl: string; on: () => void };
 }) {
@@ -262,7 +276,9 @@ function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, t
       <span style={{ width: 14, textAlign: "center", color: "var(--muted)", flex: "0 0 auto" }}>{icon}</span>
       <span style={{ display: "flex", flexDirection: "column", overflow: "hidden", flex: 1 }}>
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
-        {sub && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub}</span>}
+        {editing
+          ? <InlineEdit value={editing.value} label="description" width="100%" onDone={editing.onDone} />
+          : sub && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub}</span>}
       </span>
       {(pinned || hover) && <IconBtn on={onPin} glyph={pinned ? "★" : "☆"} lbl={pinned ? "unpin" : "pin"} active={pinned} />}
       {hover && <IconBtn on={onEdit} glyph="✎" lbl="edit description" />}
@@ -483,8 +499,11 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const queries = ws?.saved_queries || [];
   const variables = ws?.variables || [];
 
-  const editDesc = (kind: "conn" | "query", id: string, cur?: string | null) => {
-    const d = window.prompt("Description", cur || ""); if (d == null) return;
+  // The row whose description is being typed in place.
+  const [editingDesc, setEditingDesc] = useState<string | null>(null);
+  const editDesc = (kind: "conn" | "query", id: string, d: string | null) => {
+    setEditingDesc(null);
+    if (d == null) return;
     const val = d.trim() || null;
     if (kind === "conn") mutate((w) => ({ ...w, connections: w.connections.map((c) => (c.id === id ? { ...c, description: val } : c)) }));
     else mutate((w) => ({ ...w, saved_queries: w.saved_queries.map((q) => (q.id === id ? { ...q, description: val } : q)) }));
@@ -548,7 +567,8 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const queryRow = (q: WsSavedQuery, indent?: boolean) => (
     <SideRow key={q.id} icon="λ" label={q.name} sub={q.description || undefined} indent={indent}
       onClick={() => onOpenQuery(q)} onDelete={() => delQuery(q.id)} onPin={() => pinQuery(q.id)} pinned={q.pinned}
-      onEdit={() => editDesc("query", q.id, q.description)} title={q.sql}
+      onEdit={() => setEditingDesc(q.id)} title={q.sql}
+      editing={editingDesc === q.id ? { value: q.description || "", onDone: (d) => editDesc("query", q.id, d) } : undefined}
       extra={onOpenInDagpane ? { glyph: "◫", lbl: "open in dagpane: download a dashboard that reads this query live", on: () => onOpenInDagpane(q) } : undefined} />
   );
 
@@ -775,12 +795,14 @@ export function HistoryPanel({ history, onOpenRun, onCompare, compareId, onRefre
 // ======================================================================
 // ResultView — a read-only grid over a cached run result (opened from history)
 // ======================================================================
-export function ResultView({ tab, onOpenRow, onSaveAsTable, onPatch }: { tab: OpenTab; onOpenRow: (r: Row) => void;
-  /** Present when the server writes new tables; the button shows only for a run known to be whole. */
-  onSaveAsTable?: () => void;
+export function ResultView({ tab, onOpenRow, onSaveAsTable, tableName, tableHint, onPatch }: { tab: OpenTab; onOpenRow: (r: Row) => void;
+  /** Present when the server writes new tables; the button shows only for a run known to be whole.
+   * It is given the name typed in place, offered as `tableName`. */
+  onSaveAsTable?: (name: string) => void; tableName?: string; tableHint?: string;
   /** Keeps the tab's table-or-chart choice and the chart's settings. */
   onPatch: (p: Partial<OpenTab>) => void }) {
   const [search, setSearch] = useState("");
+  const [naming, setNaming] = useState(false);
   const pane: CSSProperties = { flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" };
   const meta: CSSProperties = { padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", color: "var(--muted)", fontSize: "var(--text-12)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
   const r = tab.run;
@@ -795,8 +817,10 @@ export function ResultView({ tab, onOpenRow, onSaveAsTable, onPatch }: { tab: Op
         <span style={{ flex: 1 }} />
         {tab.result && <div style={{ width: 180 }}><TextInput value={search} onChange={setSearch} placeholder="search…" size="sm" /></div>}
         {r && <span>{fmtInt(r.row_count)} rows · {r.duration_ms}ms · {agoStr(r.at_ms)}</span>}
-        {onSaveAsTable && r?.cached && r.truncated === false && (
-          <Button size="sm" onClick={onSaveAsTable} title="write this result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
+        {onSaveAsTable && r?.cached && r.truncated === false && (naming
+          ? <InlineEdit value={tableName ?? "results/result"} label="new table name" mono width={220} action="Save table" hint={tableHint}
+              onDone={(name) => { setNaming(false); if (name != null) onSaveAsTable(name); }} />
+          : <Button size="sm" onClick={() => setNaming(true)} title="write this result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
         )}
         {onSaveAsTable && r?.cached && r.truncated === true && (
           <span title="the run stopped at its row cap, so its result is not the whole answer — run it again with a higher limit to save it">first {fmtInt(r.row_count)} rows only · not saveable</span>

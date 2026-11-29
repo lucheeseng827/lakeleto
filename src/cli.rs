@@ -377,7 +377,8 @@ pub enum Cmd {
         file: Option<PathBuf>,
         /// Write `check -o json` reports as the table: a row for each gate of each report, saying
         /// what was checked, when, and how the gate ended. Takes one or more files (a shell glob
-        /// gives a directory of them), in place of `--sql`, `--table` and `--file`. With
+        /// gives a directory of them), in place of `--sql`, `--sql-file`, `--table` and `--file`,
+        /// and not with `--withdraw`. With
         /// `--version`, a mart of them: data-quality history, rebuilt from every report kept. See
         /// CONFIG "Check reports as a table".
         #[arg(

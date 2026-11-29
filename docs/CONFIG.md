@@ -1127,8 +1127,11 @@ lakeleto create-table dq/checks --version --write-dir ./tables --check-report re
   each refused by name before anything is written. So is the same check given twice: the same
   table at the same millisecond.
 - **In place of the query.** `--check-report` takes one or more files, and takes the place of
-  `--sql`, `--sql-file`, `--table` and `--file`. The rest of `create-table` is unchanged: with
-  `--version` a mart and its checks, `--contract` included; without, a plain new table.
+  `--sql`, `--sql-file`, `--table` and `--file`; it is not given with `--withdraw`. The rest of
+  `create-table` is unchanged: with `--version` a mart and its checks, `--contract` included;
+  without, a plain new table.
+- **A file the size of no report** (64 MiB) is refused before it is read, so a glob that also
+  matches something large costs nothing to refuse.
 - **Where it came from.** The provenance names each report by its path, as it names the tables
   a query read: `"from": {"kind": "query", "tables": [{"name": "check_report", "path":
   "reports/…json"}, …]}`.
@@ -1149,3 +1152,9 @@ if [ -s "$report.tmp" ]; then mv "$report.tmp" "$report"; else rm -f "$report.tm
 lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
 exit "$checked"
 ```
+
+- **Not under `set -e`.** A check that fails exits 3, and `set -e` would end the step there,
+  before its report, the one most worth keeping, is kept and recorded. The step keeps the check's
+  exit as its own instead.
+- **The first night needs a report.** Until one report is kept, `reports/*.json` matches nothing,
+  the shell passes the pattern as it is, and `create-table` refuses it as a file it cannot read.

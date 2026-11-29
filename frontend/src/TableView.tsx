@@ -5,7 +5,7 @@
 // (onRunSql) so the run is recorded in the workspace history and its result is cached.
 import { useEffect, useState, type CSSProperties } from "react";
 import { displayPath, isJsonSource, normalizeJsonPath, type Backend, type Conn, type Profile, type Row, type SchemaResp } from "./api";
-import { Banner, Button, cellText, Chip, DataGrid, filterRows, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
+import { Banner, Button, cellText, Chip, DataGrid, filterRows, InlineEdit, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
 import { DiffPane } from "./diff";
 import { DistributionDetail, MiniDistribution } from "./viz";
 import { answerNote, ResultPane } from "./chart";
@@ -22,14 +22,18 @@ const cleanPath = displayPath;
 
 /** One tab's explorer for a single source: its Grid, Schema, Profile, Diff and SQL views. Diff is
  *  offered when `canDiff`: the server answers `GET /v1/diff`. */
-export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, resolve, onOpenRow, onSaveAsTable }: {
+export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, resolve, onOpenRow, onSaveAsTable, tableName, tableHint }: {
   backend: Backend; conn: Conn; tab: OpenTab;
   onPatch: (p: Partial<OpenTab>) => void;
   onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean;
   resolve: (s: string) => string; onOpenRow: (r: Row) => void;
-  /** Writes the SQL's whole result as a new table: present when the server writes them. */
-  onSaveAsTable?: () => void;
+  /** Writes the SQL's whole result as a new table under the name typed in place, offered as
+   * `tableName`: present when the server writes them. */
+  onSaveAsTable?: (name: string) => void; tableName?: string; tableHint?: string;
 }) {
+  const [namingTable, setNamingTable] = useState(false);
+  // A name is typed for the result on screen: running the query again closes the field.
+  useEffect(() => { if (tab.sqlBusy) setNamingTable(false); }, [tab.sqlBusy]);
   const { sort, filters, sql } = tab;
   const flatten = !!tab.flatten;
   const jsonPath = tab.jsonPath ?? null;    // null: the reader detects the records
@@ -289,9 +293,11 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
           <Textarea value={sql} onChange={(v) => onPatch({ sql: v })} placeholder="SELECT * FROM t LIMIT 20" disabled={!sqlAvailable} />
           <div style={{ margin: "8px 0", display: "flex", gap: 8, alignItems: "center" }}>
             <Button variant="primary" onClick={() => onRunSql(sql)} disabled={!sqlAvailable || tab.sqlBusy}>{tab.sqlBusy ? "Running…" : "Run"}</Button>
-            {onSaveAsTable && sqlOut && !tab.sqlErr && (
-              <Button onClick={onSaveAsTable} disabled={tab.sqlBusy}
-                title="run the query whose result is shown again, and write its whole result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
+            {onSaveAsTable && sqlOut && !tab.sqlErr && (namingTable
+              ? <InlineEdit value={tableName ?? "results/result"} label="new table name" mono width={220} action="Save table" hint={tableHint}
+                  onDone={(name) => { setNamingTable(false); if (name != null) onSaveAsTable(name); }} />
+              : <Button onClick={() => setNamingTable(true)} disabled={tab.sqlBusy}
+                  title="run the query whose result is shown again, and write its whole result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
             )}
             <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>
               {sqlAvailable ? <>The tab's source is registered as table <code>t</code>{flatten ? <>, flattened — quote a field as <code>"user.name"</code></> : null}. Runs are saved to this workspace's history.</>

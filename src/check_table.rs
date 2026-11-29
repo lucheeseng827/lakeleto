@@ -23,6 +23,10 @@ use crate::table_out::{Origin, OriginTable};
 /// The name each report is recorded under in the new table's provenance.
 pub const ORIGIN_NAME: &str = "check_report";
 
+/// The most a report file may hold. A report is kilobytes, a contract's included; a file this big
+/// is something else a glob matched, refused before it is read.
+pub const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The table's columns, in order, the same whatever the reports hold: a mart refuses a version
 /// whose columns were removed or changed, nullability included, so none of these is ever inferred
 /// from the reports given. A column added later still promotes.
@@ -71,6 +75,12 @@ impl Reports {
     }
 
     /// What the new table's provenance says it came from: each report, by its path.
+    ///
+    /// Recorded as a query's tables, each named [`ORIGIN_NAME`], rather than as an origin of its
+    /// own: a Lakeleto built before this one refuses a footer whose origin it does not know
+    /// (`read_provenance`), and would then fail to read the table at all. These "tables" are
+    /// reports, not inputs a refresh can run again, and the paths are as they were given. An
+    /// origin of their own waits for a provenance version that older readers are told about.
     pub fn origin(&self) -> Origin {
         Origin::Query {
             sql: None,
@@ -105,15 +115,19 @@ pub fn read(files: &[PathBuf]) -> Result<Reports> {
     }
     // The same table measured at the same millisecond is the same check, given twice: its rows
     // would count every gate of it twice.
+    // The table is named as its row names it, redacted: a report is a file anyone can edit, and
+    // this refusal is printed where the rows would never be. So two reports of one table that
+    // differ only in the password their source names, at the same millisecond, are one check.
     let mut seen = std::collections::HashMap::new();
     for (file, report) in &reports {
-        let key = (report.measured.source.clone(), report.measured.taken_ms);
+        let table = crate::source::redact_uri_password(&report.measured.source).into_owned();
+        let key = (table.clone(), report.measured.taken_ms);
         if let Some(first) = seen.insert(key, file) {
             return Err(EngineError::Other(format!(
                 "{} and {} are the same check, of {} at {} ms: give each report once",
                 visible(&first.display().to_string()),
                 visible(&file.display().to_string()),
-                visible(&report.measured.source),
+                visible(&table),
                 report.measured.taken_ms
             )));
         }
@@ -134,9 +148,9 @@ pub fn read(files: &[PathBuf]) -> Result<Reports> {
 ///
 /// As [`read`], for this one file.
 pub fn read_report(path: &Path) -> Result<CheckReport> {
+    use std::io::Read as _;
     let shown = || visible(&path.display().to_string()).into_owned();
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| EngineError::Other(format!("--check-report {}: {e}", shown())))?;
+    let unread = |e: std::io::Error| EngineError::Other(format!("--check-report {}: {e}", shown()));
     let bad = |why: &str| {
         EngineError::Other(format!(
             "{} is not a check report: {why}. A check report is what `lakeleto check -o json` \
@@ -144,6 +158,28 @@ pub fn read_report(path: &Path) -> Result<CheckReport> {
             shown()
         ))
     };
+    let too_big = || {
+        bad(&format!(
+            "it holds more than {} MiB",
+            MAX_REPORT_BYTES >> 20
+        ))
+    };
+    // A regular file's size is known before a byte of it is read; anything else (a pipe, a
+    // device) is read no further than the cap.
+    let file = std::fs::File::open(path).map_err(unread)?;
+    if file.metadata().map_err(unread)?.len() > MAX_REPORT_BYTES {
+        return Err(too_big());
+    }
+    // Bytes first, then text: a stream cut at the cap can end mid-character, and is too big, not
+    // something other than text.
+    let mut bytes = Vec::new();
+    file.take(MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unread)?;
+    if bytes.len() as u64 > MAX_REPORT_BYTES {
+        return Err(too_big());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| bad("it is not text"))?;
     if text.trim().is_empty() {
         return Err(bad("it is empty"));
     }
@@ -437,5 +473,50 @@ mod tests {
         assert!(err.contains("same check"), "{err}");
         // Given once, it reads.
         assert_eq!(read(&[a]).unwrap().rows(), 1);
+    }
+
+    /// A file bigger than any report, as a glob might match, is refused by its size before it is
+    /// read; one that is not text is refused as that.
+    #[test]
+    fn a_file_bigger_than_any_report_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("huge.json");
+        // Sparse: as big as it says, with nothing written.
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_REPORT_BYTES + 1)
+            .unwrap();
+        let err = read(&[big]).unwrap_err().to_string();
+        assert!(
+            err.contains("huge.json") && err.contains("more than 64 MiB"),
+            "{err}"
+        );
+        let binary = dir.path().join("table.parquet.json");
+        std::fs::write(&binary, [b'P', b'A', b'R', b'1', 0xff, 0xfe]).unwrap();
+        let err = read(&[binary]).unwrap_err().to_string();
+        assert!(
+            err.contains("table.parquet.json") && err.contains("not text"),
+            "{err}"
+        );
+    }
+
+    /// The same check given twice is refused without the password a hand-edited report's source
+    /// may hold: the refusal is printed, to a terminal or a CI log, as the rows are written.
+    #[test]
+    fn the_refusal_of_a_check_given_twice_shows_no_password() {
+        use crate::check::{GateName, Status};
+        let dir = tempfile::tempdir().unwrap();
+        let one = serde_json::to_string(&report(
+            "postgres://me:hunter2@db/x?table=orders",
+            5,
+            vec![gate(GateName::Schema, Status::Pass, &[])],
+        ))
+        .unwrap();
+        let a = write(dir.path(), "a.json", &one);
+        let b = write(dir.path(), "b.json", &one);
+        let err = read(&[a, b]).unwrap_err().to_string();
+        assert!(err.contains("same check"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(err.contains("postgres://me:***@db/x"), "{err}");
     }
 }

@@ -16,8 +16,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **The columns never change shape**, nullability included, whatever the reports hold, so one
     version's are always the next one's.
   - **Reports only:** a baseline, a JUnit report, an empty file, a report version this Lakeleto
-    does not read (`1` today), a report with no gates and the same check given twice are refused
-    by name before anything is written.
+    does not read (`1` today), a report with no gates, the same check given twice, and a file
+    over 64 MiB (refused by its size before it is read) are refused by name before anything is
+    written. The refusal of a check given twice names its source with any password redacted.
   - **In place of the query:** it conflicts with `--sql`, `--sql-file`, `--table`, `--file` and
     `--withdraw`. The provenance names each report by its path, as a `query` origin's tables
     named `check_report`, so a Lakeleto that reads provenance today reads these too.
@@ -163,6 +164,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     time alone, built from `StreamLimits::default()` with `with_stall` and `with_max_time`.
 
 ### Changed
+- **The web app names things where they show, not in a browser pop-up.** **＋ New** makes a
+  workspace at once, under the first name no other has ("Workspace", "Workspace 2", …), with the
+  name in the header ready to type over. **Rename** edits the name there too, and so does a
+  double-click on a tab. **Save query** and **Save as table…** open a name field beside their
+  button, with the rules for a name beside it, and a description is typed under its saved query.
+  **Delete** asks in the header, with Cancel focused. Enter keeps what was typed and Escape what
+  was there. A rename also keeps what was typed when you click away; a save, which writes
+  something, waits for its button, so a stray click never writes.
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no
   longer read by that name, on the CLI or a server: `@latest` on anything but a mart is refused.
 - **A mart's directory is not read as one table**, nor is a directory holding one: a directory is

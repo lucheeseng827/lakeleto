@@ -1680,7 +1680,7 @@ impl BodyWriter {
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // The wait for room: the stall time, or what is left of the most time if that is less,
+        // The wait for room: the stall time, or what is left of the most time if that is no more,
         // and then a wait that runs out is the most time's, not a stall.
         let (wait, by_deadline) = match self.deadline {
             Some((at, most)) => {
@@ -1688,7 +1688,7 @@ impl std::io::Write for BodyWriter {
                 if left.is_zero() {
                     return Err(BodyWriter::over_time(most));
                 }
-                (left.min(self.stall), left < self.stall)
+                (left.min(self.stall), left <= self.stall)
             }
             None => (self.stall, false),
         };

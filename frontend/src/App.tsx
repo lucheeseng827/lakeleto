@@ -6,7 +6,8 @@
 // workbench. Falls back to an offline localStorage store + sample tables when no server answers.
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
-import { Banner, Button, Chip } from "./components";
+import { Banner, Button, Chip, InlineEdit } from "./components";
+import { editedName, folderAndName, nextWorkspaceName } from "./naming";
 import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { asChart, defaultChart, type SavedViz } from "./chartmath";
@@ -115,6 +116,11 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // What is being named or asked where it shows, in place of a browser dialog: the workspace's name
+  // or its deletion, a tab's title, and the name a SQL tab's query is saved under.
+  const [wsEditing, setWsEditing] = useState<"name" | "delete" | null>(null);
+  const [renamingTab, setRenamingTab] = useState<string | null>(null);
+  const [namingQuery, setNamingQuery] = useState(false);
   /** A line that something worked and what to do next, until the next action. */
   const [notice, setNotice] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -131,6 +137,9 @@ export function App() {
 
   const backend: Backend | null = conn ? conn.backend : null;
   const active = tabs.find((t) => t.id === activeId) || null;
+  // A query is named from its SQL view: the field closes when the tab or its view changes, as the
+  // button it replaced is only there on a SQL view.
+  useEffect(() => { setNamingQuery(false); }, [activeId, active?.sub]);
   const resolve = (s: string) => resolveVars(s, ws?.variables);
   const mutate = (fn: (w: Workspace) => Workspace) => setWs((w) => (w ? fn(w) : w));
 
@@ -151,7 +160,13 @@ export function App() {
     return next;
   });
   const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false }); return c.slice(0, -1); });
-  const renameTab = (id: string) => { const t = tabs.find((x) => x.id === id); if (!t) return; const n = window.prompt("Rename tab", t.title); if (n && n.trim()) patchTab(id, { title: n.trim() }); };
+  const renameTab = (id: string) => setRenamingTab(id);
+  const finishTabRename = (id: string, typed: string | null) => {
+    setRenamingTab(null);
+    const t = tabs.find((x) => x.id === id); if (!t) return;
+    const title = editedName(typed, t.title);
+    if (title !== t.title) patchTab(id, { title });
+  };
   const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null }); };
   const switchTab = (dir: number) => { if (!tabs.length) return; const i = Math.max(0, tabs.findIndex((t) => t.id === activeId)); setActiveId(tabs[(i + dir + tabs.length) % tabs.length].id); };
   const reorderTabs = (fromId: string, toId: string) => setTabs((ts) => {
@@ -329,15 +344,17 @@ export function App() {
   };
 
   // Save a cached run as a NEW table, then open it like any other table: query → keep → query again.
-  const saveRunAsTable = async (t: OpenTab) => {
+  // The name a new table is offered under, from the table its rows came from, and what the field
+  // beside it says about names.
+  const newTableNameFor = (path: string) => {
+    const base = basename(path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+    return "results/" + (base || "result");
+  };
+  const tableNameHint = `a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}: 1–3 parts split by /, of letters, digits, _ and -; a name taken is refused, never replaced`;
+  const saveRunAsTable = async (t: OpenTab, name: string) => {
     const r = t.run;
     if (!backend?.wsSaveRunAsTable || !wsId || !r) return;
-    const base = basename(r.source_path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
-    const name = window.prompt(
-      `Save these ${r.row_count ?? 0} rows as a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}.\n` +
-      "Name: 1–3 parts separated by /, letters, digits, _ and - (an existing name is refused, never replaced).",
-      "results/" + (base || "result"));
-    if (!name) return;
+    if (!name.trim()) return;
     try {
       const created = await backend.wsSaveRunAsTable(wsId, r.id, name.trim());
       setErr(null);
@@ -347,14 +364,9 @@ export function App() {
 
   // Save a SQL tab's whole result as a NEW table: the SQL runs again on the server, over the tab's
   // source read as the tab reads it (flattened, at its records path), and the table opens.
-  const saveSqlAsTable = async (t: OpenTab) => {
+  const saveSqlAsTable = async (t: OpenTab, name: string) => {
     if (!backend?.createTable || t.kind !== "data") return;
-    const base = basename(t.path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
-    const name = window.prompt(
-      `Write this query's whole result as a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}.\n` +
-      "Name: 1–3 parts separated by /, letters, digits, _ and - (an existing name is refused, never replaced).",
-      "results/" + (base || "result"));
-    if (!name) return;
+    if (!name.trim()) return;
     // The result on screen, as its run read it: the SQL that ran (not the editor's, which may have
     // changed since), and the run's flattening and records path. The tab's path is the run's source;
     // the run's own record of it is redacted for a database and would not connect.
@@ -445,13 +457,12 @@ export function App() {
     addTab(newDataTab(path, { sub: "SQL", sql: q.sql, title: q.name, connId: c?.id ?? null, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined,
       resultMode: viz?.view === "chart" ? "chart" : undefined, chart: asChart(viz?.chart) }));
   };
-  const saveQuery = () => {
+  const saveQuery = (typed: string | null) => {
+    setNamingQuery(false);
     if (!active || active.kind !== "data" || !ws) return;
-    const raw = window.prompt("Save query as (use folder/name to group it)", active.title);
-    if (raw == null || !raw.trim()) return;
-    const s = raw.trim(); const slash = s.lastIndexOf("/");
-    const folder = slash > 0 ? s.slice(0, slash).trim() : null;
-    const name = slash > 0 ? s.slice(slash + 1).trim() || s : s;
+    const named = folderAndName(typed);
+    if (!named) return;
+    const { folder, name } = named;
     // A chart goes with the query: how its result shows, and the chart's settings when it has them.
     const viz: SavedViz | undefined = active.resultMode === "chart" ? { view: "chart", ...(active.chart ? { chart: active.chart } : {}) } : undefined;
     const q: WsSavedQuery = { id: "q-" + newTabId(), name, sql: active.sql, connection_id: active.connId, folder, flatten: active.flatten ? "all" : null, json_path: active.jsonPath ?? null,
@@ -460,21 +471,27 @@ export function App() {
   };
 
   // ---- workspace-level actions ----
+  // A new workspace is made at once, under a name no other has, and its name opens for typing
+  // where it shows; Escape keeps the name it was made with.
   const newWorkspace = async () => {
     if (!backend) return;
-    const name = window.prompt("New workspace name", "Workspace"); if (name == null) return;
-    const w = await backend.wsCreate(name.trim() || "Workspace");
+    const w = await backend.wsCreate(nextWorkspaceName(workspaces.map((x) => x.name)));
     setWorkspaces(await backend.wsList()); await selectWorkspace(w.id);
+    setWsEditing("name");
   };
-  const renameWorkspace = () => {
+  const renameWorkspace = () => { if (ws) setWsEditing("name"); };
+  const finishWorkspaceRename = (typed: string | null) => {
+    setWsEditing(null);
     if (!ws) return;
-    const name = window.prompt("Rename workspace", ws.name); if (name == null || !name.trim()) return;
-    setWs({ ...ws, name: name.trim() });
-    setWorkspaces((wss) => wss.map((w) => (w.id === ws.id ? { ...w, name: name.trim() } : w)));
+    const name = editedName(typed, ws.name);
+    if (name === ws.name) return;
+    setWs({ ...ws, name });
+    setWorkspaces((wss) => wss.map((w) => (w.id === ws.id ? { ...w, name } : w)));
   };
-  const deleteWorkspace = async () => {
-    if (!backend || !wsId || !ws) return;
-    if (!window.confirm(`Delete workspace "${ws.name}"? This removes its history and cached results.`)) return;
+  const deleteWorkspace = () => { if (ws) setWsEditing("delete"); };
+  const finishDeleteWorkspace = async (yes: boolean) => {
+    setWsEditing(null);
+    if (!yes || !backend || !wsId || !ws) return;
     await backend.wsDelete(wsId);
     const list = await backend.wsList(); setWorkspaces(list);
     if (list.length) await selectWorkspace(list[0].id);
@@ -627,14 +644,18 @@ export function App() {
     <>
       <WorkspaceBar conn={conn} engineName={engineName} sqlAvailable={sqlAvailable}
         workspaces={workspaces} wsId={wsId} onSelect={selectWorkspace} onNew={newWorkspace} onRename={renameWorkspace}
-        onDelete={deleteWorkspace} onExport={exportWorkspace} onImport={importWorkspace} busy={saving} />
+        onDelete={deleteWorkspace} onExport={exportWorkspace} onImport={importWorkspace} busy={saving}
+        editing={wsEditing} onRenameDone={finishWorkspaceRename} onDeleteDone={finishDeleteWorkspace} />
 
-      <TabStrip tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onNew={openLauncher} onRename={renameTab} onReorder={reorderTabs} />
+      <TabStrip tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onNew={openLauncher} onRename={renameTab} onReorder={reorderTabs}
+        renamingId={renamingTab} onRenameDone={finishTabRename} />
 
       <div style={shellBar}>
         <Button size="sm" onClick={() => setShowSidebar((v) => !v)} title="toggle the sidebar (⌘B)">☰ Sidebar</Button>
         <Button size="sm" onClick={saveConnection} disabled={!active || active.kind !== "data"} title="save this source as a connection">⭑ Save source</Button>
-        <Button size="sm" onClick={saveQuery} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="save the current SQL as a saved query">Save query</Button>
+        {namingQuery && active && active.kind === "data" && active.sub === "SQL"
+          ? <InlineEdit key={active.id} value={active.title} label="saved query name" action="Save" hint="folder/name files it in a folder" onDone={saveQuery} />
+          : <Button size="sm" onClick={() => setNamingQuery(true)} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="save the current SQL as a saved query">Save query</Button>}
         <Button size="sm" onClick={runAcross} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="run this SQL across several connections">▶ Run across…</Button>
         <span style={{ flex: 1 }} />
         <Button size="sm" onClick={() => setPaletteOpen(true)} title="command palette (⌘K)">⌘K</Button>
@@ -670,11 +691,13 @@ export function App() {
               onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)}
               onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />
           : active.kind === "compare" ? <CompareView tab={active} />
-            : active.kind === "result" ? <ResultView tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
-                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined}
+            : active.kind === "result" ? <ResultView key={active.id} tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
+                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? (name) => saveRunAsTable(active, name) : undefined}
+                tableName={newTableNameFor(active.run?.source_path ?? active.path)} tableHint={tableNameHint}
                 onPatch={(p) => patchTab(active.id, p)} />
               : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
-                  onSaveAsTable={conn.caps.writes && backend?.createTable ? () => saveSqlAsTable(active) : undefined} />
+                  onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
+                  tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />
         ) : (
           <main style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)", flexDirection: "column", gap: 10 }}>
             <div>No open tabs.</div>
