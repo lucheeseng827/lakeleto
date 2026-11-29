@@ -1012,7 +1012,9 @@ tables/marts/revenue/
 and `latest`, what `@latest` resolves to
 (`null` with nothing promoted, or every promoted version withdrawn; the mart is still listed). Each
 version has its `path`, its `state` (`promoted`, `withdrawn`, or `unpromoted`: it failed its checks
-or is still being checked), its file's `bytes`, the `promotion` record that promoted it (its
+or is still being checked), its file's `bytes` (left out for a version file that is not a
+regular file: Lakeleto writes none, and a symlink's would be the size of whatever it points at,
+which may be outside `--root`), the `promotion` record that promoted it (its
 checks among them) and, when withdrawn, `withdrawn_at_ms` as its marker says. A refused refresh
 writes no record, so an unpromoted version's listing says nothing of why: the refresh's own report
 does. Every record is read, once, whatever `limit` is (where `@latest` reads only down to the

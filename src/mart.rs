@@ -534,7 +534,13 @@ impl Mart {
             let path = self.version_path(version);
             listed.push(Listed {
                 version: version.clone(),
-                bytes: std::fs::metadata(&path).ok().map(|m| m.len()),
+                // The version file's own size, and only a regular file's. `symlink_metadata` does
+                // not follow a link: one to outside `--root`, which no read lets through, would
+                // otherwise report the size of whatever it points at.
+                bytes: std::fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(std::fs::Metadata::is_file)
+                    .map(|m| m.len()),
                 path: path.display().to_string(),
                 state,
                 promotion,
@@ -1282,6 +1288,46 @@ mod tests {
         std::fs::write(m.dir().join(RECORDS).join("000002.json"), b"{ half").unwrap();
         let err = m.listing(100).unwrap_err().to_string();
         assert!(err.contains("000002.json"), "{err}");
+    }
+
+    /// A version's size is its own file's, and only a regular file's. A version file that is a
+    /// symlink — pointing outside `--root`, where no read of it is let through — is listed with no
+    /// size, so the listing tells nothing of the file it points at. Lakeleto writes no symlinks.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_that_is_a_symlink_is_listed_without_the_size_of_what_it_points_at() {
+        let (_d, m) = mart();
+        let real = version(&m, T);
+        let linked = version_name(T + 10);
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("payroll.parquet");
+        std::fs::write(&secret, vec![0u8; 12_345]).unwrap();
+        std::os::unix::fs::symlink(&secret, m.version_path(&linked)).unwrap();
+
+        let listing = m.listing(100).unwrap();
+        let bytes = |v: &str| {
+            listing
+                .versions
+                .iter()
+                .find(|l| l.version == v)
+                .unwrap_or_else(|| panic!("{v} is not listed"))
+                .bytes
+        };
+        assert_eq!(bytes(&real), Some(4));
+        assert_eq!(
+            bytes(&linked),
+            None,
+            "a symlinked version reported the size of the file outside the mart"
+        );
+        // And the wire leaves it out, rather than saying a number.
+        let json = serde_json::to_value(&listing).unwrap();
+        let entry = json["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["version"] == linked.as_str())
+            .unwrap();
+        assert!(entry.get("bytes").is_none(), "{entry}");
     }
 
     /// A record that cannot be read leaves the latest version unknown, never an older one.

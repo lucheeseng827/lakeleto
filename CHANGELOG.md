@@ -40,6 +40,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     each passed. It opens `@latest` or a version, and a promoted version's Diff against the one
     it was checked against. `GET /v1/mart?path=&limit=` lists them, and `GET /v1/list` gives a
     mart's directory `format: "mart"`. A mart with nothing promoted lists too, with no `latest`.
+    A version's `bytes` is its own file's and only a regular file's: a version file that is a
+    symlink is listed with none, so a link to outside `--root` tells nothing of what it points at.
   - **Open a mart in dagpane.** A mart's tab downloads `<mart>.dagpane.toml`, a dashboard that
     reads `<mart>@latest` through `/v1/export`, so each promoted refresh reaches it with no new
     file and a failed one leaves it on the last good version. Its source takes one row under
