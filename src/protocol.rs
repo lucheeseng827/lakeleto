@@ -30,7 +30,10 @@
 //!   require them. And `viz` on a saved query: the web app's chart settings, kept verbatim and
 //!   absent from a query saved without a chart. And `GET /v1/workspaces/{id}/queries/{query_id}/
 //!   export`: a saved query's result, run on each request; listed in `endpoints` only where SQL
-//!   runs.
+//!   runs. And `distributions=false` on `GET /v1/profile`, which leaves them out (a remote
+//!   `diff` asks for it); a server from before ignores it and sends them. And `distributions=`
+//!   and `shift_threshold=` on `GET /v1/diff`: the report's `distributions`, absent without them,
+//!   and `distribution` among the kinds `found` lists.
 
 /// The `/v1` contract this build speaks.
 pub const PROTOCOL_VERSION: &str = "1.4";

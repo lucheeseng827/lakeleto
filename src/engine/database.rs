@@ -66,8 +66,9 @@ use sqlx::Executor;
 use sqlx::{Column, Row, TypeInfo};
 
 use super::{
-    build_table_schema, profile_columns, truncate_batches, Capabilities, Engine, FilterOp,
-    FilterSpec, NamedSource, RowBatch, ScanResult, ScanSpec, TableProfile, TableSchema,
+    build_table_schema, profile_columns_with, truncate_batches, Capabilities, Engine, FilterOp,
+    FilterSpec, NamedSource, ProfileOptions, RowBatch, ScanResult, ScanSpec, TableProfile,
+    TableSchema,
 };
 use crate::context::{DbCredentials, RequestContext};
 use crate::error::{EngineError, Result};
@@ -1063,6 +1064,16 @@ impl Engine for DatabaseEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
+        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
+    }
+
+    fn profile_with(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        scan_limit: usize,
+        with: ProfileOptions,
+    ) -> Result<TableProfile> {
         // Pre-flight only. sqlx's `fetch_all` is one opaque await inside the shared
         // runtime's `block_on`, so a context that fires mid-query is not observed until it
         // returns — unlike the local reader, which checks per file and per batch. Bounding
@@ -1080,7 +1091,7 @@ impl Engine for DatabaseEngine {
         );
         let rb = fetch_batch(&uri, &sql, &[])?;
         let scanned_rows = rb.num_rows() as u64;
-        let columns = profile_columns(&rb.schema, &rb.batches)?;
+        let columns = profile_columns_with(&rb.schema, &rb.batches, with)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),

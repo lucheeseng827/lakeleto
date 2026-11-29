@@ -126,7 +126,7 @@ pub(crate) fn top_values(counts: &HashMap<String, u64>) -> Option<Vec<ValueCount
 }
 
 /// `value`, cut to [`MAX_VALUE_CHARS`] characters with a trailing `…` when it is longer.
-fn cut(value: &str) -> String {
+pub(crate) fn cut(value: &str) -> String {
     match value.char_indices().nth(MAX_VALUE_CHARS) {
         None => value.to_string(),
         Some((at, _)) => format!("{}…", &value[..at]),
@@ -136,32 +136,251 @@ fn cut(value: &str) -> String {
 /// The histogram of `columns` (one column's arrays, batch by batch), of type `dt`, or `None` for
 /// a column with no value to bin or of a type that gets none.
 pub(crate) fn histogram(dt: &DataType, columns: &[&ArrayRef]) -> Result<Option<Vec<Bin>>> {
+    if !matches!(kind(dt), Kind::Int | Kind::Temporal | Kind::Float) {
+        return Ok(None);
+    }
+    // Two passes over the arrays: one for the range the bins span, one to count.
+    let mut span = None;
+    for column in columns {
+        if !extend_span(dt, column, &mut span)? {
+            return Ok(None);
+        }
+    }
+    let Some(span) = span else {
+        return Ok(None);
+    };
+    let binning = binning(dt, &span)?;
+    let mut counts = vec![0u64; binning.len()];
+    for column in columns {
+        binning.count(column, &mut counts)?;
+    }
+    Ok(Some(binning.bins(counts)))
+}
+
+/// The range a column's binned values cover and how many there are: what a histogram's bins are
+/// chosen from. Two spans merge, so the two sides of a diff can be binned alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Span {
+    /// An integer or temporal column's values, as `i128`.
+    Int { lo: i128, hi: i128, n: usize },
+    /// A float or decimal column's finite values.
+    Float { lo: f64, hi: f64, n: usize },
+}
+
+impl Span {
+    /// The span of both, or `None` for two of different kinds.
+    pub(crate) fn merge(self, other: Span) -> Option<Span> {
+        match (self, other) {
+            (Span::Int { lo, hi, n }, Span::Int { lo: l, hi: h, n: m }) => Some(Span::Int {
+                lo: lo.min(l),
+                hi: hi.max(h),
+                n: n + m,
+            }),
+            (Span::Float { lo, hi, n }, Span::Float { lo: l, hi: h, n: m }) => Some(Span::Float {
+                lo: lo.min(l),
+                hi: hi.max(h),
+                n: n + m,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Widen `span` by one array of a column of type `dt`: its non-null values, or for a float its
+/// finite ones. `false` for a type that gets no histogram.
+pub(crate) fn extend_span(
+    dt: &DataType,
+    column: &ArrayRef,
+    span: &mut Option<Span>,
+) -> Result<bool> {
     match kind(dt) {
         Kind::Int | Kind::Temporal => {
             let (mut lo, mut hi, mut n) = (i128::MAX, i128::MIN, 0usize);
-            let typed = each_int(columns, |v| {
+            if !each_int(&[column], |v| {
                 lo = lo.min(v);
                 hi = hi.max(v);
                 n += 1;
-            });
-            if !typed || n == 0 {
-                return Ok(None);
+            }) {
+                return Ok(false);
             }
-            let (edges, printed) = if kind(dt) == Kind::Int {
+            if n > 0 {
+                let this = Span::Int { lo, hi, n };
+                *span = Some(
+                    span.map_or(Some(this), |s| s.merge(this))
+                        .ok_or_else(mixed)?,
+                );
+            }
+            Ok(true)
+        }
+        Kind::Float => {
+            let (mut lo, mut hi, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
+            each_float(column, |v| {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                n += 1;
+            })?;
+            if n > 0 {
+                let this = Span::Float { lo, hi, n };
+                *span = Some(
+                    span.map_or(Some(this), |s| s.merge(this))
+                        .ok_or_else(mixed)?,
+                );
+            }
+            Ok(true)
+        }
+        Kind::Categorical | Kind::None => Ok(false),
+    }
+}
+
+fn mixed() -> EngineError {
+    EngineError::Other("a histogram over integers and floats at once".to_string())
+}
+
+/// Call `f` with every finite value of a float or decimal array, cast one array at a time so a
+/// decimal column is never held twice whole.
+fn each_float(column: &ArrayRef, mut f: impl FnMut(f64)) -> Result<()> {
+    let floats = arrow_cast::cast(column, &DataType::Float64).map_err(EngineError::arrow)?;
+    floats
+        .as_primitive::<Float64Type>()
+        .iter()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .for_each(&mut f);
+    Ok(())
+}
+
+/// A histogram's bins, chosen from a [`Span`]: their edges, and each edge as it prints.
+#[derive(Debug, Clone)]
+pub(crate) struct Binning {
+    edges: Edges,
+    printed: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Edges {
+    Int(Vec<i128>),
+    Float(Vec<f64>),
+    /// Every value the same float: one bin, from it to it.
+    One,
+}
+
+/// The bins over `span` for a column of type `dt`: about one per square root of its values, at
+/// most [`MAX_BINS`]. Integers bin on round widths, dates and times evenly, floats on round
+/// widths when their span allows.
+pub(crate) fn binning(dt: &DataType, span: &Span) -> Result<Binning> {
+    Ok(match *span {
+        Span::Int { lo, hi, n } => {
+            if kind(dt) == Kind::Int {
                 let edges = round_int_edges(lo, hi, bins_for(n));
                 let printed = edges.iter().map(|e| e.to_string()).collect();
-                (edges, printed)
+                Binning {
+                    edges: Edges::Int(edges),
+                    printed,
+                }
             } else {
                 let edges = even_edges(lo, hi, bins_for(n));
                 let printed = print_temporal(dt, &edges)?;
-                (edges, printed)
-            };
-            let mut counts = vec![0u64; edges.len() - 1];
-            each_int(columns, |v| counts[bin_of(&edges, &v)] += 1);
-            Ok(Some(labelled(&printed, counts)))
+                Binning {
+                    edges: Edges::Int(edges),
+                    printed,
+                }
+            }
         }
-        Kind::Float => float_histogram(columns),
-        Kind::Categorical | Kind::None => Ok(None),
+        Span::Float { lo, hi, n } => {
+            if lo == hi {
+                let edge = super::fmt_num(lo);
+                return Ok(Binning {
+                    edges: Edges::One,
+                    printed: vec![edge.clone(), edge],
+                });
+            }
+            let want = bins_for(n);
+            let (edges, printed) = match round_float_edges(lo, hi, want) {
+                Some(round) => round,
+                None => {
+                    // A span too wide for round edges (near `f64::MAX`): even edges from the
+                    // minimum to the maximum, computed by halves so no difference overflows.
+                    let half = hi / 2.0 - lo / 2.0;
+                    let edges: Vec<f64> = (0..=want)
+                        .map(|i| {
+                            if i == want {
+                                return hi;
+                            }
+                            let step = half * (i as f64 / want as f64);
+                            lo + step + step
+                        })
+                        .collect();
+                    let printed = edges.iter().map(|&e| super::fmt_num(e)).collect();
+                    (edges, printed)
+                }
+            };
+            Binning {
+                edges: Edges::Float(edges),
+                printed,
+            }
+        }
+    })
+}
+
+/// `steps` even bins over `span`, to measure with rather than to show: fewer when an integer span
+/// holds fewer values, and one for a float span of one value. Their edges do not print.
+pub(crate) fn even_binning(span: &Span, steps: usize) -> Binning {
+    let steps = steps.max(1);
+    let edges = match *span {
+        Span::Int { lo, hi, .. } => Edges::Int(even_edges(lo, hi, steps)),
+        Span::Float { lo, hi, .. } if lo == hi => Edges::One,
+        Span::Float { lo, hi, .. } => {
+            // By halves, so no difference overflows near `f64::MAX`.
+            let half = hi / 2.0 - lo / 2.0;
+            Edges::Float(
+                (0..=steps)
+                    .map(|i| {
+                        if i == steps {
+                            return hi;
+                        }
+                        let step = half * (i as f64 / steps as f64);
+                        lo + step + step
+                    })
+                    .collect(),
+            )
+        }
+    };
+    Binning {
+        edges,
+        printed: Vec::new(),
+    }
+}
+
+impl Binning {
+    /// How many bins there are.
+    pub(crate) fn len(&self) -> usize {
+        match &self.edges {
+            Edges::Int(edges) => edges.len() - 1,
+            Edges::Float(edges) => edges.len() - 1,
+            Edges::One => 1,
+        }
+    }
+
+    /// Each edge as it prints: one more than there are bins.
+    pub(crate) fn printed(&self) -> &[String] {
+        &self.printed
+    }
+
+    /// Add to `counts`, one per bin, the values of one array of the column these bins are for.
+    pub(crate) fn count(&self, column: &ArrayRef, counts: &mut [u64]) -> Result<()> {
+        match &self.edges {
+            Edges::Int(edges) => {
+                each_int(&[column], |v| counts[bin_of(edges, &v)] += 1);
+                Ok(())
+            }
+            Edges::Float(edges) => each_float(column, |v| counts[bin_of(edges, &v)] += 1),
+            Edges::One => each_float(column, |_| counts[0] += 1),
+        }
+    }
+
+    /// The bins, holding `counts`.
+    pub(crate) fn bins(&self, counts: Vec<u64>) -> Vec<Bin> {
+        labelled(&self.printed, counts)
     }
 }
 
@@ -325,65 +544,6 @@ fn print_temporal(dt: &DataType, edges: &[i128]) -> Result<Vec<String>> {
     Ok((0..printable.len())
         .map(|i| formatter.value(i).try_to_string().unwrap_or_default())
         .collect())
-}
-
-/// A float histogram over the finite values: bins of a round width from a multiple of it at or
-/// below the minimum, edges printed to the width's decimal places.
-fn float_histogram(columns: &[&ArrayRef]) -> Result<Option<Vec<Bin>>> {
-    // Each pass casts one batch at a time, so a decimal column is never held twice whole.
-    let each = |f: &mut dyn FnMut(f64)| -> Result<()> {
-        for column in columns {
-            let floats =
-                arrow_cast::cast(column, &DataType::Float64).map_err(EngineError::arrow)?;
-            floats
-                .as_primitive::<Float64Type>()
-                .iter()
-                .flatten()
-                .filter(|v| v.is_finite())
-                .for_each(&mut *f);
-        }
-        Ok(())
-    };
-    let (mut lo, mut hi, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
-    each(&mut |v| {
-        lo = lo.min(v);
-        hi = hi.max(v);
-        n += 1;
-    })?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if lo == hi {
-        let edge = super::fmt_num(lo);
-        return Ok(Some(vec![Bin {
-            lo: edge.clone(),
-            hi: edge,
-            count: n as u64,
-        }]));
-    }
-    let want = bins_for(n);
-    let (edges, printed) = match round_float_edges(lo, hi, want) {
-        Some(round) => round,
-        None => {
-            // A span too wide for round edges (near `f64::MAX`): even edges from the minimum to
-            // the maximum, computed by halves so no difference overflows.
-            let half = hi / 2.0 - lo / 2.0;
-            let edges: Vec<f64> = (0..=want)
-                .map(|i| {
-                    if i == want {
-                        return hi;
-                    }
-                    let step = half * (i as f64 / want as f64);
-                    lo + step + step
-                })
-                .collect();
-            let printed = edges.iter().map(|&e| super::fmt_num(e)).collect();
-            (edges, printed)
-        }
-    };
-    let mut counts = vec![0u64; edges.len() - 1];
-    each(&mut |v| counts[bin_of(&edges, &v)] += 1)?;
-    Ok(Some(labelled(&printed, counts)))
 }
 
 /// Edges of round-width float bins spanning `lo..=hi`, about `want` of them, each printed to the

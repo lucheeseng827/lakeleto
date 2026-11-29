@@ -520,8 +520,17 @@ says why on stderr. The OpenLineage conventions name a local file `file://<host>
 `lakeleto serve` (and `open`) bind `--addr` (default `127.0.0.1:8080`). Errors return
 `{ "error": ... }` with a mapped status: `400` bad request/format, `403` outside
 `--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap,
-`501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `500` other
-IO. Non-API paths fall back to the SPA's `index.html`.
+`501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `503` too many
+queries running (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
+
+**At most four queries run at once.** `POST /v1/query`, `GET /v1/export`, a [saved query's
+export](#a-saved-querys-export), `POST /v1/tables` and a workspace run each run a query over a
+source and hold its answer in memory while they work (an export up to 512 MiB), so a server runs
+four of them at a time, a dashboard refreshing a saved query among them. Another waits up to 10
+seconds for one to end, then is refused with `503` and `Retry-After: 5`. A query holds its place
+until its work ends, a streamed one until its last batch, whether or not its client is still
+waiting. Grid windows, previews and profiles are not counted; diffs have [their own
+limit](#diff-over-http).
 
 ### Read endpoints
 
@@ -532,10 +541,10 @@ IO. Non-API paths fall back to the SPA's `index.html`.
 | `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count. |
 | `GET` | `/v1/info?path=&format=` | Format, engine, size, rows, columns. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
-| `GET` | `/v1/profile?path=&scan=&format=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution). |
+| `GET` | `/v1/profile?path=&scan=&format=&distributions=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution; `distributions=false` leaves them out). |
 | `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
 | `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
-| `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
+| `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
@@ -589,11 +598,16 @@ two tables. The web app's **Diff** view is built on it.
   - `fast=true` takes the statistics from Parquet footers.
   - `scan=N` takes them from the first N rows of each side, up to 100,000.
   - `sample=N` sets how many rows of each kind a keyed diff shows, up to 100.
+  - `distributions=true` compares each shared column's distribution too, and
+    `shift_threshold=` (above 0, at most 1; 0.1 when not given) is the shift that counts as a
+    change: the report's `distributions`, and `distribution` in `found` (protocol 1.4). See the
+    guide's [`--distributions`](GUIDE.md#what-changed-since-yesterday-diff).
   - `format=`, `json_path=` and `flatten=` read both sides.
-  - A usage error (`fast` with `scan`, `sample` with no key, `key` or `scan` with a snapshot) is a
-    `400`, saying which.
+  - A usage error (`fast` with `scan` or with `distributions`, `sample` with no key,
+    `shift_threshold` with no `distributions`, `key`, `scan` or `distributions` with a snapshot)
+    is a `400`, saying which.
 - **Cost.** With `sql` and none of `fast` or `scan`, statistics are exact: both tables are read
-  whole. A key holds the left side's key and compared columns in memory. A server sets no deadline
+  whole, and with `distributions` each is read twice more. A key holds the left side's key and compared columns in memory. A server sets no deadline
   on a diff, and a client that gives up does not stop it, as with every other buffered endpoint.
   So **at most two diffs run at once**: another is refused with `429` until one ends, a diff its
   client stopped waiting for included. On large tables, use `fast` or `scan`.
@@ -715,7 +729,7 @@ it, pointed at any server that speaks the contract:
 | trait method | request it makes | encoding |
 |---|---|---|
 | `schema` | `GET /v1/schema?path=&format=` | JSON |
-| `profile` | `GET /v1/profile?path=&format=&scan=` | JSON |
+| `profile` | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON |
 | `preview` | `GET /v1/preview?path=&format=&limit=` | Arrow IPC |
 | `query` / `query_capped` | `POST /v1/query` | Arrow IPC |
 | `capabilities` | `GET /v1/engines`, once | JSON |

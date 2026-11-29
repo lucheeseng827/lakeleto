@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::RequestContext;
 use crate::engine::registry::{EngineRegistry, Need};
-use crate::engine::{ColumnSchema, Engine, NamedSource, RowBatch, TableProfile};
+use crate::engine::{ColumnSchema, Engine, NamedSource, ProfileOptions, RowBatch, TableProfile};
 use crate::error::{EngineError, Result};
 use crate::snapshot::{SnapshotRef, TableMetadata};
 use crate::source::{Format, Source};
@@ -83,6 +83,9 @@ pub struct DiffOptions {
     pub key: Vec<String>,
     /// How many rows of each kind — added, removed, changed — to show.
     pub sample_rows: usize,
+    /// Compare each shared column's distribution too ([`crate::shift`]), counting a shift at or
+    /// past this threshold as a change. `None` compares none.
+    pub distributions: Option<f64>,
 }
 
 /// The rows of each kind a keyed diff shows when nobody says otherwise.
@@ -94,6 +97,7 @@ impl Default for DiffOptions {
             stats: StatsMode::Auto,
             key: Vec::new(),
             sample_rows: SAMPLE_ROWS,
+            distributions: None,
         }
     }
 }
@@ -116,6 +120,8 @@ pub enum Change {
     RowCount,
     /// A shared column whose null count, minimum or maximum differs.
     Stats,
+    /// A shared column whose distribution shifted by the threshold or more (`--distributions`).
+    Distribution,
     /// A key only the right side has.
     AddedRows,
     /// A key only the left side has.
@@ -135,6 +141,7 @@ impl Change {
             Change::ColumnOrder => "column-order",
             Change::RowCount => "row-count",
             Change::Stats => "stats",
+            Change::Distribution => "distribution",
             Change::AddedRows => "added-rows",
             Change::RemovedRows => "removed-rows",
             Change::ChangedRows => "changed-rows",
@@ -152,6 +159,8 @@ pub enum FailOn {
     ColumnOrder,
     RowCount,
     Stats,
+    /// A shift of `--shift-threshold` or more in a column's distribution: needs `--distributions`.
+    Distribution,
     AddedRows,
     RemovedRows,
     ChangedRows,
@@ -176,6 +185,7 @@ impl FailOn {
             FailOn::ColumnOrder => &[ColumnOrder],
             FailOn::RowCount => &[RowCount],
             FailOn::Stats => &[Stats],
+            FailOn::Distribution => &[Distribution],
             FailOn::AddedRows => &[AddedRows],
             FailOn::RemovedRows => &[RemovedRows],
             FailOn::ChangedRows => &[ChangedRows],
@@ -189,6 +199,7 @@ impl FailOn {
                 ColumnOrder,
                 RowCount,
                 Stats,
+                Distribution,
                 AddedRows,
                 RemovedRows,
                 ChangedRows,
@@ -354,6 +365,9 @@ pub struct DiffReport {
     /// The rows compared by key, when a key was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyed: Option<KeyedDiff>,
+    /// Each shared column's distribution on the two sides, with `--distributions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distributions: Option<crate::shift::DistributionsDiff>,
     /// Every kind of difference found, as `--fail-on` names them.
     pub found: Vec<Change>,
     /// What a reader should know about how the report was made.
@@ -709,6 +723,13 @@ pub fn diff(
             }
         },
         StatsMode::Footer => {
+            if opts.distributions.is_some() {
+                return Err(EngineError::Other(
+                    "`--distributions` reads every value it compares, and `--fast` reads none: \
+                     drop one"
+                        .to_string(),
+                ));
+            }
             // Only a Parquet file has a footer: any other side would answer a profile of no rows,
             // which would read as exact statistics.
             for (side, source) in [("left", left), ("right", right)] {
@@ -757,8 +778,10 @@ pub fn diff(
                 Mode::Sample(n) => n,
                 _ => 0,
             };
-            let left_profile = left_engine.profile(ctx, left, limit)?;
-            let right_profile = right_engine.profile(ctx, right, limit)?;
+            // Only counts and ranges are compared: each column's distribution is not computed.
+            let only = ProfileOptions::WITHOUT_DISTRIBUTIONS;
+            let left_profile = left_engine.profile_with(ctx, left, limit, only)?;
+            let right_profile = right_engine.profile_with(ctx, right, limit, only)?;
             // A sample that stopped short of its limit read every row there is: the table's row
             // count, and statistics as exact as any.
             let whole = |p: &TableProfile| limit > 0 && (p.scanned_rows as usize) < limit;
@@ -802,6 +825,40 @@ pub fn diff(
         }
     };
 
+    let distributions = match opts.distributions {
+        None => None,
+        Some(threshold) => {
+            let mut d = distributions(
+                ctx,
+                &mode,
+                &named,
+                &mut probes,
+                [left_engine.as_ref(), right_engine.as_ref()],
+                threshold,
+            )?;
+            // Every row, as the statistics counted them, or not called every row.
+            if matches!(mode, Mode::Exact(_))
+                && (rows.left, rows.right) != (Some(d.left_rows_read), Some(d.right_rows_read))
+            {
+                d.method = StatsMethod::Sample;
+                notes.push(format!(
+                    "distributions read {} rows of the left side and {} of the right, not the {} \
+                     and {} the statistics counted",
+                    d.left_rows_read,
+                    d.right_rows_read,
+                    count(rows.left),
+                    count(rows.right)
+                ));
+            } else if d.method == StatsMethod::Sample {
+                notes.push(format!(
+                    "distributions are from the first {} rows of each side, not every row",
+                    d.left_rows_read.max(d.right_rows_read)
+                ));
+            }
+            Some(d)
+        }
+    };
+
     let keyed = if opts.key.is_empty() {
         None
     } else {
@@ -820,7 +877,14 @@ pub fn diff(
         rows.left = rows.left.or(Some(k.removed + k.changed + k.unchanged));
         rows.right = rows.right.or(Some(k.added + k.changed + k.unchanged));
     }
-    let found = found(&schema, &rows, &stats.columns, keyed.as_ref());
+    let mut found = found(&schema, &rows, &stats.columns, keyed.as_ref());
+    if distributions
+        .as_ref()
+        .is_some_and(|d| d.columns.iter().any(|c| c.changed))
+    {
+        found.push(Change::Distribution);
+        found.sort();
+    }
     Ok(DiffReport {
         version: REPORT_VERSION,
         left: Side {
@@ -841,6 +905,7 @@ pub fn diff(
         rows,
         stats,
         keyed,
+        distributions,
         found,
         notes,
     })
@@ -877,6 +942,9 @@ pub fn diff_snapshots(
     };
     if !opts.key.is_empty() {
         return refuse("`--key`");
+    }
+    if opts.distributions.is_some() {
+        return refuse("`--distributions`");
     }
     match opts.stats {
         StatsMode::Footer => return refuse("`--fast`"),
@@ -944,9 +1012,92 @@ pub fn diff_snapshots(
         rows,
         stats,
         keyed: None,
+        distributions: None,
         found,
         notes,
     })
+}
+
+/// Each shared column's distribution on the two sides ([`crate::shift`]): over every row through
+/// the SQL engine when the statistics are exact, otherwise over the rows a sample reads, which
+/// counts as every row when both sides end before its limit.
+fn distributions(
+    ctx: &RequestContext,
+    mode: &Mode,
+    named: &[NamedSource; 2],
+    probes: &mut Probes,
+    engines: [&dyn Engine; 2],
+    threshold: f64,
+) -> Result<crate::shift::DistributionsDiff> {
+    use crate::shift::{over_batches, over_sql, DistributionsDiff, Shared};
+    let shared = |l: &[(String, DataType)], r: &[(String, DataType)]| -> Vec<Shared> {
+        l.iter()
+            .filter_map(|(name, left)| {
+                let (_, right) = r.iter().find(|(n, _)| n == name)?;
+                Some(Shared {
+                    name: name.clone(),
+                    left: left.clone(),
+                    right: right.clone(),
+                })
+            })
+            .collect()
+    };
+    match mode {
+        Mode::Exact(engine) => {
+            let engine = engine.as_ref();
+            let left = probes.get(ctx, engine, named, 0)?;
+            let right = probes.get(ctx, engine, named, 1)?;
+            let (columns, rows) = over_sql(ctx, engine, named, &shared(&left, &right), threshold)?;
+            Ok(DistributionsDiff {
+                method: StatsMethod::Exact,
+                engine: engine.name().to_string(),
+                left_rows_read: rows[0],
+                right_rows_read: rows[1],
+                threshold,
+                columns,
+            })
+        }
+        Mode::Sample(limit) => {
+            let read = |i: usize| engines[i].preview(ctx, &named[i].source, *limit);
+            let (left, right) = (read(0)?, read(1)?);
+            let fields = |rb: &RowBatch| -> Vec<(String, DataType)> {
+                rb.schema
+                    .fields()
+                    .iter()
+                    .map(|f| (f.name().clone(), f.data_type().clone()))
+                    .collect()
+            };
+            let (columns, rows) = over_batches(
+                &shared(&fields(&left), &fields(&right)),
+                &left.batches,
+                &right.batches,
+                threshold,
+            )?;
+            // A side that ended before the limit was read whole, unless a peer read it: a
+            // remote server caps the rows it sends without saying so.
+            let whole = rows.iter().all(|&n| (n as usize) < *limit)
+                && engines.iter().all(|e| e.name() != "remote");
+            Ok(DistributionsDiff {
+                method: if whole {
+                    StatsMethod::Exact
+                } else {
+                    StatsMethod::Sample
+                },
+                engine: if engines[0].name() == engines[1].name() {
+                    engines[0].name().to_string()
+                } else {
+                    format!("{} and {}", engines[0].name(), engines[1].name())
+                },
+                left_rows_read: rows[0],
+                right_rows_read: rows[1],
+                threshold,
+                columns,
+            })
+        }
+        Mode::Footer => Err(EngineError::Other(
+            "`--distributions` reads every value it compares, and `--fast` reads none".to_string(),
+        )),
+    }
 }
 
 /// Each side's columns as the SQL engine reads them, asked once and shared by the statistics and
@@ -1634,6 +1785,86 @@ fn method_line(stats: &StatsDiff) -> String {
     }
 }
 
+/// How the distributions were read, and what counts as a change.
+fn distributions_line(d: &crate::shift::DistributionsDiff) -> String {
+    let read = match d.method {
+        StatsMethod::Sample => format!(
+            "a sample: the first {} rows of the left side and {} of the right, {} engine",
+            d.left_rows_read, d.right_rows_read, d.engine
+        ),
+        _ => format!("exact: every row of each side, {} engine", d.engine),
+    };
+    format!("{read}; a shift of {} or more is a change", d.threshold)
+}
+
+/// A share of `n` values, as a percentage to one place.
+fn share(count: u64, n: u64) -> String {
+    if n == 0 {
+        return "—".to_string();
+    }
+    let pct = count as f64 * 100.0 / n as f64;
+    let text = format!("{pct:.1}");
+    format!("{}%", text.strip_suffix(".0").unwrap_or(&text))
+}
+
+/// A text or boolean column's largest moves in share, at most three, largest first, and none of
+/// less than half a percentage point: each value, its share on each side, and whether it moved
+/// into the right side's most frequent or out of them.
+fn moves(c: &crate::shift::ColumnShift) -> Vec<(&str, String, String, &'static str)> {
+    let Some(values) = &c.top_values else {
+        return Vec::new();
+    };
+    let (nl, nr) = (c.left_values, c.right_values);
+    let moved = |v: &crate::shift::ValueShares| {
+        (v.left as f64 / nl.max(1) as f64 - v.right as f64 / nr.max(1) as f64).abs()
+    };
+    let mut by_move: Vec<&crate::shift::ValueShares> =
+        values.iter().filter(|v| moved(v) >= 0.005).collect();
+    by_move.sort_by(|a, b| {
+        moved(b)
+            .total_cmp(&moved(a))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    by_move
+        .into_iter()
+        .take(3)
+        .map(|v| {
+            let tag = match (v.left_top, v.right_top) {
+                (false, true) => " (into the top 10)",
+                (true, false) => " (out of the top 10)",
+                _ => "",
+            };
+            (v.value.as_str(), share(v.left, nl), share(v.right, nr), tag)
+        })
+        .collect()
+}
+
+/// [`moves`] for the terminal: `web 50% → 40%`, each value made visible.
+fn moves_text(c: &crate::shift::ColumnShift) -> String {
+    moves(c)
+        .into_iter()
+        .map(|(value, l, r, tag)| format!("{} {l} → {r}{tag}", visible(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// [`moves`] for Markdown: each value as inline code, so nothing a table holds renders.
+fn moves_markdown(c: &crate::shift::ColumnShift) -> String {
+    moves(c)
+        .into_iter()
+        .map(|(value, l, r, tag)| format!("{} {l} → {r}{tag}", code(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The compared columns, largest shift first, then in the left side's order.
+fn by_shift(d: &crate::shift::DistributionsDiff) -> Vec<&crate::shift::ColumnShift> {
+    let mut compared: Vec<&crate::shift::ColumnShift> =
+        d.columns.iter().filter(|c| c.shift.is_some()).collect();
+    compared.sort_by(|a, b| b.shift.unwrap_or(0.0).total_cmp(&a.shift.unwrap_or(0.0)));
+    compared
+}
+
 /// A side's snapshot, when it was compared at one: `@3`.
 fn at_of(s: &Side) -> String {
     s.snapshot
@@ -1842,6 +2073,51 @@ pub fn render_text(report: &DiffReport) -> String {
                 visible(why)
             ));
         }
+    }
+
+    if let Some(d) = &report.distributions {
+        out.push_str(&format!("\ndistributions  ({})\n", distributions_line(d)));
+        let rows: Vec<[String; 3]> = by_shift(d)
+            .into_iter()
+            .map(|c| {
+                [
+                    visible(&c.name).into_owned(),
+                    format!("{}", c.shift.unwrap_or(0.0)),
+                    if c.changed { "changed" } else { "" }.to_string(),
+                ]
+            })
+            .collect();
+        let width = |i: usize, head: &str| {
+            rows.iter()
+                .map(|r| r[i].chars().count())
+                .chain([head.chars().count()])
+                .max()
+                .unwrap_or(0)
+        };
+        let (w0, w1, w2) = (width(0, "column"), width(1, "shift"), width(2, ""));
+        if !rows.is_empty() {
+            out.push_str(&format!("  {:<w0$}  shift\n", "column"));
+        }
+        for (r, c) in rows.iter().zip(by_shift(d)) {
+            let moved = moves_text(c);
+            let line = format!("  {:<w0$}  {:<w1$}  {:<w2$}  {moved}", r[0], r[1], r[2]);
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        for c in &d.columns {
+            if let Some(why) = &c.not_compared {
+                out.push_str(&format!(
+                    "  not compared: {} ({})\n",
+                    visible(&c.name),
+                    visible(why)
+                ));
+            }
+        }
+        out.push_str(
+            "  (a shift is how far apart the two sides spread, 0 to 1 and a lower bound: for a \
+             number, date or time the largest gap in cumulative share, for text the share of \
+             values that would have to change)\n",
+        );
     }
 
     if let Some(k) = &report.keyed {
@@ -2148,6 +2424,34 @@ pub fn render_markdown(report: &DiffReport) -> String {
             ));
         }
     }
+    if let Some(d) = &report.distributions {
+        out.push_str(&format!(
+            "\n**Distributions** ({})\n\n",
+            md(&distributions_line(d))
+        ));
+        let compared = by_shift(d);
+        if !compared.is_empty() {
+            out.push_str("| column | shift | | largest moves |\n|---|---|---|---|\n");
+            for c in compared {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    code(&c.name),
+                    c.shift.unwrap_or(0.0),
+                    if c.changed { "changed" } else { "" },
+                    moves_markdown(c)
+                ));
+            }
+        }
+        for c in &d.columns {
+            if let Some(why) = &c.not_compared {
+                out.push_str(&format!(
+                    "\nNot compared: {} ({})\n",
+                    code(&c.name),
+                    code(why)
+                ));
+            }
+        }
+    }
     if let Some(k) = &report.keyed {
         let key: Vec<String> = k.key.iter().map(|name| code(name)).collect();
         out.push_str(&format!(
@@ -2331,6 +2635,32 @@ mod tests {
         assert_eq!(changed, [("a", false), ("b", true), ("c", false)]);
     }
 
+    /// A snapshot is compared by its metadata, so `--distributions`, which reads values, is
+    /// refused before anything is read.
+    #[test]
+    fn a_snapshot_refuses_distributions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.csv");
+        std::fs::write(&path, "a\n1\n").unwrap();
+        let source = Source::resolve(&path, None).unwrap();
+        let err = diff_snapshots(
+            &RequestContext::detached(),
+            &EngineRegistry::local(),
+            (&source, Some(&SnapshotRef::Id(1))),
+            (&source, None),
+            &DiffOptions {
+                distributions: Some(0.1),
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("`--distributions`") && err.contains("metadata"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn fail_on_names_kinds_and_groups_of_them() {
         let report = |found: Vec<Change>| DiffReport {
@@ -2362,6 +2692,7 @@ mod tests {
                 columns: vec![],
             },
             keyed: None,
+            distributions: None,
             found,
             notes: vec![],
         };

@@ -18,7 +18,7 @@
 //! | GET  | `/v1/schema?path=&format=` | [`TableSchema`] |
 //! | GET  | `/v1/info?path=&format=` | source info (format, size, rows, columns) |
 //! | GET  | `/v1/preview?path=&limit=&format=` | first N rows as `{columns, rows}` (or Arrow, see below) |
-//! | GET  | `/v1/profile?path=&scan=&format=` | [`TableProfile`] |
+//! | GET  | `/v1/profile?path=&scan=&format=&distributions=` | [`TableProfile`] |
 //! | GET  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=&cols=` | grid window (filter→sort→page→project; or Arrow, see below) |
 //! | GET  | `/v1/stats?path=&filter=` | column profile over the *filtered* view |
 //! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote) |
@@ -130,6 +130,19 @@ const QUERY_CAP: usize = 100_000;
 /// asked for past it is refused (429) rather than queued behind the others.
 const DIFFS_AT_ONCE: usize = 2;
 
+/// How many requests that run a query over a source run at once: `POST /v1/query`, `GET
+/// /v1/export`, a saved query's export, `POST /v1/tables` and a workspace run. Each holds its
+/// answer in memory while it works — an export up to [`MAX_EXPORT_BYTES`] — so what bounds the
+/// memory a busy server takes, a dashboard refreshing a saved query among them, is how many run.
+/// One asked for past it waits [`QUERY_WAIT`] for a place, then is refused with 503.
+const QUERIES_AT_ONCE: usize = 4;
+
+/// How long a query waits for a place among [`QUERIES_AT_ONCE`] before it is refused.
+const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `Retry-After` a query refused for want of a place is sent, in seconds.
+const QUERY_RETRY_AFTER: &str = "5";
+
 /// The most rows of each kind — added, removed, changed — `GET /v1/diff` shows with `key`.
 /// The counts are whole whatever this is; it bounds only the rows the report carries.
 const DIFF_SAMPLE_CAP: usize = 100;
@@ -153,10 +166,10 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/schema?path=&format=",
     "GET /v1/info?path=&format=",
     "GET /v1/preview?path=&limit=&format=",
-    "GET /v1/profile?path=&scan=&format=",
+    "GET /v1/profile?path=&scan=&format=&distributions=",
     "GET /v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b",
     "GET /v1/stats?path=&filter=col:op:value",
-    "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&format=",
+    "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=",
     "GET /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
     "POST /v1/query",
@@ -214,6 +227,8 @@ pub struct AppState {
     /// The diffs running, at most [`DIFFS_AT_ONCE`]: each holds a permit until its work ends,
     /// whether or not its client is still there.
     diffs: Arc<tokio::sync::Semaphore>,
+    /// The queries running, at most [`QUERIES_AT_ONCE`], held the same way.
+    queries: Arc<tokio::sync::Semaphore>,
 }
 
 /// Where a server sends its exports as OpenLineage runs: the endpoint `serve` was given.
@@ -411,6 +426,40 @@ fn admit_diff(diffs: &Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedS
     diffs.clone().try_acquire_owned().ok()
 }
 
+/// A place for one more query, waiting up to [`QUERY_WAIT`] for one; `None` when
+/// [`QUERIES_AT_ONCE`] are still running then. The permit is held by the work, not the request,
+/// so a client that gives up does not free its place before the work ends.
+async fn admit_query(
+    queries: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    admit_within(queries, QUERY_WAIT).await
+}
+
+/// [`admit_query`], waiting `wait`.
+async fn admit_within(
+    queries: &Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(wait, queries.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The answer to a query that found no place within [`QUERY_WAIT`]: 503, with `Retry-After`.
+fn too_many_queries() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, QUERY_RETRY_AFTER)],
+        Json(serde_json::json!({ "error": format!(
+            "this server is already running {QUERIES_AT_ONCE} queries, and none finished within \
+             {} s: try again shortly",
+            QUERY_WAIT.as_secs()
+        ) })),
+    )
+        .into_response()
+}
+
 /// The answer to a diff asked for while [`DIFFS_AT_ONCE`] are running.
 fn too_many_diffs() -> Response {
     (
@@ -485,6 +534,7 @@ pub fn router_with_lineage(
         #[cfg(not(feature = "openlineage"))]
         lineage: lineage.map(|never| match never {}),
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+        queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
     };
     routes(state)
 }
@@ -892,6 +942,9 @@ struct ProfileQuery {
     #[serde(flatten)]
     read: ReadAs,
     scan: Option<usize>,
+    /// `false` leaves out each column's distribution (protocol 1.4): what a remote `diff` asks
+    /// for, since it reads only counts and ranges. A string, as [`ReadAs`]'s fields are.
+    distributions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1289,10 +1342,21 @@ async fn profile(
     // Only the upper bound is clamped — `scan=0` is the footer-statistics fast path (see
     // `LocalReaderEngine::profile`), so a lower clamp would silently disable it.
     let scan = q.scan.map(|n| n.min(QUERY_CAP)).unwrap_or(st.default_scan);
+    let with = crate::engine::ProfileOptions {
+        distributions: match q.distributions.as_deref() {
+            None | Some("" | "true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                return Err(ApiError(EngineError::Other(format!(
+                    "`distributions` is true or false, not `{other}`"
+                ))))
+            }
+        },
+    };
     let engine = st.engine(Need::Read(&source))?;
     let ctx = st.ctx();
     Ok(Json(
-        blocking(move || engine.profile(&ctx, &source, scan)).await?,
+        blocking(move || engine.profile_with(&ctx, &source, scan, with)).await?,
     ))
 }
 
@@ -1341,21 +1405,25 @@ async fn query(
         .clamp(1, QUERY_CAP);
     let ctx = st.ctx();
     let arrow = wants_arrow(&headers);
+    // Only over Arrow IPC, and refused rather than silently buffered. The JSON body is an object
+    // with aggregate fields (`num_rows`, `capped`) that are not knowable until the end, so
+    // "streaming JSON" would have to be a different document — a wire change disguised as a flag.
+    // The IPC stream format, by contrast, *is* a schema message followed by batch messages:
+    // streaming it is what it was designed for. Refused before a place is taken.
+    if body.stream && !arrow {
+        return Err(ApiError(EngineError::Other(format!(
+            "`stream: true` needs `Accept: {ARROW_STREAM_MIME}` — the JSON body reports \
+             aggregate counts that do not exist until the last row is read"
+        ))));
+    }
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     if body.stream {
-        // Only over Arrow IPC, and refused rather than silently buffered. The JSON body is an
-        // object with aggregate fields (`num_rows`, `capped`) that are not knowable until the end,
-        // so "streaming JSON" would have to be a different document — a wire change disguised as a
-        // flag. The IPC stream format, by contrast, *is* a schema message followed by batch
-        // messages: streaming it is what it was designed for.
-        if !arrow {
-            return Err(ApiError(EngineError::Other(format!(
-                "`stream: true` needs `Accept: {ARROW_STREAM_MIME}` — the JSON body reports \
-                 aggregate counts that do not exist until the last row is read"
-            ))));
-        }
-        return stream_query(engine, ctx, sql, named, cap).await;
+        return stream_query(engine, ctx, sql, named, cap, permit).await;
     }
     let payload = blocking(move || {
+        let _permit = permit;
         let rb = engine.query_capped(&ctx, &sql, &named, cap)?;
         if arrow {
             // Same conservative rule the JSON body uses: a result that exactly fills the cap
@@ -1423,18 +1491,23 @@ async fn stream_query(
     sql: String,
     named: Vec<NamedSource>,
     cap: usize,
+    // Held until the last batch is written: the query runs as long as the stream does.
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
+    // The opening holds the place: a client that hangs up while it runs drops this future, not
+    // the work on the blocking pool, which must keep the place until it ends.
     let opened = blocking(move || {
         let stream = engine.query_stream(&ctx, &sql, &named, Some(cap))?;
-        Ok((stream.schema().clone(), stream))
+        Ok((stream.schema().clone(), stream, permit))
     })
     .await?;
-    let (schema, stream) = opened;
+    let (schema, stream, permit) = opened;
 
     // Two chunks in flight: enough that the writer is not woken per batch, small enough that a
     // client that stops reading stops the query rather than buying it a buffer to fill.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut writer =
             match arrow_ipc::writer::StreamWriter::try_new(BodyWriter(tx.clone()), schema.as_ref())
             {
@@ -1557,6 +1630,8 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     let mut fast = false;
     let mut scan = None;
     let mut sample = None;
+    let mut distributions = false;
+    let mut threshold = None;
     let mut read = ReadAs::default();
     for (name, value) in decode_pairs(&q.unwrap_or_default())? {
         let number = |value: &str| {
@@ -1586,6 +1661,25 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
                 n => scan = Some(n.min(QUERY_CAP)),
             },
             "sample" => sample = Some(number(&value)?.min(DIFF_SAMPLE_CAP)),
+            "distributions" => {
+                distributions = match value.as_str() {
+                    "" | "true" | "1" => true,
+                    "false" | "0" => false,
+                    other => {
+                        return Err(bad(format!(
+                            "`distributions` is true or false, not `{other}`"
+                        )))
+                    }
+                }
+            }
+            "shift_threshold" => match value.parse::<f64>() {
+                Ok(t) if t > 0.0 && t <= 1.0 => threshold = Some(t),
+                _ => {
+                    return Err(bad(format!(
+                        "`shift_threshold` is above 0 and at most 1, not `{value}`"
+                    )))
+                }
+            },
             "format" => read.format = Some(value),
             "json_path" => read.json_path = Some(value),
             "flatten" => read.flatten = Some(value),
@@ -1598,6 +1692,17 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     if fast && scan.is_some() {
         return Err(bad(
             "`fast` and `scan` ask for different statistics: give one".to_string(),
+        ));
+    }
+    if fast && distributions {
+        return Err(bad(
+            "`distributions` reads every value it compares, and `fast` reads none: give one"
+                .to_string(),
+        ));
+    }
+    if threshold.is_some() && !distributions {
+        return Err(bad(
+            "`shift_threshold` is for `distributions`: give both, or neither".to_string(),
         ));
     }
     if sample.is_some() && key.is_empty() {
@@ -1624,6 +1729,7 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
         },
         key,
         sample_rows: sample.unwrap_or(crate::diff::SAMPLE_ROWS),
+        distributions: distributions.then(|| threshold.unwrap_or(crate::shift::DEFAULT_THRESHOLD)),
     };
     let Some(permit) = admit_diff(&st.diffs) else {
         return Ok(too_many_diffs());
@@ -1655,6 +1761,10 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     confine_entry(&st.root, &params.path)?;
     let source = st.resolve(&params.path, &params.read)?;
     confine_members(&st.root, &source)?;
+    // Before the lineage run starts: an export refused for want of a place read nothing.
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     // A run from here on: an export refused before its source resolved read nothing.
     #[cfg(feature = "openlineage")]
     let lineage = st.lineage.clone().map(|sender| {
@@ -1666,6 +1776,7 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     let ctx = st.ctx();
 
     let exported = blocking(move || {
+        let _permit = permit;
         let engine = registry.resolve(Need::Scan(&source, &spec))?;
         let rb = engine.scan(&ctx, &source, &spec)?.batch;
         // A table Lakeleto wrote says where it came from, and the export passes that on. Only a
@@ -1791,8 +1902,12 @@ async fn ws_query_export(
                 .to_string(),
         }));
     }
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     let ctx = st.ctx();
     let (body, mime, ext) = blocking(move || {
+        let _permit = permit;
         let rb = engine.query_capped(&ctx, &sql, &named, EXPORT_CAP + 1)?;
         if rb.num_rows() > EXPORT_CAP {
             return Err(EngineError::TooLarge(format!(
@@ -2203,7 +2318,7 @@ async fn ws_run(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
     Json(req): Json<RunRequest>,
-) -> Result<Json<RunResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     // Confine + resolve the source up front (same gate as the read handlers).
     confine_entry(&st.root, &req.path)?;
     let source = st.resolve(&req.path, &req.read)?;
@@ -2231,7 +2346,16 @@ async fn ws_run(
     let flatten = source.flatten.map(|f| f.as_param());
     let json_path = source.json_path.clone();
 
+    // An unknown workspace is a 404 before a place is taken, as well as before any engine work.
+    {
+        let (store, id) = (store.clone(), id.clone());
+        blocking(move || store.get(&id)).await?;
+    }
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     let resp = blocking(move || {
+        let _permit = permit;
         // 404 a bad workspace id BEFORE any engine work — a run against a workspace that
         // doesn't exist must not execute the query (nor could its record be stored).
         store.get(&id)?;
@@ -2307,7 +2431,7 @@ async fn ws_run(
         }
     })
     .await?;
-    Ok(Json(resp))
+    Ok(Json(resp).into_response())
 }
 
 /// `POST /v1/workspaces/:id/history` — sync: append a run record produced **elsewhere** (a
@@ -2427,7 +2551,7 @@ fn write_dir(st: &AppState) -> Result<Arc<WriteDir>, ApiError> {
 async fn create_table(
     State(st): State<AppState>,
     Json(body): Json<CreateTableBody>,
-) -> Result<(StatusCode, Json<NewTable>), ApiError> {
+) -> Result<Response, ApiError> {
     let wd = write_dir(&st)?;
     // The name is checked before anything is read, so a bad name costs no query.
     wd.target(&body.name)?;
@@ -2486,9 +2610,13 @@ async fn create_table(
             })
             .collect(),
     };
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     let ctx = st.ctx();
     let name = body.name;
     let table = blocking(move || {
+        let _permit = permit;
         let rb = match &sql {
             Some(q) => engine.query_capped(&ctx, q, &named, TABLE_ROW_CAP + 1)?,
             None => engine.preview(&ctx, &named[0].source, TABLE_ROW_CAP + 1)?,
@@ -2508,7 +2636,7 @@ async fn create_table(
         Ok(table)
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(table)))
+    Ok((StatusCode::CREATED, Json(table)).into_response())
 }
 
 /// `POST /v1/workspaces/{id}/runs/{run_id}/table` — save a run's cached result as a NEW table.
@@ -2780,6 +2908,37 @@ mod tests {
         assert!(admit_diff(&diffs).is_some());
     }
 
+    /// At most [`QUERIES_AT_ONCE`] queries run. One more waits for a place and takes it as soon as
+    /// one ends; past its wait with none ending it is refused with 503, `Retry-After` and why.
+    #[tokio::test]
+    async fn queries_past_the_limit_wait_then_are_refused() {
+        use std::time::Duration;
+        let wait = Duration::from_millis(200);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let mut running = Vec::new();
+        for _ in 0..QUERIES_AT_ONCE {
+            running.push(admit_within(&queries, wait).await.expect("a place"));
+        }
+        // A place that frees while one waits is taken.
+        let waiting = tokio::spawn({
+            let queries = queries.clone();
+            async move { admit_within(&queries, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(running.pop());
+        // Kept, so the place stays taken.
+        running.push(waiting.await.unwrap().expect("the freed place was taken"));
+        // None frees: refused once the wait is up.
+        let started = std::time::Instant::now();
+        assert!(admit_within(&queries, wait).await.is_none());
+        assert!(started.elapsed() >= wait);
+        let refused = too_many_queries();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], QUERY_RETRY_AFTER);
+        drop(running);
+        assert!(admit_within(&queries, wait).await.is_some());
+    }
+
     /// A server's export runs wait in a bounded queue: while the endpoint keeps the sender waiting,
     /// one more waits, and the next is dropped rather than held.
     #[cfg(feature = "openlineage")]
@@ -2836,6 +2995,7 @@ mod tests {
             ),
             lineage: None,
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
         };
         let get = |root: Option<PathBuf>, uri: &str| {
             routes(state(root)).oneshot(

@@ -189,7 +189,8 @@ remote = ["dep:reqwest"]
 # `tokio/sync` + `dep:futures` are for the streaming query response: the Arrow IPC body is written
 # on a blocking thread and handed to axum through an mpsc channel adapted into a `Stream`. Neither
 # adds a crate — `futures` is already in the tree via datafusion/object_store.
-serve = ["dep:axum", "dep:rust-embed", "dep:serde_urlencoded", "dep:tokio", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]
+# `tokio/time` bounds how long a query waits for a place among the ones running (`api::admit_query`).
+serve = ["dep:axum", "dep:rust-embed", "dep:serde_urlencoded", "dep:tokio", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync", "tokio/time"]
 # self-contained Iceberg reader (metadata + Avro manifests → Parquet data files, incl. positional and
 # equality merge-on-read deletes). snappy/zstandard let it read compressed manifests (snap is already
 # in the tree via parquet); deflate is built into apache-avro. The zstd that reads manifests reads

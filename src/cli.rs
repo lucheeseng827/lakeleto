@@ -228,9 +228,19 @@ pub enum Cmd {
         /// With `--key`, how many rows of each kind to show.
         #[arg(long, value_name = "N", default_value_t = crate::diff::SAMPLE_ROWS, requires = "key")]
         sample: usize,
+        /// Compare each shared column's distribution too: a number's, date's or time's over bins
+        /// both sides share, text's and a boolean's by their most frequent values. Each gets a
+        /// shift from 0 to 1, a lower bound on how far apart the two are. Reads each side twice
+        /// more: every row with the SQL engine, otherwise the rows `--scan` reads.
+        #[arg(long, conflicts_with = "fast")]
+        distributions: bool,
+        /// With `--distributions`, the shift at or past which a column's distribution counts as
+        /// changed (`--fail-on distribution`).
+        #[arg(long, value_name = "SHIFT", default_value_t = crate::shift::DEFAULT_THRESHOLD, requires = "distributions", value_parser = shift_threshold)]
+        shift_threshold: f64,
         /// Exit 3 when any of these is found: added-column, removed-column, type-change,
-        /// nullability, column-order, row-count, stats, added-rows, removed-rows, changed-rows,
-        /// or the groups schema (the first four), rows (the last three) and any.
+        /// nullability, column-order, row-count, stats, distribution, added-rows, removed-rows,
+        /// changed-rows, or the groups schema (the first four), rows (the last three) and any.
         /// Comma-separated or repeated.
         #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
         fail_on: Vec<crate::diff::FailOn>,
@@ -751,9 +761,19 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             scan,
             key,
             sample,
+            distributions,
+            shift_threshold,
             fail_on,
         } => {
             use crate::diff::{DiffOptions, StatsMode};
+            // A distribution nobody compares could never be found to shift.
+            if !*distributions && fail_on.contains(&crate::diff::FailOn::Distribution) {
+                return Err(EngineError::Other(
+                    "`--fail-on distribution` needs `--distributions`: without it no distribution \
+                     is compared, so it could never fail"
+                        .to_string(),
+                ));
+            }
             // Through a server, every read and query is capped and answered by its own catalog of
             // sources; nothing yet shows a diff made that way comes out whole. Refused rather than
             // trusted until a test does.
@@ -811,6 +831,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                     stats,
                     key: key.clone(),
                     sample_rows: *sample,
+                    distributions: distributions.then_some(*shift_threshold),
                 },
             )?;
             let text = match output {
@@ -1628,6 +1649,16 @@ fn lineage_side(path: &Path) -> PathBuf {
 /// A `diff` side's table, and the snapshot it names when it names one, by
 /// [`crate::diff::side`]'s rule, with `--format`, `--json-path` and `--flatten`. A remote engine's
 /// sources are the server's to resolve, so an object URI goes to it whole.
+/// `--shift-threshold`: a shift above 0 and at most 1.
+fn shift_threshold(text: &str) -> std::result::Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(t) if t > 0.0 && t <= 1.0 => Ok(t),
+        _ => Err(format!(
+            "a shift is above 0 and at most 1 (0.1 is a tenth of the values), not `{text}`"
+        )),
+    }
+}
+
 fn diff_side(cli: &Cli, path: &Path) -> Result<(Source, Option<crate::snapshot::SnapshotRef>)> {
     let remote = uses_remote(cli);
     crate::diff::side(path, cli.format.as_deref(), remote, |path, format| {

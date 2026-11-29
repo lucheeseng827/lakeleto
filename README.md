@@ -341,7 +341,7 @@ is a documentation bug, not a cosmetic one.
 | `GET`  | `/v1/schema?path=&format=` | columns, types, nullability, row count |
 | `GET`  | `/v1/info?path=&format=` | format, engine, size, rows, columns |
 | `GET`  | `/v1/preview?path=&limit=&format=` | first N rows as `{ columns, rows }` (or Arrow — see below) |
-| `GET`  | `/v1/profile?path=&scan=&format=` | per-column null %, distinct, min/max (`scan=0` = footer-stats fast path for Parquet) |
+| `GET`  | `/v1/profile?path=&scan=&format=&distributions=` | per-column null %, distinct, min/max and distributions (`scan=0` = footer-stats fast path for Parquet; `distributions=false` leaves them out) |
 | `GET`  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | grid window (filter → sort → page → project; or Arrow — see below) |
 | `GET`  | `/v1/stats?path=&filter=col:op:value` | column profile over the **filtered** view |
 | `GET`  | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | current view as a download |

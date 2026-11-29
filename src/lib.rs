@@ -56,6 +56,7 @@ pub mod mcp;
 pub mod objstore;
 pub mod protocol;
 pub mod render;
+pub mod shift;
 pub mod snapshot;
 pub mod source;
 pub mod table_out;

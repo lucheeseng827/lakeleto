@@ -406,6 +406,20 @@ pub trait Engine: Send + Sync {
         scan_limit: usize,
     ) -> Result<TableProfile>;
 
+    /// [`Engine::profile`], computing what `with` asks for. An engine that scans to profile
+    /// skips what is not asked for; the default computes everything, which is never wrong,
+    /// only slower.
+    fn profile_with(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        scan_limit: usize,
+        with: ProfileOptions,
+    ) -> Result<TableProfile> {
+        let _ = with;
+        self.profile(ctx, source, scan_limit)
+    }
+
     /// Run SQL over the named tables. Default: unsupported (the local reader has no planner).
     fn query(
         &self,
@@ -781,6 +795,29 @@ pub fn truncate_batches(batches: Vec<RecordBatch>, limit: usize) -> Vec<RecordBa
 const DISTINCT_CAP: usize = 50_000;
 const SAMPLE_N: usize = 5;
 
+/// What a profile computes beyond each column's counts and range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileOptions {
+    /// Each column's [`distribution`]: a histogram or its top values. On by default; `diff`,
+    /// which reads only counts and ranges, turns it off and is spared the work.
+    pub distributions: bool,
+}
+
+impl Default for ProfileOptions {
+    fn default() -> Self {
+        ProfileOptions {
+            distributions: true,
+        }
+    }
+}
+
+impl ProfileOptions {
+    /// Counts and ranges only: no column's distribution.
+    pub const WITHOUT_DISTRIBUTIONS: ProfileOptions = ProfileOptions {
+        distributions: false,
+    };
+}
+
 /// Column profiling over a set of already-read batches. Engine-agnostic: the local reader,
 /// the DataFusion engine, and (a decoded) remote engine all funnel through here so the
 /// stats are computed identically no matter who read the bytes.
@@ -788,13 +825,24 @@ const SAMPLE_N: usize = 5;
 /// Values are counted and compared as they print, so a timestamp in a zone this build cannot
 /// print fails the profile, as it fails `head` (see `crate::zone`).
 pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<ColumnProfile>> {
+    profile_columns_with(schema, batches, ProfileOptions::default())
+}
+
+/// [`profile_columns`], computing what `with` asks for: without distributions, every column's
+/// `histogram` and `top_values` are absent and nothing else differs.
+pub fn profile_columns_with(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    with: ProfileOptions,
+) -> Result<Vec<ColumnProfile>> {
     let opts = FormatOptions::default();
     let mut out = Vec::with_capacity(schema.fields().len());
 
     for (ci, field) in schema.fields().iter().enumerate() {
         let class = num_class(field.data_type());
         // Only a column that lists its top values needs a value's count kept past the cap.
-        let counted = distribution::kind(field.data_type()) == distribution::Kind::Categorical;
+        let counted = with.distributions
+            && distribution::kind(field.data_type()) == distribution::Kind::Categorical;
 
         let mut null_count: u64 = 0;
         let mut total: u64 = 0;
@@ -882,8 +930,12 @@ pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Ve
             null_count as f64 / total as f64
         };
 
-        let columns: Vec<&ArrayRef> = batches.iter().map(|b| b.column(ci)).collect();
-        let histogram = distribution::histogram(field.data_type(), &columns)?;
+        let histogram = if with.distributions {
+            let columns: Vec<&ArrayRef> = batches.iter().map(|b| b.column(ci)).collect();
+            distribution::histogram(field.data_type(), &columns)?
+        } else {
+            None
+        };
         let top_values = if counted {
             distribution::top_values(&distinct)
         } else {
@@ -1816,6 +1868,66 @@ mod time_zone_tests {
         assert!(column.histogram.is_none() && column.top_values.is_none());
         let back = serde_json::to_value(&column).unwrap();
         assert!(back.get("histogram").is_none() && back.get("top_values").is_none());
+    }
+
+    /// Without distributions a profile leaves out each column's histogram and top values, and
+    /// says everything else as it did, past the distinct-value cap too.
+    #[test]
+    fn a_profile_without_distributions_differs_in_those_alone() {
+        use arrow_array::{Date32Array, Int64Array};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("x", DataType::Float64, true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("city", DataType::Utf8, true),
+            Field::new("ok", DataType::Boolean, true),
+        ]));
+        // More distinct cities than the cap, so the capped path is taken both ways.
+        let rows = DISTINCT_CAP + 100;
+        let city: Vec<String> = (0..rows)
+            .map(|i| format!("c{}", i % (DISTINCT_CAP + 50)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(
+                    (0..rows)
+                        .map(|i| (i % 9 != 0).then_some(i as i64))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Float64Array::from(
+                    (0..rows).map(|i| i as f64 / 7.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Date32Array::from(
+                    (0..rows)
+                        .map(|i| 19_000 + (i % 400) as i32)
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(city)),
+                Arc::new(BooleanArray::from(
+                    (0..rows).map(|i| i % 3 == 0).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let with = profile_columns(&schema, std::slice::from_ref(&batch)).unwrap();
+        let without =
+            profile_columns_with(&schema, &[batch], ProfileOptions::WITHOUT_DISTRIBUTIONS).unwrap();
+        assert!(with[..3].iter().all(|c| c.histogram.is_some()));
+        assert!(with[3..].iter().all(|c| c.top_values.is_some()));
+        assert!(with[3].distinct_capped);
+        for (a, b) in with.iter().zip(&without) {
+            assert!(
+                b.histogram.is_none() && b.top_values.is_none(),
+                "{}",
+                b.name
+            );
+            let mut a = serde_json::to_value(a).unwrap();
+            let fields = a.as_object_mut().unwrap();
+            fields.remove("histogram");
+            fields.remove("top_values");
+            assert_eq!(a, serde_json::to_value(b).unwrap(), "{}", b.name);
+        }
     }
 
     #[test]

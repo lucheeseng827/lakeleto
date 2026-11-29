@@ -169,6 +169,33 @@ async fn profile_endpoint() {
 }
 
 #[tokio::test]
+async fn profile_endpoint_leaves_out_distributions_on_request() {
+    let (_, with) = get_json(&format!("/v1/profile?path={CSV}")).await;
+    let (status, without) = get_json(&format!("/v1/profile?path={CSV}&distributions=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    let columns = |p: &serde_json::Value| p["columns"].as_array().unwrap().clone();
+    assert_eq!(columns(&with).len(), columns(&without).len());
+    for (mut a, b) in columns(&with).into_iter().zip(columns(&without)) {
+        assert!(
+            b.get("histogram").is_none() && b.get("top_values").is_none(),
+            "{b}"
+        );
+        let fields = a.as_object_mut().unwrap();
+        fields.remove("histogram");
+        fields.remove("top_values");
+        assert_eq!(a, b);
+    }
+    let (status, _) = get_json(&format!("/v1/profile?path={CSV}&distributions=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, json) = get_json(&format!("/v1/profile?path={CSV}&distributions=maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        json["error"].as_str().unwrap().contains("true or false"),
+        "{json}"
+    );
+}
+
+#[tokio::test]
 async fn query_without_sql_engine_is_501() {
     // Router built with sql = None → the query endpoint reports the missing feature.
     let body = serde_json::json!({ "sql": "SELECT 1", "file": CSV }).to_string();
@@ -3496,6 +3523,59 @@ async fn diff_endpoint_answers_what_lakeleto_diff_reports() {
     );
 }
 
+/// `distributions=true` adds each shared column's shift, as `lakeleto diff --distributions` does,
+/// against `shift_threshold`; without it the report has none.
+#[tokio::test]
+async fn diff_endpoint_compares_distributions_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("old.csv");
+    let right = dir.path().join("new.csv");
+    let rows = |shift: usize| -> String {
+        let mut csv = String::from("n,ch\n");
+        for i in 0..200 {
+            let ch = if i % 10 < 2 + shift { "phone" } else { "web" };
+            csv.push_str(&format!("{},{ch}\n", i + shift * 50));
+        }
+        csv
+    };
+    std::fs::write(&left, rows(0)).unwrap();
+    std::fs::write(&right, rows(2)).unwrap();
+    let (l, r) = (
+        enc(&left.display().to_string()),
+        enc(&right.display().to_string()),
+    );
+
+    let (_, plain) = get_json(&format!("/v1/diff?left={l}&right={r}")).await;
+    assert!(plain.get("distributions").is_none(), "{plain}");
+
+    let (status, report) = get_json(&format!(
+        "/v1/diff?left={l}&right={r}&distributions=true&shift_threshold=0.3"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let d = &report["distributions"];
+    assert_eq!(d["threshold"], 0.3);
+    let column = |name: &str| {
+        d["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    // n moved up by 100 over a span of 300: half its values passed every one of the left's.
+    assert_eq!(column("n")["shift"], 0.5);
+    assert_eq!(column("n")["changed"], true);
+    // phone 20% → 40%: a fifth of the values, under 0.3.
+    assert_eq!(column("ch")["shift"], 0.2);
+    assert_eq!(column("ch")["changed"], false);
+    assert!(report["found"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("distribution")));
+}
+
 /// What the command line refuses as a usage error, the endpoint refuses as a bad request, saying
 /// why, before reading anything; a key with no SQL engine names the feature.
 #[tokio::test]
@@ -3511,6 +3591,22 @@ async fn diff_endpoint_refuses_what_the_command_refuses() {
         (format!("left={a}&right={a}&sample=3"), "give a key"),
         (format!("left={a}&right={a}&scan=0"), "one row or more"),
         (format!("left={a}&right={a}&scan=many"), "count of rows"),
+        (
+            format!("left={a}&right={a}&fast=true&distributions=true"),
+            "`fast` reads none",
+        ),
+        (
+            format!("left={a}&right={a}&shift_threshold=0.2"),
+            "give both",
+        ),
+        (
+            format!("left={a}&right={a}&distributions=true&shift_threshold=2"),
+            "at most 1",
+        ),
+        (
+            format!("left={a}&right={a}&distributions=maybe"),
+            "true or false",
+        ),
     ] {
         let (status, body) = get_json(&format!("/v1/diff?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");

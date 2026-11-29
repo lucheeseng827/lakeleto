@@ -32,9 +32,9 @@ use self::positioned::Positioned;
 use self::streamed::{retrying, At, Streams};
 use super::flatten::{leaves, Leaf};
 use super::{
-    build_table_schema, profile_columns, truncate_batches, Capabilities, Engine, FilterOp,
-    FilterSpec, NamedSource, RowBatch, RowStream, ScanResult, ScanSpec, SortSpec, TableProfile,
-    TableSchema,
+    build_table_schema, profile_columns, profile_columns_with, truncate_batches, Capabilities,
+    Engine, FilterOp, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
+    ScanSpec, SortSpec, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -848,6 +848,16 @@ impl Engine for DataFusionEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
+        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
+    }
+
+    fn profile_with(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        scan_limit: usize,
+        with: ProfileOptions,
+    ) -> Result<TableProfile> {
         if scan_limit == 0 {
             // scan==0 is the "footer-stats, no scan" fast path — the renderer treats
             // `scanned_rows == 0` as exact footer-derived stats. The SQL engine has no footer
@@ -867,7 +877,7 @@ impl Engine for DataFusionEngine {
             )
         })?;
         let scanned_rows = rb.num_rows() as u64;
-        let columns = profile_columns(&rb.schema, &rb.batches)?;
+        let columns = profile_columns_with(&rb.schema, &rb.batches, with)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),

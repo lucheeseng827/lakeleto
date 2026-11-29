@@ -19,9 +19,9 @@ use parquet::arrow::ProjectionMask;
 
 use super::flatten::{flatten_rows, flatten_schema};
 use super::{
-    apply_scan, build_table_schema, filter_batches, profile_columns, project_rows,
-    truncate_batches, Capabilities, ColumnProfile, Engine, FilterSpec, RowBatch, ScanResult,
-    ScanSpec, TableFiles, TableProfile, TableSchema,
+    apply_scan, build_table_schema, filter_batches, profile_columns, profile_columns_with,
+    project_rows, truncate_batches, Capabilities, ColumnProfile, Engine, FilterSpec,
+    ProfileOptions, RowBatch, ScanResult, ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -1924,6 +1924,16 @@ impl Engine for LocalReaderEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
+        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
+    }
+
+    fn profile_with(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        scan_limit: usize,
+        with: ProfileOptions,
+    ) -> Result<TableProfile> {
         ctx.check()?;
         // `scan_limit == 0` selects the near-instant footer-statistics path (Parquet only):
         // exact whole-file row count / null counts / min / max, no row scan (distinct + samples
@@ -1935,7 +1945,7 @@ impl Engine for LocalReaderEngine {
         let (schema, batches) = self.read_batches(ctx, source, Some(scan_limit))?;
         let (schema, batches) = flatten_rows(schema, batches, source.flatten)?;
         let scanned_rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let columns = profile_columns(&schema, &batches)?;
+        let columns = profile_columns_with(&schema, &batches, with)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),

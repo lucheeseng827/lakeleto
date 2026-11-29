@@ -149,6 +149,11 @@ it. `chmod 600` it, or move the secret to its variable.
   the whole table, an Iceberg or Delta table or a Parquet directory being read into memory
   whole for it first. Exports are capped at 1,000,000 rows **and** 512 MiB (413 past either) —
   narrow the view (filters / fewer columns) for large downloads.
+- **Four queries at a time.** `POST /v1/query`, `/v1/export`, a saved query's export,
+  `POST /v1/tables` and a workspace run hold their answer in memory while they work, so `serve`
+  runs at most four at once; another waits up to 10 s for a place, then gets `503` with
+  `Retry-After`. A dashboard over a saved query refreshes through this limit, so a busy server
+  slows its dashboards rather than running out of memory.
 - **MCP calls are small.** A `lakeleto mcp` call returns at most `--max-rows` rows (1,000) and
   `--max-bytes` of JSON (32 KiB), and is answered within `--timeout` seconds (30). Each call runs
   on a thread of its own, so an agent's parallel calls run at once, up to 16 (one more is

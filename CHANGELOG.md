@@ -22,6 +22,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     filtered `/v1/stats` counts `scanned_rows` before its filter).
   - **Optional on the wire**, so an older client or peer is unaffected. MCP's `profile` leaves
     them out, so a wide table's columns still fit its reply.
+  - **Not computed by `lakeleto diff`**, which compares counts and ranges only: a `--scan` diff
+    is spared the work (on two 500,000-row, 12-column Parquet files, a debug build's
+    `diff --scan 500000` went from 8.5–9.0 s to 7.1–7.8 s), and its report is unchanged.
+    `GET /v1/profile?distributions=false` leaves them out too, which is how a remote `diff` asks.
 
 - **A chart of a SQL result.** The SQL tab, and a run's cached result, show a result as a
   **Table** or a **Chart**: bar, line, scatter or histogram, chosen from its columns, with the
@@ -50,6 +54,29 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     Only `fmt` comes from the URL. The same read-only guard, `--root` and token as
     `POST /v1/query`; whole or a 413, never cut; never cached. `HEAD` answers without running it.
   - **A token is named, never written** (`LAKELETO_TOKEN`).
+- **`lakeleto diff --distributions`: how each column's values spread, on both sides.** Each shared
+  column gets a **shift**, 0 to 1: for a number, date or time the largest gap between the two
+  sides' cumulative shares, measured at 1,000 even steps across the range both cover; for text
+  and booleans the share of values that would have to change, over each side's ten most frequent
+  and the rest. The table and markdown reports list the columns by shift, with text's largest
+  moves in share (`phone 9.9% → 18.2%`); `-o json` adds the bins both sides share and each
+  value's count on both.
+  - **A lower bound**, so 0 is "no difference seen". What is not known — no value on a side, more
+    than 50,000 distinct values on a side, distinct values past the 256 MiB a diff holds for them,
+    two kinds of value, a date stored in two types — is *not compared*, never 0 or 1.
+  - **`--fail-on distribution`** exits 3 when a column shifts by `--shift-threshold` or more (0.1
+    unless given); a value entering or leaving a side's top ten does not count by itself. It
+    needs `--distributions`.
+  - **Every row with the SQL engine**, read twice more a batch at a time and checked against the
+    statistics' row counts; otherwise the rows `--scan` reads, which the report says. The two agree exactly when a sample holds every row
+    (`tests/diff_distributions.rs`). `--fast` and `@<snapshot>` refuse it.
+  - **`GET /v1/diff?distributions=true&shift_threshold=`** (protocol 1.4, additive).
+- **At most four queries at once.** `serve` runs four requests that run a query over a source at
+  a time: `POST /v1/query`, `GET /v1/export`, a saved query's export, `POST /v1/tables` and a
+  workspace run. Each holds its answer in memory while it works, so this bounds what a busy
+  server takes, dashboards refreshing a saved query among them. Another waits up to 10 seconds
+  for one to end, then is refused with `503` and `Retry-After: 5`. Grid windows, previews and
+  profiles are not counted; diffs keep their own limit of two.
 
 ### Fixed
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and

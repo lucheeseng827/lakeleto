@@ -167,6 +167,42 @@ statistics  (exact: every row of each side, sql engine)
   is refused for a database table (read by its own engine, which cannot join it to a file) and
   with `--engine local` (which runs no SQL).
 
+**How the values spread (`--distributions`).** A table can keep its columns, its row count, even
+its minimum and maximum, while its values move: more orders from one channel, prices drifting up.
+`--distributions` compares how each shared column spreads on the two sides:
+
+```bash
+lakeleto diff yesterday.parquet today.parquet --distributions
+```
+
+```text
+distributions  (exact: every row of each side, sql engine; a shift of 0.1 or more is a change)
+  column    shift
+  score     0.1314  changed
+  amount    0.0993
+  channel   0.0831           phone 9.9% → 18.2%, web 50% → 45.4%, store 30.1% → 27.4%
+  id        0
+  not compared: note (more than 50,000 distinct values on the left side: its most frequent are not known)
+```
+
+- **A shift is 0 to 1.** For a number, date or time it is the largest gap between the two sides'
+  cumulative shares, measured at 1,000 even steps across the range both sides cover: 0.13 means
+  that at some value, 13% more of one side's values lie at or below it than the other's. For text
+  and booleans it is the share of values that would have to change for one side to look like the
+  other, over each side's ten most frequent values and the rest counted as one.
+- **It is a lower bound.** Values between two steps, or among the rest, can differ in ways the
+  measure does not see, so 0 means no difference was seen, not that the two are the same.
+- **What is not known is not compared**, rather than given a number: a side with no value, a
+  column with more than 50,000 distinct values on a side (an id, free text), distinct values that
+  outgrow the 256 MiB a diff holds for them across all columns, two kinds of value, or a date
+  stored in two types.
+- **Where it reads.** With the SQL engine, every row of each side, read twice more, a batch at a
+  time, and checked against the rows the statistics counted; otherwise the rows `--scan` reads
+  (10,000 by default), and the report says so. Reading every row costs: on two 500,000-row,
+  12-column Parquet files a debug build's diff took 0.1 s, and 6.5 s with `--distributions`. `--fast`
+  and `@<snapshot>` read no values and refuse it. `-o json` adds each column's bins (the ones a
+  Profile histogram has, shared by the two sides) and its values with both sides' counts.
+
 **In CI.** `--fail-on` names the kinds of difference that fail the job; any other is reported and
 passes. It exits `3` when one is found, `0` when none is, and `1` on an error:
 
@@ -176,9 +212,17 @@ lakeleto diff baseline.parquet build/output.parquet --key id \
 ```
 
 The kinds are `added-column`, `removed-column`, `type-change`, `nullability`, `column-order`,
-`row-count`, `stats`, `added-rows`, `removed-rows` and `changed-rows`, and the groups `schema`
-(the first four: not the order, which a reader that finds columns by name never sees), `rows` (the
-three row kinds) and `any`; a row kind needs `--key`. `-o markdown` writes a
+`row-count`, `stats`, `distribution`, `added-rows`, `removed-rows` and `changed-rows`, and the
+groups `schema` (the first four: not the order, which a reader that finds columns by name never
+sees), `rows` (the three row kinds) and `any`; a row kind needs `--key`, and `distribution` needs
+`--distributions`. A column's distribution counts as changed at a shift of `--shift-threshold`
+or more (0.1, a tenth, unless given), and a value entering or leaving a side's ten most frequent
+does not, by itself, count: at the tenth place, a tie can swap them.
+
+```bash
+lakeleto diff baseline.parquet build/output.parquet --distributions --shift-threshold 0.2 \
+  --fail-on schema,distribution
+``` `-o markdown` writes a
 report for a pull request comment — every value, column name and path in it is inline code, so
 whatever a table holds (an `@mention`, a link, an image) shows as text and never renders. In the
 terminal and in Markdown, a control character a value holds is written as its escape (`\n`,
