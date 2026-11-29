@@ -521,16 +521,27 @@ says why on stderr. The OpenLineage conventions name a local file `file://<host>
 `{ "error": ... }` with a mapped status: `400` bad request/format, `403` outside
 `--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap,
 `501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `503` too many
-queries running (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
+queries running or streamed answers being delivered (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
 
 **At most four queries run at once.** `POST /v1/query`, `GET /v1/export`, a [saved query's
 export](#a-saved-querys-export), `POST /v1/tables` and a workspace run each run a query over a
 source and hold its answer in memory while they work (an export up to 512 MiB), so a server runs
 four of them at a time, a dashboard refreshing a saved query among them. Another waits up to 10
 seconds for one to end, then is refused with `503` and `Retry-After: 5`. A query holds its place
-until its work ends, a streamed one until its last batch, whether or not its client is still
-waiting. Grid windows, previews and profiles are not counted; diffs have [their own
-limit](#diff-over-http).
+until its work ends, whether or not its client is still waiting. Grid windows, previews and
+profiles are not counted; diffs have [their own limit](#diff-over-http).
+
+**A streamed query (`stream: true`) counts among the four only while it opens**: its plan and
+first batch, which is where a sort or an aggregate does its work. Then it is delivered as fast as
+its client reads, and a client that stops reading stops it without holding up anyone else's query.
+At most 16 streams are delivered at once, each holding a thread and whatever its plan keeps in
+memory (a sort's sorted rows); a 17th is refused at once with `503` and `Retry-After: 5`, before
+it takes one of the four places. A client that stays connected without reading holds its
+stream's place until it disconnects: there is no delivery deadline, so 16 such clients refuse
+every other stream (and nothing else) until they go. This is the SQL engine's way, which reads as
+it writes. An engine that answers whole (a database's, or a remote server's) has its whole answer
+in memory until it is delivered, so its stream keeps its place among the four until then, as any
+other query does.
 
 ### Read endpoints
 
@@ -897,13 +908,25 @@ tables/marts/revenue/
 - **Promotion.** Once written, the version is checked against the version `@latest` resolves to:
   - **schema**: no column removed, and none changed in type or nullability (a column added
     passes);
-  - **row-count**: no more than `--max-row-drop` percent of the rows gone (10 unless given).
+  - **row-count**: no more than `--max-row-drop` percent of the rows gone (10 unless given);
+  - **contract**, with `--contract FILE`: every row of the version checked against the data
+    contract as `check --contract` checks a table, and no more rows breaking it than the contract
+    allows. `--model`, `--allow-unenforced` and `--unique-memory` mean what they do for `check`.
 
-  Both are read from the Parquet footers, so a check reads no rows. The first version has nothing
-  to compare with and is promoted. A version that passes gets the next numbered record in
-  `promoted/`; one that fails stays, unpromoted, and the command exits `3`. A check that can't
-  tell is an error (exit `1`), and the version stays unpromoted too. `check`'s nulls, files and
-  freshness gates and a data contract are not part of promotion yet.
+  The schema and row-count gates are read from the Parquet footers and read no rows; a contract
+  reads every row once, through the SQL engine, against the version alone. The first version has
+  no baseline for the first two, and is promoted if its contract (when given) passes. A version
+  that passes gets the next numbered record in `promoted/`; one that fails stays, unpromoted,
+  and the command exits `3`. A check that can't tell (a contract's `unique` rules past
+  `--unique-memory`) is an error (exit `1`), and the version stays unpromoted too; with
+  `--allow-unenforced` the contract gate passes partially instead, as it does for `check`, and
+  the report says the promotion was partial. A contract
+  that does not read, names no such model, or has rules this checker cannot enforce without
+  `--allow-unenforced`, and a refresh with no SQL engine to read the rows (`--engine local`), are
+  refused before anything is written, and so is `--contract` in a build without the `contracts`
+  feature, which the release binaries don't have. A refresh without `--contract` checks no
+  contract, whatever the one before it checked. `check`'s nulls, files and freshness gates are
+  not part of promotion.
 - **One promotion at a time.** A record is created only if its number is free. A promotion that
   loses its number to another reads the records again, checks against the winner, and tries the
   next number, five times at most. Only a version newer than `@latest` may be promoted, so a slow

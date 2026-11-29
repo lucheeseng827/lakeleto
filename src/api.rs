@@ -134,8 +134,20 @@ const DIFFS_AT_ONCE: usize = 2;
 /// /v1/export`, a saved query's export, `POST /v1/tables` and a workspace run. Each holds its
 /// answer in memory while it works — an export up to [`MAX_EXPORT_BYTES`] — so what bounds the
 /// memory a busy server takes, a dashboard refreshing a saved query among them, is how many run.
-/// One asked for past it waits [`QUERY_WAIT`] for a place, then is refused with 503.
+/// One asked for past it waits [`QUERY_WAIT`] for a place, then is refused with 503. A streamed
+/// query holds its place only while it opens ([`STREAMS_AT_ONCE`]).
 const QUERIES_AT_ONCE: usize = 4;
+
+/// How many streamed answers (`POST /v1/query` with `stream: true`) are delivered at once. A
+/// stream from an engine that reads as it writes ([`Engine::streams_incrementally`]) counts among
+/// [`QUERIES_AT_ONCE`] only while it opens (its plan and first batch, where a sort or an aggregate
+/// does its work), then is delivered as fast as its client reads, holding a blocking thread and
+/// whatever its plan buffered. A client that stays connected and stops reading holds its stream's
+/// place until it disconnects, and this bounds how many can be held so: one asked for past it is
+/// refused at once with 503, before it takes a query's place, so stalled readers never hold up
+/// other queries. A stream from an engine that answers whole keeps its query's place too, until it
+/// is delivered.
+const STREAMS_AT_ONCE: usize = 16;
 
 /// How long a query waits for a place among [`QUERIES_AT_ONCE`] before it is refused.
 const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -229,6 +241,8 @@ pub struct AppState {
     diffs: Arc<tokio::sync::Semaphore>,
     /// The queries running, at most [`QUERIES_AT_ONCE`], held the same way.
     queries: Arc<tokio::sync::Semaphore>,
+    /// The streamed answers being delivered, at most [`STREAMS_AT_ONCE`].
+    streams: Arc<tokio::sync::Semaphore>,
 }
 
 /// Where a server sends its exports as OpenLineage runs: the endpoint `serve` was given.
@@ -460,6 +474,20 @@ fn too_many_queries() -> Response {
         .into_response()
 }
 
+/// The answer to a stream asked for while [`STREAMS_AT_ONCE`] are being delivered: 503, with
+/// `Retry-After`.
+fn too_many_streams() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, QUERY_RETRY_AFTER)],
+        Json(serde_json::json!({ "error": format!(
+            "this server is already delivering {STREAMS_AT_ONCE} streamed answers, some perhaps \
+             to clients that stopped reading: try again shortly, or ask without `stream`"
+        ) })),
+    )
+        .into_response()
+}
+
 /// The answer to a diff asked for while [`DIFFS_AT_ONCE`] are running.
 fn too_many_diffs() -> Response {
     (
@@ -535,6 +563,7 @@ pub fn router_with_lineage(
         lineage: lineage.map(|never| match never {}),
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
         queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+        streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
     };
     routes(state)
 }
@@ -1416,11 +1445,23 @@ async fn query(
              aggregate counts that do not exist until the last row is read"
         ))));
     }
+    // A stream's place in delivery is taken first, and at once or not at all: one refused for
+    // want of it takes no query's place, and waits for none. One that then waits for a query's
+    // place holds its delivery place while it waits: it is a stream on its way, and the 16 bound
+    // the streams a server has in hand, waiting or delivered.
+    let delivery = if body.stream {
+        match st.streams.clone().try_acquire_owned() {
+            Ok(delivery) => Some(delivery),
+            Err(_) => return Ok(too_many_streams()),
+        }
+    } else {
+        None
+    };
     let Some(permit) = admit_query(&st.queries).await else {
         return Ok(too_many_queries());
     };
-    if body.stream {
-        return stream_query(engine, ctx, sql, named, cap, permit).await;
+    if let Some(delivery) = delivery {
+        return stream_query(engine, ctx, sql, named, cap, permit, delivery).await;
     }
     let payload = blocking(move || {
         let _permit = permit;
@@ -1491,23 +1532,37 @@ async fn stream_query(
     sql: String,
     named: Vec<NamedSource>,
     cap: usize,
-    // Held until the last batch is written: the query runs as long as the stream does.
+    // A query's place, held while the plan opens: its first batch is computed then, which is
+    // where a sort or an aggregate does its work.
     permit: tokio::sync::OwnedSemaphorePermit,
+    // A place among [`STREAMS_AT_ONCE`], held until the last batch is written or the client is
+    // gone.
+    delivery: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
-    // The opening holds the place: a client that hangs up while it runs drops this future, not
-    // the work on the blocking pool, which must keep the place until it ends.
+    // The opening holds the query's place, and frees it when it ends, on the blocking pool: a
+    // client that hangs up while it runs drops this future, not that work. An engine that
+    // answers whole has the answer in memory until it is delivered, so its stream keeps the place
+    // until then, as any query that holds its answer does.
+    let incremental = engine.streams_incrementally();
     let opened = blocking(move || {
         let stream = engine.query_stream(&ctx, &sql, &named, Some(cap))?;
-        Ok((stream.schema().clone(), stream, permit))
+        let held = if incremental {
+            drop(permit);
+            None
+        } else {
+            Some(permit)
+        };
+        Ok((stream.schema().clone(), stream, delivery, held))
     })
     .await?;
-    let (schema, stream, permit) = opened;
+    let (schema, stream, delivery, held) = opened;
 
     // Two chunks in flight: enough that the writer is not woken per batch, small enough that a
     // client that stops reading stops the query rather than buying it a buffer to fill.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _delivery = delivery;
+        let _held = held;
         let mut writer =
             match arrow_ipc::writer::StreamWriter::try_new(BodyWriter(tx.clone()), schema.as_ref())
             {
@@ -2918,6 +2973,102 @@ mod tests {
         assert!(admit_diff(&diffs).is_some());
     }
 
+    /// An engine that answers `query` with batches big enough that an unread stream of them
+    /// fills its channel; whether it says it streams as it reads is the test's.
+    struct Answers {
+        incremental: bool,
+    }
+
+    impl Engine for Answers {
+        fn name(&self) -> &str {
+            "answers"
+        }
+        fn capabilities(&self) -> crate::Capabilities {
+            crate::Capabilities {
+                engine: "answers".into(),
+                formats: vec![],
+                sql: true,
+                profile: false,
+                remote: false,
+                scan: false,
+                filtered_stats: false,
+            }
+        }
+        fn schema(&self, _: &RequestContext, _: &Source) -> crate::Result<crate::TableSchema> {
+            unimplemented!("not exercised")
+        }
+        fn preview(&self, _: &RequestContext, _: &Source, _: usize) -> crate::Result<RowBatch> {
+            unimplemented!("not exercised")
+        }
+        fn profile(
+            &self,
+            _: &RequestContext,
+            _: &Source,
+            _: usize,
+        ) -> crate::Result<crate::TableProfile> {
+            unimplemented!("not exercised")
+        }
+        fn query(&self, _: &RequestContext, _: &str, _: &[NamedSource]) -> crate::Result<RowBatch> {
+            use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+            use arrow_schema::{DataType, Field, Schema};
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batches = (0..8)
+                .map(|b| {
+                    let ids: ArrayRef = Arc::new(Int64Array::from(
+                        (b * 50_000..(b + 1) * 50_000).collect::<Vec<_>>(),
+                    ));
+                    RecordBatch::try_new(schema.clone(), vec![ids]).unwrap()
+                })
+                .collect();
+            Ok(RowBatch { schema, batches })
+        }
+        fn streams_incrementally(&self) -> bool {
+            self.incremental
+        }
+    }
+
+    /// A stream from an engine that reads as it writes gives its query's place back once it is
+    /// open; one from an engine that answers whole keeps it while its answer is delivered. Either
+    /// way its delivery place is held until its client goes, and both come back then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_stream_read_as_it_is_written_gives_its_place_back_once_open() {
+        use std::time::{Duration, Instant};
+        for (incremental, held) in [(true, 0), (false, 1)] {
+            let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+            let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+            let resp = stream_query(
+                Arc::new(Answers { incremental }),
+                RequestContext::detached(),
+                "SELECT id FROM t".into(),
+                Vec::new(),
+                1_000_000,
+                queries.clone().try_acquire_owned().unwrap(),
+                streams.clone().try_acquire_owned().unwrap(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.0));
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                QUERIES_AT_ONCE - queries.available_permits(),
+                held,
+                "incremental: {incremental}"
+            );
+            assert_eq!(STREAMS_AT_ONCE - streams.available_permits(), 1);
+            // The client goes: the writer's next send fails, and what it held comes back.
+            drop(resp);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while queries.available_permits() < QUERIES_AT_ONCE
+                || streams.available_permits() < STREAMS_AT_ONCE
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "incremental: {incremental}: not given back"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
     /// At most [`QUERIES_AT_ONCE`] queries run. One more waits for a place and takes it as soon as
     /// one ends; past its wait with none ending it is refused with 503, `Retry-After` and why.
     #[tokio::test]
@@ -3006,6 +3157,7 @@ mod tests {
             lineage: None,
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
         };
         let get = |root: Option<PathBuf>, uri: &str| {
             routes(state(root)).oneshot(

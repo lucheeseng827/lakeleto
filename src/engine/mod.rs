@@ -491,6 +491,14 @@ pub trait Engine: Send + Sync {
         Ok(RowStream::from_batch(rb))
     }
 
+    /// Whether [`Engine::query_stream`] produces its batches as it reads, a batch at a time,
+    /// rather than the whole answer first, as the default does. A server counts a stream that
+    /// does among the queries it runs only while it opens; one that does not has its whole answer
+    /// in memory until it is delivered, so it keeps its place until then.
+    fn streams_incrementally(&self) -> bool {
+        false
+    }
+
     /// [`TableFiles`] for `source`: the data files this engine reads for it, their bytes, and when
     /// the table last changed, as far as it can tell without reading a row. Default: nothing, for
     /// an engine that reads no files (a database's) or cannot see them (another machine's).

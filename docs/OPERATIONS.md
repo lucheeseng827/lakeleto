@@ -153,7 +153,12 @@ it. `chmod 600` it, or move the secret to its variable.
   `POST /v1/tables` and a workspace run hold their answer in memory while they work, so `serve`
   runs at most four at once; another waits up to 10 s for a place, then gets `503` with
   `Retry-After`. A dashboard over a saved query refreshes through this limit, so a busy server
-  slows its dashboards rather than running out of memory.
+  slows its dashboards rather than running out of memory. A streamed `POST /v1/query` through the
+  SQL engine counts only while it opens; at most 16 are delivered at once, and a 17th is refused
+  at once with `503`, so clients that stop reading tie up at most 16 threads and never the four
+  places. A client that stays connected without reading holds its stream's place until it
+  disconnects. A stream from a database or remote engine, which answer whole, keeps its place
+  among the four until it is delivered.
 - **MCP calls are small.** A `lakeleto mcp` call returns at most `--max-rows` rows (1,000) and
   `--max-bytes` of JSON (32 KiB), and is answered within `--timeout` seconds (30). Each call runs
   on a thread of its own, so an agent's parallel calls run at once, up to 16 (one more is

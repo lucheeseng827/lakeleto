@@ -464,6 +464,300 @@ mod cli {
     }
 }
 
+// ---- a contract in promotion ------------------------------------------------------------------
+
+#[cfg(feature = "parquet-out")]
+mod contract {
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    fn lakeleto(dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_lakeleto"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("lakeleto runs")
+    }
+
+    /// Orders: a unique id, an amount of at least 0, and a currency of two.
+    const CONTRACT: &str =
+        "covenant: 1\nid: orders\nversion: 1.0.0\nmodels:\n  orders:\n    fields:\n      \
+        id:\n        type: integer\n        required: true\n        unique: true\n      \
+        amount:\n        type: float\n        required: true\n        min: 0\n      \
+        currency:\n        type: string\n        required: true\n        allowed: [USD, EUR]\n";
+
+    /// The versions written so far: nothing a refused refresh may add to.
+    fn versions(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("wd/marts/orders"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".parquet"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn refresh(dir: &Path, file: &str, extra: &[&str]) -> Output {
+        let mut args = vec![
+            "create-table",
+            "marts/orders",
+            "--version",
+            "--write-dir",
+            "wd",
+            "--file",
+            file,
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        lakeleto(dir, &args)
+    }
+
+    fn setup() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join("wd")).unwrap();
+        std::fs::write(d.join("orders.yaml"), CONTRACT).unwrap();
+        std::fs::write(
+            d.join("good.csv"),
+            "id,amount,currency\n1,9.5,USD\n2,0,EUR\n3,12,USD\n4,3,EUR\n",
+        )
+        .unwrap();
+        // As many rows, so the row count passes: only the contract can refuse it.
+        std::fs::write(
+            d.join("bad.csv"),
+            "id,amount,currency\n1,9.5,USD\n2,-5,GBP\n3,12,USD\n4,3,EUR\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[cfg(feature = "contracts")]
+    #[test]
+    fn a_version_is_promoted_only_within_its_contract() {
+        let dir = setup();
+        let d = dir.path();
+        let json = |out: &Output| -> serde_json::Value {
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{e}: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+        };
+        let gate = |report: &serde_json::Value, name: &str| {
+            report["gates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["name"] == name)
+                .unwrap_or_else(|| panic!("no {name} gate: {report}"))
+                .clone()
+        };
+
+        let first = refresh(d, "good.csv", &["--contract", "orders.yaml"]);
+        assert_eq!(
+            first.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first = json(&first);
+        assert_eq!(first["state"], "promoted");
+        assert_eq!(gate(&first, "contract")["status"], "pass");
+
+        // Breaking the contract is the only thing wrong with it: refused, kept, `@latest` stays.
+        // The contract read it while it was unpromoted, without `--unpromoted`.
+        let out = refresh(d, "bad.csv", &["--contract", "orders.yaml"]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let refused = json(&out);
+        assert_eq!(refused["state"], "unpromoted");
+        assert_eq!(refused["latest"], first["version"]);
+        assert_eq!(gate(&refused, "row-count")["status"], "pass");
+        let contract = gate(&refused, "contract");
+        assert_eq!(contract["status"], "fail", "{contract}");
+        assert!(
+            contract["reason"]
+                .as_str()
+                .unwrap()
+                .contains("2 violations"),
+            "{contract}"
+        );
+        // What the rows held stays out of the report.
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("GBP"));
+
+        // Without `--contract` the same rows are promoted: a contract checks only when given.
+        let out = refresh(d, "bad.csv", &[]);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(json(&out)["gates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["name"] != "contract"));
+    }
+
+    /// Nothing is removed, so a refresh that could never be checked writes nothing: a contract
+    /// that does not read, one with rules this checker cannot enforce, and no SQL engine to read
+    /// the rows are all refused first.
+    #[cfg(feature = "contracts")]
+    #[test]
+    fn a_refresh_that_could_not_be_checked_writes_no_version() {
+        let dir = setup();
+        let d = dir.path();
+        std::fs::write(d.join("broken.yaml"), "covenant: 1\nid: [\n").unwrap();
+        std::fs::write(
+            d.join("partial.yaml"),
+            "apiVersion: v3.2.0\nkind: DataContract\nid: orders\nversion: 1.0.0\nschema:\n  - name: \
+             orders\n    properties:\n      - name: id\n        logicalType: integer\n        \
+             required: true\n\n    quality:\n      - type: sql\n        query: SELECT 1\n        \
+             mustBe: 0\n",
+        )
+        .unwrap();
+        for (extra, says) in [
+            (&["--contract", "broken.yaml"][..], ""),
+            (&["--contract", "partial.yaml"][..], "--allow-unenforced"),
+            (&["--contract", "orders.yaml", "--model", "nope"][..], ""),
+            (
+                &["--contract", "orders.yaml", "--engine", "local"][..],
+                "--engine local",
+            ),
+        ] {
+            let out = refresh(d, "good.csv", extra);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{extra:?}: {err}");
+            assert!(err.contains(says), "{extra:?}: {err}");
+            assert_eq!(versions(d), 0, "{extra:?} wrote a version");
+        }
+        // A contract with rules left unchecked, when asked to, is checked on the rest.
+        let out = refresh(
+            d,
+            "good.csv",
+            &["--contract", "partial.yaml", "--allow-unenforced"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("partial"));
+    }
+
+    /// Past `--unique-memory` the contract cannot tell: the version is written and stays
+    /// unpromoted (exit 1). With `--allow-unenforced` it is promoted, said to be partial.
+    #[cfg(feature = "contracts")]
+    #[test]
+    fn a_contract_that_cannot_finish_promotes_only_when_a_partial_check_is_allowed() {
+        let dir = setup();
+        let d = dir.path();
+        let first = refresh(d, "good.csv", &["--contract", "orders.yaml"]);
+        assert_eq!(first.status.code(), Some(0));
+        let latest: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        // The last row repeats an id: uniqueness would catch it, were it checked.
+        std::fs::write(
+            d.join("dup.csv"),
+            "id,amount,currency\n1,9.5,USD\n2,0,EUR\n3,12,USD\n1,3,EUR\n",
+        )
+        .unwrap();
+        let out = refresh(
+            d,
+            "dup.csv",
+            &["--contract", "orders.yaml", "--unique-memory", "1"],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("could not tell"), "{err}");
+        assert_eq!(versions(d), 2, "written, and left unpromoted");
+        let head = lakeleto(d, &["info", "wd/marts/orders@latest", "-o", "json"]);
+        assert!(String::from_utf8_lossy(&head.stdout).contains(latest["version"].as_str().unwrap()));
+
+        let out = lakeleto(
+            d,
+            &[
+                "create-table",
+                "marts/orders",
+                "--version",
+                "--write-dir",
+                "wd",
+                "--file",
+                "dup.csv",
+                "--contract",
+                "orders.yaml",
+                "--unique-memory",
+                "1",
+                "--allow-unenforced",
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("partially: some contract rules were left unchecked"),
+            "{stdout}"
+        );
+    }
+
+    /// Rows without a column the contract requires break it: a failed gate (exit 3), not an
+    /// error.
+    #[cfg(feature = "contracts")]
+    #[test]
+    fn a_version_missing_a_required_column_breaks_its_contract() {
+        let dir = setup();
+        let d = dir.path();
+        std::fs::write(d.join("short.csv"), "id,amount\n1,9.5\n2,0\n").unwrap();
+        let out = refresh(d, "short.csv", &["--contract", "orders.yaml"]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["state"], "unpromoted");
+    }
+
+    #[cfg(not(feature = "contracts"))]
+    #[test]
+    fn without_the_validator_a_contract_is_refused_before_anything_is_written() {
+        let dir = setup();
+        let out = refresh(dir.path(), "good.csv", &["--contract", "orders.yaml"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("`contracts` feature"));
+        assert_eq!(versions(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_contract_is_for_a_version() {
+        let dir = setup();
+        let out = lakeleto(
+            dir.path(),
+            &[
+                "create-table",
+                "t",
+                "--write-dir",
+                "wd",
+                "--file",
+                "good.csv",
+                "--contract",
+                "orders.yaml",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
 // ---- the server -----------------------------------------------------------------------------
 
 #[cfg(feature = "serve")]

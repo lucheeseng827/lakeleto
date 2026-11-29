@@ -920,6 +920,11 @@ impl Engine for DataFusionEngine {
         })
     }
 
+    /// The plan is pulled a batch at a time ([`DataFusionEngine::open_stream`]).
+    fn streams_incrementally(&self) -> bool {
+        true
+    }
+
     /// [`Engine::query_capped`] without buffering the answer — the real one, see [`RowStream`].
     ///
     /// The plan is built, the stream opened and its first batch pulled **synchronously**, before

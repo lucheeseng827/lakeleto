@@ -2912,6 +2912,137 @@ async fn a_streamed_response_reports_the_cap_in_place_of_capped() {
     assert_eq!(rb.num_rows(), 100);
 }
 
+/// `POST /v1/query` for `sql` over `csv`, streamed or not.
+#[cfg(feature = "sql")]
+fn query_request(csv: &str, sql: &str, stream: bool) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/query")
+        .header("content-type", "application/json")
+        .header("accept", ARROW_MIME)
+        .body(Body::from(
+            serde_json::json!({ "sql": sql, "file": csv, "limit": 30_000, "stream": stream })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+/// A stream counts among the queries that may run at once only while it opens. Four clients that
+/// open a stream bigger than the server buffers and never read it leave the next query answered at
+/// once; before, they held every place, and it waited its ten seconds for a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_nobody_reads_do_not_hold_the_query_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    let mut unread = Vec::new();
+    for _ in 0..4 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        unread.push(resp);
+    }
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.clone()
+            .oneshot(query_request(&csv, "SELECT count(*) AS n FROM t", false)),
+    )
+    .await
+    .expect("answered without waiting for a place")
+    .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    drop(unread);
+}
+
+/// A stream read to its end gives its delivery place back: more streams than the limit, one after
+/// another on one server, all answer, whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_read_to_the_end_free_their_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    for i in 0..20 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "stream {i}");
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let rb = lakeleto::render::from_arrow_ipc(&bytes).expect("a complete IPC stream");
+        assert_eq!(rb.num_rows(), 30_000, "stream {i}");
+    }
+}
+
+/// Streams being delivered are bounded on their own: past sixteen, one more is refused at once
+/// with 503 and `Retry-After`, taking no query's place, and a place frees when a client goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_past_the_delivery_limit_are_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    let mut unread = Vec::new();
+    for _ in 0..16 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        unread.push(resp);
+    }
+    let started = std::time::Instant::now();
+    let refused = app
+        .clone()
+        .oneshot(query_request(&csv, "SELECT id FROM t", true))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "refused at once"
+    );
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().contains_key("retry-after"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(refused.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("streamed answers"),
+        "{body}"
+    );
+    // The refusal took no place: an ordinary query answers.
+    let answered = app
+        .clone()
+        .oneshot(query_request(&csv, "SELECT count(*) AS n FROM t", false))
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    // A client that goes frees its stream's place.
+    drop(unread.pop());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id FROM t", true))
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::OK {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a stream's place was not freed when its client went"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(unread);
+}
+
 /// Streaming is refused over JSON rather than silently buffered. The JSON body carries aggregate
 /// counts that do not exist until the last row is read, so honouring the flag there would mean
 /// returning a different document — a wire change wearing a flag's clothing.

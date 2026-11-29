@@ -377,8 +377,9 @@ pub enum Cmd {
         file: Option<PathBuf>,
         /// Write the result as a new version of the mart `<name>` (1 or 2 parts), and promote it
         /// if it passes its checks against the version `<name>@latest` resolves to: no
-        /// column removed or changed, and no more than `--max-row-drop` percent of the rows gone.
-        /// A version that fails stays, unpromoted, and the command exits 3. See CONFIG "Marts".
+        /// column removed or changed, no more than `--max-row-drop` percent of the rows gone, and,
+        /// with `--contract`, every row within the data contract. A version that fails stays,
+        /// unpromoted, and the command exits 3. See CONFIG "Marts".
         #[arg(long)]
         version: bool,
         /// With `--version`: the share of rows a new version may lose against `@latest`, in
@@ -390,6 +391,31 @@ pub enum Cmd {
             default_value_t = crate::check::DEFAULT_MAX_ROW_DROP
         )]
         max_row_drop: u32,
+        /// With `--version`: check every row of the new version against this data contract — an
+        /// ODCS v3 document, or Covenant's own — as `check --contract` does, and promote it only
+        /// if no more rows break it than the contract allows. Read and compiled before anything is
+        /// written. Needs the `contracts` feature.
+        #[arg(long, value_name = "FILE", requires = "version")]
+        contract: Option<PathBuf>,
+        /// The model of the contract the mart is, when the contract has more than one.
+        #[arg(long, value_name = "NAME", requires = "contract")]
+        model: Option<String>,
+        /// Check a contract that has rules this checker cannot enforce, on the rules it can; the
+        /// promotion's contract gate says it was partial. Without it such a contract is refused.
+        #[arg(long, requires = "contract")]
+        allow_unenforced: bool,
+        /// The most memory the contract's `unique` rules may hold the values they have seen in, as
+        /// `check --unique-memory`. Past it uniqueness is not checked for the rest of the version:
+        /// the contract gate cannot tell and the version is not promoted, or, with
+        /// `--allow-unenforced`, the gate passes partially.
+        #[arg(
+            long,
+            value_name = "BYTES",
+            requires = "contract",
+            default_value = "512MiB",
+            value_parser = parse_bytes
+        )]
+        unique_memory: u64,
         /// Withdraw this promoted version of the mart `<name>`: `@latest` falls back to the version
         /// promoted before it. The version stays readable by its name. Reads no table.
         #[arg(
@@ -1083,6 +1109,10 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             file,
             version,
             max_row_drop,
+            contract,
+            model,
+            allow_unenforced,
+            unique_memory,
             withdraw,
         } => {
             use crate::table_out::{Origin, OriginTable, WriteDir};
@@ -1203,8 +1233,68 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 }
             };
             if *version {
+                use crate::check;
+                // A contract is read, compiled and resolved, and the engine that reads every row
+                // found, before anything is written: nothing is removed, so a refresh that could
+                // never be checked must not leave a version behind.
+                let prepared = match contract {
+                    Some(_) if !cfg!(feature = "contracts") => {
+                        return Err(EngineError::missing_feature(
+                            "check a mart's version against a data contract",
+                            "contracts",
+                        ));
+                    }
+                    Some(path) => {
+                        // What `check::run_contract` asks of the engines for the version it reads,
+                        // a local Parquet file, asked here before there is one: it picks the SQL
+                        // engine by format alone, so a name stands in for the file.
+                        let version_like = [NamedSource {
+                            name: "t".to_string(),
+                            source: Source::with_format(
+                                "version.parquet",
+                                crate::source::Format::Parquet,
+                            ),
+                        }];
+                        if crate::diff::exact_engine(&engines, &version_like).is_none() {
+                            return Err(EngineError::Other(
+                                "`--contract` reads every row of the new version through the SQL \
+                                 engine, and `--engine local` runs none: drop `--engine local`"
+                                    .to_string(),
+                            ));
+                        }
+                        Some(check::prepare_contract(&check::ContractArgs {
+                            path: path.clone(),
+                            model: model.clone(),
+                            allow_unenforced: *allow_unenforced,
+                            unique_memory: *unique_memory,
+                        })?)
+                    }
+                    None => None,
+                };
+                // The contract is about the version alone, so it reads its rows once, however many
+                // times another promotion makes this one check again.
+                let mut contract_gate: Option<check::Gate> = None;
                 let refresh = crate::mart::refresh(&wd, name, rows, from, |mart, v, baseline| {
-                    crate::mart::gates(&ctx, &engines, mart, v, baseline, *max_row_drop)
+                    let mut gates =
+                        crate::mart::gates(&ctx, &engines, mart, v, baseline, *max_row_drop)?;
+                    if let Some(prepared) = &prepared {
+                        let gate = match &contract_gate {
+                            Some(gate) => gate.clone(),
+                            None => {
+                                let source = Source::with_format(
+                                    mart.version_path(v),
+                                    crate::source::Format::Parquet,
+                                );
+                                let result =
+                                    check::run_contract(&ctx, &engines, &source, prepared)?;
+                                let gate = check::contract_gate(&result);
+                                contract_gate = Some(gate.clone());
+                                gate
+                            }
+                        };
+                        gates.push(gate);
+                    }
+                    Ok(gates)
                 })?;
                 write!(sink, "{}", render_refresh(&refresh, output)?)?;
                 code = refresh.exit_code();
@@ -2011,8 +2101,13 @@ fn render_refresh(refresh: &crate::mart::Refresh, output: Output) -> Result<Stri
         State::Promoted => {
             let _ = writeln!(
                 out,
-                "result    PROMOTED (record {}): `@latest` is {latest}",
-                refresh.record.unwrap_or_default()
+                "result    PROMOTED (record {}{}): `@latest` is {latest}",
+                refresh.record.unwrap_or_default(),
+                if refresh.gates.iter().any(|g| g.partial) {
+                    ", partially: some contract rules were left unchecked"
+                } else {
+                    ""
+                }
             );
         }
         _ => {

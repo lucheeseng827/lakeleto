@@ -26,8 +26,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **`lakeleto-mart: version="v…", state="promoted"`** on `GET /v1/export` of a version, so a
     dashboard reading `@latest` can say which it shows; `state="withdrawn"` for a withdrawn one
     read by name.
-  - **Not yet:** `check`'s nulls, files and freshness gates and a data contract are not part of
-    promotion, the web app lists no versions, and Open in dagpane doesn't offer a mart.
+  - **`--contract FILE`** adds a data contract to promotion: every row of the new version checked
+    as `check --contract` checks a table, read once through the SQL engine, and a version that
+    breaks it more than the contract allows is not promoted (exit 3). The contract is read and
+    compiled, and the SQL engine found, before anything is written, so a refresh that could not
+    be checked leaves no version. Needs the `contracts` feature, as `check --contract` does.
+  - **Not yet:** `check`'s nulls, files and freshness gates are not part of promotion, the web app
+    lists no versions, and Open in dagpane doesn't offer a mart.
 - **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
   shape of its values: a `histogram` for a number, date or time, the ten most frequent
   `top_values` for text and booleans. The web app draws them beside each column's type in the
@@ -98,6 +103,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server takes, dashboards refreshing a saved query among them. Another waits up to 10 seconds
   for one to end, then is refused with `503` and `Retry-After: 5`. Grid windows, previews and
   profiles are not counted; diffs keep their own limit of two.
+  - **A streamed query counts only while it opens**: its plan and first batch, where a sort or an
+    aggregate does its work. A client that opens a stream and stops reading no longer holds a
+    place. Streams being delivered have their own limit of 16; a 17th is refused at once with
+    `503`, before it takes one of the four places. A stream from an engine that answers whole
+    (database, remote) keeps its place until it is delivered, since its answer is in memory
+    until then (`Engine::streams_incrementally`).
 
 ### Changed
 - **A name ending in `@latest` now names a mart.** A file literally named `x@latest` is no

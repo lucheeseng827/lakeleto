@@ -591,9 +591,11 @@ lakeleto create-table marts/revenue --version --write-dir ./tables \
 
 The first run writes `./tables/marts/revenue/v<UTC timestamp>.parquet` and promotes it. Each run
 after that checks its version against the one before: no column removed or changed, and no more
-than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). A version that passes moves
-`@latest`; one that fails stays where it is, unpromoted, the command exits `3`, and dashboards
-keep showing the last good one.
+than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). With `--contract
+orders.yaml`, every row is also held to that data contract, as `lakeleto check --contract` holds a
+table (in builds with the `contracts` feature). A version that passes moves `@latest`; one that
+fails stays where it is, unpromoted, the command exits `3`, and dashboards keep showing the last
+good one.
 
 ```bash
 lakeleto head ./tables/marts/revenue@latest
