@@ -6,6 +6,23 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Distributions in Profile (protocol `1.4`).** A profile from a scan gives each column the
+  shape of its values: a `histogram` for a number, date or time, the ten most frequent
+  `top_values` for text and booleans. The web app draws them beside each column's type in the
+  **Profile** tab, and large when a column is opened; `lakeleto profile -o json`,
+  `GET /v1/profile` and `GET /v1/stats` carry them.
+  - **Bins** are round-width for numbers (1, 2 or 5 times a power of ten) and even for dates and
+    times, about one per square root of the values, at most 20. The last ends at the column's
+    `max`; the counts add up to its non-null values, less NaN and infinities.
+  - **Exact over the scan.** A distribution is over the rows the profile scanned. A footer-only
+    profile (`--fast`, `scan=0`) has none, and past the distinct-value cap the top values are the
+    most frequent among the values seen before it.
+  - **`values`** on each scanned column: its non-null values, the count a share of it is over (a
+    filtered `/v1/stats` counts `scanned_rows` before its filter).
+  - **Optional on the wire**, so an older client or peer is unaffected. MCP's `profile` leaves
+    them out, so a wide table's columns still fit its reply.
+
 ### Fixed
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and
   `POST /v1/tables` refused one: `a batch of the result does not have the result's columns`. When

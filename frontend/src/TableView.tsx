@@ -7,6 +7,7 @@ import { useEffect, useState, type CSSProperties } from "react";
 import { displayPath, isJsonSource, normalizeJsonPath, type Backend, type Conn, type Profile, type Row, type SchemaResp } from "./api";
 import { Banner, Button, cellText, Chip, DataGrid, filterRows, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
 import { DiffPane } from "./diff";
+import { DistributionDetail, MiniDistribution } from "./viz";
 import { useRowWindows } from "./windows";
 import { usedVars, type OpenTab, type SubView } from "./workspace";
 
@@ -38,6 +39,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   const sub = tab.sub === "Diff" && (!canDiff || wholeDb) ? "Grid" : tab.sub;
   const [schema, setSchema] = useState<SchemaResp | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+  // The column whose distribution is drawn large under the Profile table, by name.
+  const [distCol, setDistCol] = useState<string | null>(null);
   const [dbTables, setDbTables] = useState<{ name: string; path: string }[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [exportFmt, setExportFmt] = useState("csv");
@@ -238,20 +241,41 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
         </div>
       )}
 
-      {!shownErr && sub === "Profile" && profile && (
-        <div style={pane}>
-          <div style={{ color: "var(--muted)", fontSize: "var(--text-12)", marginBottom: 8, display: "flex", gap: 8, alignItems: "center" }}>
-            engine: {profile.engine} · scanned {fmtInt(profile.scanned_rows)} rows
-            {nFilters > 0 && <Chip>filtered: {nFilters} filter(s)</Chip>}
+      {!shownErr && sub === "Profile" && profile && (() => {
+        const shownCol = profile.columns.find((c) => c.name === distCol) ?? null;
+        const drawn = profile.columns.some((c) => c.histogram?.length || c.top_values?.length);
+        return (
+          <div style={pane}>
+            <div style={{ color: "var(--muted)", fontSize: "var(--text-12)", marginBottom: 8, display: "flex", gap: 8, alignItems: "center" }}>
+              engine: {profile.engine} · scanned {fmtInt(profile.scanned_rows)} rows
+              {drawn && <> · distributions are over the scanned rows; open a column to draw it large</>}
+              {nFilters > 0 && <Chip>filtered: {nFilters} filter(s)</Chip>}
+            </div>
+            <StatTable columns={[{ key: "name", label: "column" }, { key: "data_type", label: "type", type: true },
+              // Beside the column's name and type, so it is in view however wide its min and max.
+              ...(drawn ? [{ key: "distribution", label: "distribution", render: (r: Row) => <MiniDistribution column={profile.columns[r.at as number]} scanned={profile.scanned_rows} /> }] : []),
+              { key: "null_count", label: "nulls" }, { key: "null_pct", label: "null%" }, { key: "distinct", label: "distinct" }, { key: "min", label: "min" }, { key: "max", label: "max" }]}
+              onRowClick={(r) => setDistCol((d) => (d === r.name ? null : (r.name as string)))}
+              rows={profile.columns.map((c, at) => ({
+                at, name: c.name, data_type: c.data_type, null_count: c.null_count,
+                null_pct: (c.null_fraction * 100).toFixed(1) + "%",
+                distinct: c.distinct + (c.distinct_capped ? "+" : ""), min: c.min, max: c.max,
+              }))} />
+            {shownCol && (
+              <section aria-label={`distribution of ${shownCol.name}`}
+                style={{ marginTop: 16, padding: 12, border: "var(--border-hairline)", borderRadius: "var(--radius-sm)", maxWidth: 720 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "baseline", marginBottom: 10 }}>
+                  <strong style={{ fontFamily: "var(--font-mono)" }}>{shownCol.name}</strong>
+                  <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>{shownCol.data_type}</span>
+                  <span style={{ flex: 1 }} />
+                  <Button size="sm" onClick={() => setDistCol(null)}>Close</Button>
+                </div>
+                <DistributionDetail column={shownCol} scanned={profile.scanned_rows} />
+              </section>
+            )}
           </div>
-          <StatTable columns={[{ key: "name", label: "column" }, { key: "data_type", label: "type", type: true }, { key: "null_count", label: "nulls" }, { key: "null_pct", label: "null%" }, { key: "distinct", label: "distinct" }, { key: "min", label: "min" }, { key: "max", label: "max" }]}
-            rows={profile.columns.map((c) => ({
-              name: c.name, data_type: c.data_type, null_count: c.null_count,
-              null_pct: (c.null_fraction * 100).toFixed(1) + "%",
-              distinct: c.distinct + (c.distinct_capped ? "+" : ""), min: c.min, max: c.max,
-            }))} />
-        </div>
-      )}
+        );
+      })()}
 
       {!wholeDb && sub === "Diff" && (
         <DiffPane backend={backend} path={rpath} flatten={flatten} jsonPath={jsonPath} tab={tab} onPatch={onPatch} sqlAvailable={sqlAvailable} />

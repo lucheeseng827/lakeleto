@@ -27,6 +27,8 @@ pub mod registry;
 #[cfg(feature = "delta")]
 pub mod delta;
 
+pub mod distribution;
+
 #[cfg(feature = "sql")]
 pub mod sql;
 
@@ -39,9 +41,9 @@ pub mod remote;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub mod database;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-use arrow_array::{Array, BooleanArray, Float64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, SchemaRef, SortOptions};
 use serde::{Deserialize, Serialize};
@@ -134,6 +136,22 @@ pub struct ColumnProfile {
     pub min: Option<String>,
     pub max: Option<String>,
     pub sample: Vec<String>,
+    /// How many non-null values the column's statistics are over: the rows profiled, less
+    /// `null_count`. A client takes a share of the column from it (a top value's, the bins') rather
+    /// than from `scanned_rows`, which a filtered profile counts before its filter. Absent from
+    /// footer statistics and from a peer that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<u64>,
+    /// How a numeric or temporal column's scanned values spread: bins in order, as
+    /// [`distribution`] describes. Absent for other columns, for a column with no value to bin,
+    /// and from footer statistics, which read no values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<Vec<distribution::Bin>>,
+    /// A text or boolean column's most frequent scanned values, most frequent first, as
+    /// [`distribution`] describes. Absent for other columns, for a column with no value, and from
+    /// footer statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_values: Option<Vec<distribution::ValueCount>>,
 }
 
 fn counted() -> bool {
@@ -775,10 +793,14 @@ pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Ve
 
     for (ci, field) in schema.fields().iter().enumerate() {
         let class = num_class(field.data_type());
+        // Only a column that lists its top values needs a value's count kept past the cap.
+        let counted = distribution::kind(field.data_type()) == distribution::Kind::Categorical;
 
         let mut null_count: u64 = 0;
         let mut total: u64 = 0;
-        let mut distinct: HashSet<String> = HashSet::new();
+        // Each distinct printed value and how many rows hold it, up to the cap; a value already
+        // held is still counted past it, so its count stays exact.
+        let mut distinct: HashMap<String, u64> = HashMap::new();
         let mut distinct_capped = false;
         let mut sample: Vec<String> = Vec::new();
 
@@ -806,9 +828,14 @@ pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Ve
                 };
 
                 if distinct.len() < DISTINCT_CAP {
-                    distinct.insert(s.clone());
+                    *distinct.entry(s.clone()).or_insert(0) += 1;
                 } else {
                     distinct_capped = true;
+                    if counted {
+                        if let Some(count) = distinct.get_mut(&s) {
+                            *count += 1;
+                        }
+                    }
                 }
                 if sample.len() < SAMPLE_N {
                     sample.push(s.clone());
@@ -855,6 +882,14 @@ pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Ve
             null_count as f64 / total as f64
         };
 
+        let columns: Vec<&ArrayRef> = batches.iter().map(|b| b.column(ci)).collect();
+        let histogram = distribution::histogram(field.data_type(), &columns)?;
+        let top_values = if counted {
+            distribution::top_values(&distinct)
+        } else {
+            None
+        };
+
         out.push(ColumnProfile {
             name: field.name().clone(),
             data_type: format!("{}", field.data_type()),
@@ -866,6 +901,9 @@ pub fn profile_columns(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Ve
             min,
             max,
             sample,
+            values: Some(total - null_count),
+            histogram,
+            top_values,
         });
     }
 
@@ -1633,6 +1671,151 @@ mod time_zone_tests {
             let rows: usize = kept.iter().map(|b| b.num_rows()).sum();
             assert_eq!(rows, 1, "{column}");
         }
+    }
+
+    /// A zoned timestamp's histogram prints its edges as the column prints, so its last edge is
+    /// the column's `max`, zone and all.
+    #[test]
+    fn a_utc_column_bins_as_it_prints() {
+        let (schema, batch) = zoned("UTC");
+        let profile = profile_columns(&schema, &[batch]).unwrap();
+        let bins = profile[0].histogram.as_ref().expect("a timestamp has bins");
+        assert_eq!(bins.iter().map(|b| b.count).sum::<u64>(), 3);
+        assert_eq!(bins[0].lo, "2024-01-02T03:04:05.123456Z");
+        assert_eq!(Some(&bins.last().unwrap().hi), profile[0].max.as_ref());
+        assert!(
+            profile[0].top_values.is_none(),
+            "a timestamp is binned, not counted"
+        );
+        let nested = &profile[1];
+        assert!(nested.histogram.is_none() && nested.top_values.is_none());
+    }
+
+    /// Every kind of column a profile describes, with what each gets: integers, floats and dates
+    /// a histogram whose edges hold the column's `min` and `max`; text and booleans their most
+    /// frequent values; a column of no value neither.
+    #[test]
+    fn a_profile_carries_each_columns_distribution() {
+        use arrow_array::{Date32Array, Int64Array};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("x", DataType::Float64, true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("city", DataType::Utf8, true),
+            Field::new("ok", DataType::Boolean, true),
+            Field::new("none", DataType::Int64, true),
+        ]));
+        let rows = 40;
+        let n: Vec<Option<i64>> = (0..rows).map(|i| (i % 7 != 0).then_some(i * 3)).collect();
+        let x: Vec<f64> = (0..rows).map(|i| i as f64 / 4.0 - 2.0).collect();
+        let d: Vec<i32> = (0..rows).map(|i| 19_000 + i as i32).collect();
+        let city: Vec<&str> = (0..rows)
+            .map(|i| ["Oslo", "Lima", "Oslo", "Pune"][i as usize % 4])
+            .collect();
+        let ok: Vec<bool> = (0..rows).map(|i| i % 3 == 0).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(n)),
+                Arc::new(Float64Array::from(x)),
+                Arc::new(Date32Array::from(d)),
+                Arc::new(StringArray::from(city)),
+                Arc::new(BooleanArray::from(ok)),
+                Arc::new(Int64Array::from(vec![None::<i64>; rows as usize])),
+            ],
+        )
+        .unwrap();
+        // Two batches, so every count is summed across them.
+        let profile = profile_columns(&schema, &[batch.clone(), batch]).unwrap();
+
+        for c in &profile {
+            assert_eq!(c.values, Some(2 * rows as u64 - c.null_count), "{}", c.name);
+        }
+        for c in &profile[..3] {
+            let bins = c
+                .histogram
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} has bins", c.name));
+            let counted: u64 = bins.iter().map(|b| b.count).sum();
+            assert_eq!(counted, 2 * rows as u64 - c.null_count, "{}", c.name);
+            assert_eq!(Some(&bins.last().unwrap().hi), c.max.as_ref(), "{}", c.name);
+            assert!(bins.len() <= distribution::MAX_BINS, "{}", c.name);
+            for pair in bins.windows(2) {
+                assert_eq!(pair[0].hi, pair[1].lo, "{}", c.name);
+            }
+            assert!(c.top_values.is_none(), "{}", c.name);
+        }
+        // A numeric edge at or below the minimum; a date's first edge is the minimum itself.
+        let first = |c: &ColumnProfile| c.histogram.as_ref().unwrap()[0].lo.clone();
+        assert!(first(&profile[0]).parse::<f64>().unwrap() <= 3.0);
+        assert!(first(&profile[1]).parse::<f64>().unwrap() <= -2.0);
+        assert_eq!(Some(first(&profile[2])), profile[2].min);
+
+        let city = profile[3].top_values.as_ref().expect("text has top values");
+        let city: Vec<(&str, u64)> = city.iter().map(|v| (v.value.as_str(), v.count)).collect();
+        assert_eq!(city, [("Oslo", 40), ("Lima", 20), ("Pune", 20)]);
+        assert!(profile[3].histogram.is_none());
+        let ok = profile[4]
+            .top_values
+            .as_ref()
+            .expect("a boolean has top values");
+        assert_eq!((ok[0].value.as_str(), ok[0].count), ("false", 52));
+        assert_eq!((ok[1].value.as_str(), ok[1].count), ("true", 28));
+
+        let none = &profile[5];
+        assert!(none.histogram.is_none() && none.top_values.is_none());
+    }
+
+    /// A decimal's bins are drawn from its values as floats, and its last edge prints as its `max`
+    /// does (both through the same float printing), so the two still agree.
+    #[test]
+    fn a_decimal_column_bins_to_its_max() {
+        use arrow_array::Decimal128Array;
+        let values = Decimal128Array::from(vec![Some(1250), Some(325), None, Some(99_999)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "price",
+            DataType::Decimal128(10, 2),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let profile = profile_columns(&schema, &[batch]).unwrap();
+        let price = &profile[0];
+        let bins = price.histogram.as_ref().expect("a decimal has bins");
+        assert_eq!(bins.iter().map(|b| b.count).sum::<u64>(), 3);
+        assert_eq!(Some(&bins.last().unwrap().hi), price.max.as_ref());
+        assert_eq!(price.max.as_deref(), Some("999.99"));
+        assert_eq!(price.values, Some(3));
+    }
+
+    /// Past the distinct-value cap, a value already held is still counted, so the top values'
+    /// counts stay exact; a value first seen after the cap is not listed.
+    #[test]
+    fn top_values_past_the_distinct_cap_count_what_they_hold() {
+        let mut values: Vec<String> = (0..DISTINCT_CAP).map(|i| format!("v{i}")).collect();
+        values.extend(std::iter::repeat_n("v0".to_string(), 3));
+        values.extend(std::iter::repeat_n("late".to_string(), 9));
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))])
+            .unwrap();
+        let profile = profile_columns(&schema, &[batch]).unwrap();
+        assert!(profile[0].distinct_capped);
+        let top = profile[0].top_values.as_ref().unwrap();
+        assert_eq!((top[0].value.as_str(), top[0].count), ("v0", 4));
+        assert!(top.iter().all(|v| v.value != "late"));
+    }
+
+    /// A profile from a peer that predates distributions reads with none, and one without them
+    /// serialises without the fields, as a peer that predates them expects.
+    #[test]
+    fn a_profile_without_distributions_reads_and_writes_as_before() {
+        let old = r#"{"name":"n","data_type":"Int64","null_count":0,"null_fraction":0.0,
+            "distinct":2,"distinct_capped":false,"min":"1","max":"2","sample":["1","2"]}"#;
+        let column: ColumnProfile = serde_json::from_str(old).unwrap();
+        assert!(column.histogram.is_none() && column.top_values.is_none());
+        let back = serde_json::to_value(&column).unwrap();
+        assert!(back.get("histogram").is_none() && back.get("top_values").is_none());
     }
 
     #[test]

@@ -23,9 +23,14 @@
 //!   Parquet. Sent only when the table carries provenance; a client must not require it.
 //! - `1.3` — `GET /v1/diff`: what changed between two tables, as `lakeleto diff -o json` prints
 //!   it. A client shows it only when `GET /v1/engines` lists it in `endpoints`.
+//! - `1.4` — a column's distribution on `GET /v1/profile` and `GET /v1/stats`: `histogram` for a
+//!   numeric or temporal column, `top_values` for a text or boolean one
+//!   ([`crate::engine::distribution`]), and `values`, the count of non-null values a share of the
+//!   column is over. All three are absent when a profile has none to give, so a client must not
+//!   require them.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.3";
+pub const PROTOCOL_VERSION: &str = "1.4";
 
 /// The response header `GET /v1/export` adds when the exported view is one table Lakeleto wrote
 /// (`Lakeleto-Provenance`): a summary of the provenance in the table's footer, as an
@@ -224,7 +229,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 3)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 4)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

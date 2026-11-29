@@ -137,6 +137,35 @@ async fn profile_endpoint() {
         .find(|c| c["name"] == "score")
         .unwrap();
     assert_eq!(score["null_count"].as_u64().unwrap(), 2);
+
+    // Its distribution: the six scores binned, the cities counted (ties in value order).
+    let binned: u64 = score["histogram"]
+        .as_array()
+        .expect("a numeric column has bins")
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(binned, 6);
+    assert_eq!(
+        score["histogram"].as_array().unwrap().last().unwrap()["hi"],
+        score["max"]
+    );
+    assert!(score.get("top_values").is_none());
+    let city = json["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "city")
+        .unwrap();
+    assert_eq!(
+        city["top_values"][0],
+        serde_json::json!({ "value": "London", "count": 2 })
+    );
+    assert_eq!(
+        city["top_values"][1],
+        serde_json::json!({ "value": "New York", "count": 2 })
+    );
+    assert!(city.get("histogram").is_none());
 }
 
 #[tokio::test]
@@ -310,6 +339,31 @@ async fn stats_endpoint_over_filtered_view() {
         2,
         "London appears twice"
     );
+    // The Profile tab reads this endpoint: the distributions are the filtered view's.
+    let column = |name: &str| {
+        json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        column("city")["top_values"],
+        serde_json::json!([{ "value": "London", "count": 2 }])
+    );
+    let binned: u64 = column("score")["histogram"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(binned, 2);
+    // A share of the column is over the filtered rows' values, which `values` counts; the
+    // profile's `scanned_rows` counts the rows read before the filter.
+    assert_eq!(column("score")["values"], 2);
+    assert_eq!(column("city")["values"], 2);
 }
 
 #[tokio::test]
@@ -1988,7 +2042,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.3");
+    assert_eq!(engines["protocol"], "1.4");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);

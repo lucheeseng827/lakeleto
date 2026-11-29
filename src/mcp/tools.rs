@@ -443,10 +443,19 @@ impl Tools {
         let engine = self.engines.resolve(Need::Read(&source))?;
         let profile = engine.profile(ctx, &source, scan)?;
         let mut out = serde_json::to_value(&profile)?;
-        let columns = match out.get_mut("columns").map(Value::take) {
+        let mut columns = match out.get_mut("columns").map(Value::take) {
             Some(Value::Array(columns)) => columns,
             _ => Vec::new(),
         };
+        // A column's distribution (`histogram`, `top_values`) is left out: it is ten to twenty
+        // entries per column, and the reply's byte cap would spend on it the room that tells an
+        // agent which columns the table has. The web app and `lakeleto profile -o json` carry it.
+        for column in &mut columns {
+            if let Some(column) = column.as_object_mut() {
+                column.remove("histogram");
+                column.remove("top_values");
+            }
+        }
         let (mut out, cut) = fit(out, "columns", columns, self.limits.max_bytes)?;
         if cut > 0 {
             cut_note(&mut out, cut, "columns", self.limits.max_bytes);

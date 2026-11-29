@@ -114,7 +114,7 @@ and a `note`.
 | `list` | `path` (default: the root, else the working directory) | `dir`, `parent`, `entries` (`name`, `path`, `kind`: `dir`\|`file`, `format`, `size`). A database URI lists its tables; a `catalog://` reference, a namespace. |
 | `describe` | `path`; `format`, `json_path` | `source`, `format`, `engine`, `row_count` (`null` when the table doesn't record one), `size_bytes`, `statistics`, `columns` (`name`, `data_type`, `nullable`, and from a local Parquet file's footer `null_count`, `min`, `max`). Reads no rows. |
 | `preview` | `path`; `rows` (default 20), `offset`, `columns`; `format`, `json_path` | `offset`, `row_count` (when known), `columns`, `rows`. |
-| `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …). |
+| `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …), without a column's distribution, so the reply's byte cap is spent on columns. |
 | `query` | `sql`; `path` (the table `t`) and/or `tables` (`[{name, path, format?, json_path?}]`); `rows` (default 100) | `columns`, `rows`. One `SELECT`, `WITH` or `EXPLAIN` statement; a database URI's SQL runs on the database. |
 | `catalog_ls` | `reference` (default `catalog://`) | At `catalog://`, `catalogs` (`name`, `type`, `uri`, `reference`), from configuration with no network call; below it, `entries` (`name`, `kind`: `namespace`\|`table`, `reference`). |
 
@@ -532,9 +532,9 @@ IO. Non-API paths fall back to the SPA's `index.html`.
 | `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count. |
 | `GET` | `/v1/info?path=&format=` | Format, engine, size, rows, columns. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
-| `GET` | `/v1/profile?path=&scan=&format=` | Per-column null %, distinct, min/max (`scan=0` = Parquet footer fast path). |
+| `GET` | `/v1/profile?path=&scan=&format=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution). |
 | `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
-| `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile over the **filtered** view. |
+| `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). |
@@ -542,6 +542,39 @@ IO. Non-API paths fall back to the SPA's `index.html`.
 
 Every endpoint that reads a source also takes `json_path=` and `flatten=` (as the `--json-path` and
 `--flatten` flags), and so does each entry of `/v1/query`'s `tables[]`.
+
+#### Distributions
+
+A profile from a scan (`/v1/profile`, `/v1/stats`, `lakeleto profile -o json`) gives each column
+the shape of its scanned values, in one of two optional fields (protocol `1.4`):
+
+```json
+{ "name": "amount_usd", "data_type": "Float64", …,
+  "histogram": [ { "lo": "0", "hi": "100", "count": 2729 }, …, { "lo": "1100", "hi": "1172.35", "count": 4 } ] }
+{ "name": "city", "data_type": "Utf8", …,
+  "top_values": [ { "value": "Singapore", "count": 550 }, { "value": "Toronto", "count": 517 }, … ] }
+```
+
+- **`histogram`**, for an integer, float, decimal, date, time or timestamp column: bins in order,
+  about one per square root of the values and at most 20. Each holds the values from `lo` up to
+  but not including `hi`; the last also holds its `hi`, which is the column's `max`. The first
+  `lo` is at or below the `min`. Edges print as `min` and `max` do. A number's bins are a round
+  width wide (1, 2 or 5 times a power of ten) and start at a multiple of it; a date's or time's
+  split the scanned span evenly. The counts add up to the column's non-null values, less any NaN
+  or infinity, which no bin holds.
+- **`top_values`**, for a text or boolean column: the ten most frequent values, most frequent
+  first, ties in value order, each with its count. A value past 200 characters is cut there and
+  ends in `…`; its count is the whole value's. Once the profile's distinct-value cap is hit
+  (`distinct_capped`), a value first seen after it isn't counted, so the list is the most frequent
+  among the values seen before the cap.
+
+A share of a column (a top value's, the NaN left out of the bins) is over **`values`**, the
+column's non-null values in the rows profiled, which a scanned profile gives every column. Take it
+rather than `scanned_rows`, which a filtered `/v1/stats` counts before its filter.
+
+Neither distribution is given from footer statistics (`scan=0`, `--fast`), which read no values;
+for a column with no value; or for a nested, binary or other column. A client must not require them:
+an older server, or an engine that predates them, sends neither.
 
 #### Diff over HTTP
 
@@ -611,19 +644,21 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.3`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.4`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
 doesn't know.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.3`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.4`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
 `truncated` on a run record. `1.2` added the [`lakeleto-provenance`](#provenance-on-an-export)
 header on an export of a new table. `1.3` added [`GET /v1/diff`](#diff-over-http), which a client
-offers only when `endpoints` lists it.
+offers only when `endpoints` lists it. `1.4` added a column's [distribution](#distributions) to
+a profile: `histogram` and `top_values`, each absent when the profile has none to give, and
+`values`, the count a share of the column is over.
 
 `GET /v1/engines` says what the server is and does:
 

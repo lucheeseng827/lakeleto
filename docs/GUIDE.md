@@ -450,7 +450,11 @@ Once a file is open:
   it, a row's number for the full **Row detail** panel.
 - **Schema** — every column, its type, nullability, and the exact row count.
 - **Profile** — per-column null %, distinct count, min/max, and sample values —
-  a fast data-quality read on any file.
+  a fast data-quality read on any file — and each column's **distribution**: a histogram
+  for a number, date or time, the most frequent values for text and booleans, drawn beside
+  its type. Open a column (its `›`) to draw it large; hover a bar for its range or value and
+  count. A distribution is over the rows the profile scanned, as the header says, and a
+  footer-only profile (`--fast`) has none.
 - **Diff** — what changed between this table and another, or one of its own snapshots
   (type `@41` for version 41): the columns, the row count, each column's nulls, min and max, and
   with a **key** the rows added, removed and changed. The same report as
@@ -890,7 +894,7 @@ most orders?"* — and the agent picks the tools:
 | `list` | What's in a directory: its subdirectories and tables. Also an object-store prefix, a database's tables, or a catalog namespace. |
 | `describe` | What's in a table, without reading its rows: columns and types, the row count, and for a Parquet file each column's null count, min and max from its footer. A CSV or JSON file stores neither, so its types are inferred from its first rows. |
 | `preview` | Rows, from any `offset`, optionally only some `columns`. |
-| `profile` | For each column: null count and fraction, distinct values, min, max and samples, from a scan of up to `scan` rows. |
+| `profile` | For each column: null count and fraction, distinct values, min, max and samples, from a scan of up to `scan` rows. A column's distribution is left out, so a wide table's columns fit the reply. |
 | `query` | One read-only SQL statement over the tables it names (`path` is the table `t`). Anything that writes is refused. |
 | `catalog_ls` | The configured Iceberg REST catalogs, their namespaces and their tables. |
 

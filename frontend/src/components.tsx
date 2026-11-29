@@ -217,7 +217,9 @@ export const filterRows = (rows: Row[], q: string): Row[] => {
 };
 
 /* ---------- StatTable (Schema / Profile / SQL results) ---------- */
-export interface StatCol { key: string; label: string; type?: boolean; }
+export interface StatCol { key: string; label: string; type?: boolean;
+  /** Draws the cell instead of printing the row's value at `key`. */
+  render?: (row: Row) => ReactNode; }
 export function StatTable({ columns = [], rows = [], onRowClick, style }: { columns?: StatCol[]; rows?: Row[]; onRowClick?: (row: Row) => void; style?: CSSProperties }) {
   const table: CSSProperties = { borderCollapse: "collapse", fontFamily: "var(--font-mono)", fontSize: "var(--text-base)", ...style };
   const cell: CSSProperties = { textAlign: "left", padding: "6px 10px", borderBottom: "var(--border-hairline)", whiteSpace: "nowrap" };
@@ -239,6 +241,7 @@ export function StatTable({ columns = [], rows = [], onRowClick, style }: { colu
               </td>
             )}
             {columns.map((c) => {
+              if (c.render) return <td key={c.key} style={cell}>{c.render(r)}</td>;
               const v = r[c.key];
               const isNull = v === null || v === undefined;
               return (

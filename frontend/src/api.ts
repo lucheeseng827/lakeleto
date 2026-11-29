@@ -98,9 +98,22 @@ export interface RowsResp {
   columns: Column[]; offset: number; num_rows: number; matched_rows: number;
   total_known: boolean; scanned_rows: number; bounded: boolean; rows: Row[];
 }
+/** One bin of a column's histogram: values from `lo` up to but not including `hi` (the last bin
+ *  includes its `hi`), printed as the column's `min` and `max` are. */
+export interface Bin { lo: string; hi: string; count: number; }
+/** One of a column's most frequent values and how many scanned rows hold it. */
+export interface ValueCount { value: string; count: number; }
 export interface ProfileColumn {
   name: string; data_type: string; null_count: number; null_fraction: number;
   distinct: number; distinct_capped: boolean; min: string | null; max: string | null; sample: string[];
+  /** How many non-null values the column's statistics are over: the denominator of a share of
+   *  it, since a filtered profile's `scanned_rows` counts rows before the filter (protocol 1.4). */
+  values?: number;
+  /** A numeric or temporal column's bins, in order (protocol 1.4; absent from an older server, from
+   *  footer statistics, and for a column with no value). */
+  histogram?: Bin[];
+  /** A text or boolean column's most frequent values, most frequent first (protocol 1.4). */
+  top_values?: ValueCount[];
 }
 export interface Profile { source?: string; engine: string; row_count?: number | null; scanned_rows: number; columns: ProfileColumn[]; }
 export interface QueryResp { columns: Column[]; num_rows: number; rows: Row[]; }
@@ -509,9 +522,36 @@ function profileColumns(t: SampleTable, rows: Row[]): ProfileColumn[] {
     return {
       name, data_type, null_count: nulls, null_fraction: vals.length ? nulls / vals.length : 0,
       distinct: Math.min(distinct.size, CAP), distinct_capped: distinct.size > CAP,
-      min, max, sample: present.slice(0, 5).map(String),
+      min, max, sample: present.slice(0, 5).map(String), values: present.length,
+      ...(numeric ? { histogram: sampleBins(present as number[]) } : present.length ? { top_values: sampleTop(present) } : {}),
     };
   });
+}
+
+/** Sample mode's histogram: about √n bins of a round width, as the server bins a numeric column. */
+function sampleBins(values: number[]): Bin[] {
+  const lo = Math.min(...values), hi = Math.max(...values);
+  if (lo === hi) return [{ lo: String(lo), hi: String(hi), count: values.length }];
+  const want = Math.min(20, Math.max(1, Math.ceil(Math.sqrt(values.length))));
+  const raw = (hi - lo) / want, power = 10 ** Math.floor(Math.log10(raw));
+  // As the server: the smallest round width that fits, and the next one past 20 bins.
+  const fit = (w: number) => { const st = (hi - Math.floor(lo / w) * w) / w; return Math.max(1, Math.floor(st) + 1 - (Number.isInteger(st) && st > 0 ? 1 : 0)); };
+  const width = [1, 2, 5, 10, 20, 50].map((m) => m * power).find((w) => w >= raw && fit(w) <= 20) ?? raw;
+  const start = Math.floor(lo / width) * width;
+  const bins = fit(width);
+  const places = Math.max(0, -Math.floor(Math.log10(width)));
+  const edge = (i: number) => (i === bins ? String(hi) : (start + i * width).toFixed(places));
+  const counts = new Array(bins).fill(0);
+  values.forEach((v) => { counts[Math.min(bins - 1, Math.max(0, Math.floor((v - start) / width)))] += 1; });
+  return counts.map((count, i) => ({ lo: edge(i), hi: edge(i + 1), count }));
+}
+
+/** Sample mode's top values: the ten most frequent, ties in value order, as the server counts. */
+function sampleTop(values: unknown[]): ValueCount[] {
+  const counts = new Map<string, number>();
+  values.forEach((v) => { const k = String(v); counts.set(k, (counts.get(k) || 0) + 1); });
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, 10).map(([value, count]) => ({ value, count }));
 }
 
 const delay = <T>(v: T, ms = 120): Promise<T> => new Promise((res) => setTimeout(() => res(v), ms));

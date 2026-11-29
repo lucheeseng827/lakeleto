@@ -881,6 +881,9 @@ impl LocalReaderEngine {
                     min: None,
                     max: None,
                     sample: Vec::new(),
+                    values: None,
+                    histogram: None,
+                    top_values: None,
                 });
                 continue;
             }
@@ -919,6 +922,9 @@ impl LocalReaderEngine {
                 min,
                 max,
                 sample: Vec::new(),
+                values: None,
+                histogram: None,
+                top_values: None,
             });
         }
         if !any_stats {
