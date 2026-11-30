@@ -443,11 +443,22 @@ s3.region = "eu-west-1"
 
 | Key | Meaning |
 |---|---|
-| `metadata` | The catalog's database: `sqlite:///absolute/path` or `postgres://user[:password]@host/database`. It is opened read only (a Postgres session with `default_transaction_read_only`). A URL that carries a password is a secret: Lakeleto never prints it, and warns when `catalogs.toml` holds it and others can read the file. Set it with `LAKELETO_CATALOG__<NAME>__METADATA` to keep it out of the file. |
+| `metadata` | The catalog's database: `sqlite:///absolute/path` or `postgres://user[:password]@host/database`. It is opened read only (a Postgres session with `default_transaction_read_only`). A Postgres off this machine is reached over verified TLS only (see below). A URL that carries a password is a secret: Lakeleto never prints it, and warns when `catalogs.toml` holds it and others can read the file. Set it with `LAKELETO_CATALOG__<NAME>__METADATA` to keep it out of the file. |
 | `data-path` | Where the lake's data is, an absolute path or an object-store URI. Needed when the catalog records its data path relative (`DATA_PATH 'data/'`), which DuckDB resolves against the directory it runs in; it replaces the recorded one when set. |
 | `metadata-schema` | The Postgres schema the catalog's tables are in, when not the connection's default (DuckDB's `METADATA_SCHEMA`). |
 | `s3.*`, `gcs.*`, `adls.*`, `storage-fallback` | Storage keys and settings for data in an object store, as for a REST catalog that vends none: the catalog's keys, else this machine's credentials unless `storage-fallback = "none"`. |
 
+- **A Postgres off this machine is reached over verified TLS, whatever `metadata` asks.** Its
+  connections are `sslmode=verify-full`: the server's certificate is checked for the host
+  `metadata` names (for a `hostaddr`, that address), against Mozilla's roots and the
+  certificates in `sslrootcert` (or `PGSSLROOTCERT`). A server whose CA is not one of Mozilla's,
+  a private CA or a managed service's own (Amazon RDS's, for one), needs its CA there:
+  `postgres://reader@db.internal/lake?sslrootcert=/etc/ssl/db-ca.pem`. A server named by its IP
+  address needs that address in its certificate. `sslmode=disable` (in the
+  URL or `PGSSLMODE`) is refused at load. Only a Unix socket (`?host=/var/run/postgresql`) or a
+  loopback address (`127.0.0.1`, `[::1]`, or a `hostaddr` that is one) is reached as the URL asks.
+  `localhost` is a name, which a resolver decides, so it is held to TLS too. A Postgres database
+  source (`postgres://…?table=…`) is not held to this: it connects as its URL asks.
 - **A schema is a namespace, one level deep.** `catalog://lake/` lists the schemas, and
   `catalog://lake/main/` the tables in `main`. Listings, `schema` and `info` name the format
   `ducklake`, and `--format ducklake` (like `iceberg`) agrees with any catalog reference.
@@ -465,7 +476,8 @@ s3.region = "eu-west-1"
   with `CALL ducklake_flush_inlined_data(…)`.
 - **Checked against DuckDB:** the tests read a lake DuckDB wrote (`tests/data/ducklake_lake.py`)
   and compare each answer with DuckDB's own, with its catalog in SQLite, and in Postgres when
-  `LAKELETO_TEST_DUCKLAKE_PG` names one (see `tests/ducklake.rs`).
+  `LAKELETO_TEST_DUCKLAKE_PG` names one (see `tests/ducklake.rs`; name it by `127.0.0.1` or a
+  socket, or by a host whose certificate verifies).
 
 **Refused rather than read wrongly:**
 - a catalog in another DuckLake format version than 1.1, or an encrypted lake;
@@ -659,7 +671,7 @@ file is in place): `START`, then `COMPLETE` or `FAIL`.
 | A file or directory here | `file` | its absolute path |
 | An object or prefix | `s3://<bucket>` (`s3a://` too), `gs://<bucket>` (`gcs://` too) | the key, without a trailing `/` |
 | An ADLS object | `abfss://<container>@<account>.dfs.core.windows.net` | the path. An `az://<container>/…` name takes the account from `AZURE_STORAGE_ACCOUNT_NAME`, as the read does; without it, no event is sent |
-| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg`, the catalog's type, name and URI, and its warehouse when that is a URI) |
+| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg` or `ducklake`, the catalog's type, name and URI, and its warehouse when that is a URI). A DuckLake's URI is its Postgres, without the login. One whose catalog is a SQLite file has none: its path is never sent, and the symlink's namespace is `catalog://<name>` |
 | Postgres | `postgres://<host>:<port>` | `<database>.<schema>.<table>`: the table names its schema |
 | MySQL | `mysql://<host>:<port>` | `<database>.<table>` |
 | A `diff` side at `@<snapshot>` | | its table |

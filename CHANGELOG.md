@@ -7,6 +7,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **A DuckLake catalog's Postgres off this machine is reached over verified TLS only.** Its
+  connections are `sslmode=verify-full` whatever `metadata` (or `PGSSLMODE`) asks, never sqlx's
+  default `prefer`, which goes on in plaintext, login and all, when the server offers no TLS.
+  `sslmode=disable` is refused at load. A Unix socket or a loopback address is reached as asked;
+  `localhost` is held to TLS. Postgres database sources are unchanged.
+  - **What may stop reading after upgrading:** a catalog named by `localhost` whose server has no
+    certificate for that name (name it `127.0.0.1`, or a socket); and one whose server's CA is not
+    in Mozilla's roots, such as a private CA or Amazon RDS's, until `sslrootcert` names that CA.
+- **OpenLineage events never carry a DuckLake's SQLite path.** A catalog whose `metadata` is a
+  SQLite file is sent with no `metadataUri`, and its table's symlink is named in
+  `catalog://<name>`. A Postgres catalog is named by its server, without the login, as before.
 - **An `s3://` read under options that read no environment and name no credential source is
   refused**, instead of being signed with the host's role from instance metadata. This is the
   case for options built with `StoreOptions::empty()` that carry no keys, such as an embedding

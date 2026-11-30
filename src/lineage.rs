@@ -423,19 +423,16 @@ fn catalog_table(
         .iter()
         .find(|c| c.name() == name)
         .ok_or_else(|| format!("{reference}: catalog `{name}` is not configured"))?;
-    // A DuckLake's catalog is its database, named without its login.
-    let uri = config
-        .uri()
-        .or_else(|| config.get("metadata"))
-        .map(bare_uri)
-        .unwrap_or_default();
+    let uri = catalog_uri(config.uri(), config.get("metadata"));
+    // A catalog with no URI to send is named as Lakeleto names it.
+    let namespace = uri.clone().unwrap_or_else(|| format!("catalog://{name}"));
     let producer = producer();
     dataset.facets.insert(
         "symlinks".to_string(),
         json!({
             "_producer": producer,
             "_schemaURL": SYMLINKS_SCHEMA,
-            "identifiers": [{ "namespace": uri, "name": parsed.dotted(), "type": "TABLE" }],
+            "identifiers": [{ "namespace": namespace, "name": parsed.dotted(), "type": "TABLE" }],
         }),
     );
     let mut catalog = json!({
@@ -444,14 +441,32 @@ fn catalog_table(
         "framework": framework,
         "type": config.kind(),
         "name": name,
-        "metadataUri": uri,
     });
+    if let Some(uri) = uri {
+        catalog["metadataUri"] = json!(uri);
+    }
     // A REST catalog's `warehouse` is often a name, which is no location of the data.
     if let Some(warehouse) = config.get("warehouse").filter(|w| w.contains("://")) {
         catalog["warehouseUri"] = json!(bare_uri(warehouse));
     }
     dataset.facets.insert("catalog".to_string(), catalog);
     Ok(dataset)
+}
+
+/// The URI a run names a catalog by: a REST catalog's `uri`, or a DuckLake's `metadata` when it
+/// is a database server, each without its login. A DuckLake's SQLite file is a path on this
+/// machine, which names nothing a reader of the run can reach and says where this machine keeps
+/// its files: it is not sent.
+#[cfg(feature = "catalog")]
+fn catalog_uri(uri: Option<&str>, metadata: Option<&str>) -> Option<String> {
+    if let Some(uri) = uri {
+        return Some(bare_uri(uri));
+    }
+    let metadata = metadata?;
+    let local = metadata
+        .get(.."sqlite:".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sqlite:"));
+    (!local).then(|| bare_uri(metadata))
 }
 
 /// `uri` with no user, password, query or fragment: the part that names a place, and none of
@@ -840,6 +855,31 @@ mod tests {
             bare_uri("https://ana:s3cret@catalog.example.com/api/catalog?token=t0k#x"),
             "https://catalog.example.com/api/catalog"
         );
+    }
+
+    /// A DuckLake's SQLite file is never sent; its Postgres is, without its login.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_ducklakes_sqlite_file_is_not_named_and_its_server_is() {
+        for sqlite in [
+            "sqlite:///srv/lake/metadata.sqlite",
+            "sqlite:/srv/lake/metadata.sqlite",
+            "SQLite:///home/ana/lake/metadata.sqlite",
+        ] {
+            assert_eq!(catalog_uri(None, Some(sqlite)), None, "{sqlite}");
+        }
+        assert_eq!(
+            catalog_uri(
+                None,
+                Some("postgres://ana:s3cret@db.example.com/lake?sslmode=require")
+            ),
+            Some("postgres://db.example.com/lake".to_string())
+        );
+        assert_eq!(
+            catalog_uri(Some("https://catalog.example.com/api"), None),
+            Some("https://catalog.example.com/api".to_string())
+        );
+        assert_eq!(catalog_uri(None, None), None);
     }
 
     #[test]

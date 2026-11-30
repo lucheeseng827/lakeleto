@@ -107,6 +107,12 @@ pub(crate) fn validate(config: &CatalogConfig) -> std::result::Result<(), String
          `postgres://user@host/database`",
     )?;
     metadata_url(metadata)?;
+    // A Postgres off this machine is reached over verified TLS only: a URL that asks for none is
+    // refused here, at load, as it is at a read.
+    #[cfg(feature = "postgres")]
+    if metadata.to_ascii_lowercase().starts_with("postgres") {
+        crate::engine::database::metadata_pg_options(metadata).map_err(|e| e.to_string())?;
+    }
     if let Some(path) = config.get("data-path") {
         data_path(path)?;
     }
@@ -1608,5 +1614,37 @@ mod tests {
         // A password in the URL is never repeated back.
         let err = validate(&base().with("metadata", "mysql://u:hunter2@db/lake")).unwrap_err();
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    /// A Postgres off this machine that the URL would reach without TLS is refused at load, its
+    /// password unrepeated; one on this machine may be reached without it.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_postgres_catalog_off_this_machine_without_tls_is_refused_at_load() {
+        let with = |metadata: &str| {
+            validate(
+                &CatalogConfig::new("lake")
+                    .unwrap()
+                    .with("type", "ducklake")
+                    .with("metadata", metadata),
+            )
+        };
+        for remote in [
+            "postgres://u:hunter2@db.example.com/lake?sslmode=disable",
+            "postgresql://u:hunter2@localhost/lake?sslmode=disable",
+            "POSTGRES://u:hunter2@10.0.0.5:5433/lake?ssl-mode=disable",
+        ] {
+            let err = with(remote).unwrap_err();
+            assert!(err.contains("held to verified TLS"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+        for local in [
+            "postgres://u:p@127.0.0.1/lake?sslmode=disable",
+            "postgres://u:p@[::1]:5433/lake?sslmode=disable",
+            "postgres://u:p@localhost/lake?host=/var/run/postgresql&sslmode=disable",
+            "postgres://u:p@db.example.com/lake?sslmode=require",
+        ] {
+            assert!(with(local).is_ok(), "{local}");
+        }
     }
 }

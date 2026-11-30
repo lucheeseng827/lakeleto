@@ -6,6 +6,9 @@
 //! Postgres when `LAKELETO_TEST_DUCKLAKE_PG` names its database and `LAKELETO_TEST_DUCKLAKE_PG_DIR`
 //! the directory the generator wrote its data and `expected.json` to
 //! (`python tests/data/ducklake_lake.py DIR --postgres "dbname=… host=… user=… password=…"`).
+//! Name that database by `127.0.0.1` or a Unix socket, or by a host whose certificate verifies: a
+//! catalog's Postgres off this machine, `localhost` included, is reached over verified TLS only.
+//! A connection reads sqlx's `PG*` variables too: run the tests without `PGSSLMODE` set.
 
 #![cfg(all(feature = "catalog", feature = "sqlite"))]
 
@@ -721,4 +724,138 @@ fn a_catalog_reference_takes_the_format_its_reads_report() {
     assert!(err.contains("drop `--format csv`"), "{err}");
     // A path is not a catalog's, and `ducklake` names no file format.
     assert!(Source::resolve("/data/orders.parquet", Some("ducklake")).is_err());
+}
+
+/// A check of a DuckLake table whose catalog is a SQLite file is sent as a run on the table's
+/// data, with the catalog named as Lakeleto names it: the file's path, which says where this
+/// machine keeps it and names nothing a reader of the run can reach, is in no event.
+#[cfg(feature = "openlineage")]
+#[test]
+fn a_ducklake_tables_run_never_names_its_sqlite_file() {
+    #[path = "support/openlineage.rs"]
+    mod openlineage;
+    use openlineage::*;
+
+    let lake = Lake::sqlite();
+    let home = tempfile::tempdir().unwrap();
+    let slash = |p: PathBuf| p.display().to_string().replace('\\', "/");
+    std::fs::write(
+        home.path().join("catalogs.toml"),
+        format!(
+            "[catalog.lake]\ntype = \"ducklake\"\nmetadata = \"sqlite://{}\"\ndata-path = \"{}\"\n",
+            slash(lake.dir.join("metadata.sqlite")),
+            slash(lake.dir.join("data")),
+        ),
+    )
+    .unwrap();
+    let (url, rx) = endpoint(200);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lakeleto"))
+        .args([
+            "--openlineage",
+            &format!("{url}/lineage"),
+            "check",
+            "catalog://lake/main/orders",
+            "--max-age",
+            "100000d",
+        ])
+        .env("LAKELETO_HOME", home.path())
+        .env_remove("OPENLINEAGE_URL")
+        .env_remove("LAKELETO_REMOTE_URL")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0 | 1 | 3)),
+        "{stdout}{stderr}"
+    );
+    let received = sent(&rx, 2);
+    for request in &received {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(!body.contains("metadata.sqlite"), "{body}");
+        assert!(!body.contains("sqlite:"), "{body}");
+    }
+    let events: Vec<Json> = received.iter().map(Received::json).collect();
+    assert_run(
+        &events,
+        if cfg!(feature = "sql") {
+            "COMPLETE"
+        } else {
+            "FAIL"
+        },
+    );
+    for event in &events {
+        let input = &event["inputs"][0];
+        assert_eq!(
+            input["facets"]["symlinks"]["identifiers"],
+            serde_json::json!([{ "namespace": "catalog://lake", "name": "main.orders", "type": "TABLE" }])
+        );
+        let facet = &input["facets"]["catalog"];
+        assert_eq!(facet["framework"], "ducklake");
+        assert_eq!(facet["type"], "ducklake");
+        assert_eq!(facet["name"], "lake");
+        assert!(facet.get("metadataUri").is_none(), "{facet}");
+    }
+}
+
+/// A DuckLake catalog's Postgres named by a host (`localhost` too: a resolver decides where a
+/// name goes) is reached over TLS only. A server that offers none is sent the request for it and
+/// nothing more: not the login, which a plaintext connection would carry.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_postgres_catalog_off_this_machine_is_reached_over_tls_only() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("no connection: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = [0u8; 8];
+        stream.read_exact(&mut request).unwrap();
+        // No TLS here.
+        stream.write_all(b"N").unwrap();
+        // What a client that goes on in plaintext sends next: its startup message, with the user.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        (request, rest)
+    });
+    let config = CatalogConfig::new("pg")
+        .unwrap()
+        .with("type", "ducklake")
+        .with(
+            "metadata",
+            format!("postgres://reader:hunter2@localhost:{port}/lake"),
+        );
+    let engine = LocalReaderEngine::default()
+        .with_catalogs(Arc::new(Catalogs::from_configs([config]).unwrap()));
+    let err = engine
+        .schema(&ctx(), &table("catalog://pg/main/orders"))
+        .err()
+        .unwrap()
+        .to_string();
+    let (request, rest) = server.join().unwrap();
+    // An SSLRequest: length 8, code 80877103.
+    assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+    assert!(
+        rest.is_empty(),
+        "sent after TLS was refused: {:?}",
+        String::from_utf8_lossy(&rest)
+    );
+    assert!(err.contains("TLS"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
 }
