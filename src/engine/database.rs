@@ -2422,9 +2422,10 @@ pub(crate) enum MetaDb {
     Postgres(PgPool),
 }
 
-/// The pool for the Postgres a table format's metadata is in, its connections made with
-/// [`metadata_pg_options`]. Cached apart from a database source's pools, which connect as their
-/// URL asks: the same URL named by both is reached each one's way.
+/// The pool for the Postgres a DuckLake catalog is in, its connections made with
+/// [`metadata_pg_options`]. Cached apart from a database source's pools (every other caller of
+/// [`get_pg_pool`]), which connect as their URL asks: the same URL named by both is reached each
+/// one's way.
 #[cfg(all(feature = "catalog", feature = "postgres"))]
 fn metadata_pg_pool(url: &str) -> Result<PgPool> {
     cached_pg_pool(&format!("metadata\u{1f}{url}"), url, || {

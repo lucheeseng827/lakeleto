@@ -805,20 +805,25 @@ fn a_ducklake_tables_run_never_names_its_sqlite_file() {
 #[test]
 fn a_postgres_catalog_off_this_machine_is_reached_over_tls_only() {
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
+    // Set once the read has failed: a client that never connected (refused before it tried, or
+    // reaching another address) is reported with its own error, not after a deadline.
+    let read_done = Arc::new(AtomicBool::new(false));
+    let done = read_done.clone();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut stream = loop {
+            // Read before trying: a connection made just before the read failed is still taken.
+            let finished = done.load(Ordering::SeqCst);
             match listener.accept() {
                 Ok((stream, _)) => break stream,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                Err(e) => panic!("no connection: {e}"),
+                Err(_) if finished || Instant::now() >= deadline => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         };
         stream.set_nonblocking(false).unwrap();
@@ -832,7 +837,7 @@ fn a_postgres_catalog_off_this_machine_is_reached_over_tls_only() {
         // What a client that goes on in plaintext sends next: its startup message, with the user.
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest);
-        (request, rest)
+        Some((request, rest))
     });
     let config = CatalogConfig::new("pg")
         .unwrap()
@@ -848,7 +853,10 @@ fn a_postgres_catalog_off_this_machine_is_reached_over_tls_only() {
         .err()
         .unwrap()
         .to_string();
-    let (request, rest) = server.join().unwrap();
+    read_done.store(true, Ordering::SeqCst);
+    let Some((request, rest)) = server.join().unwrap() else {
+        panic!("the read never reached the server (is `PGSSLMODE` or `PGHOSTADDR` set?): {err}");
+    };
     // An SSLRequest: length 8, code 80877103.
     assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
     assert!(

@@ -454,19 +454,26 @@ fn catalog_table(
 }
 
 /// The URI a run names a catalog by: a REST catalog's `uri`, or a DuckLake's `metadata` when it
-/// is a database server, each without its login. A DuckLake's SQLite file is a path on this
-/// machine, which names nothing a reader of the run can reach and says where this machine keeps
-/// its files: it is not sent.
+/// names a Postgres server by its host, each without its login. Nothing else a DuckLake's
+/// `metadata` can say is sent: a SQLite file, a Postgres reached through a socket directory named
+/// as its host, or a scheme a later release reads, each names a place on this machine, which no
+/// reader of the run can reach and which says where this machine keeps its files.
 #[cfg(feature = "catalog")]
 fn catalog_uri(uri: Option<&str>, metadata: Option<&str>) -> Option<String> {
     if let Some(uri) = uri {
         return Some(bare_uri(uri));
     }
     let metadata = metadata?;
-    let local = metadata
-        .get(.."sqlite:".len())
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sqlite:"));
-    (!local).then(|| bare_uri(metadata))
+    let url = url::Url::parse(metadata).ok()?;
+    // `Url` lowercases the scheme.
+    if !matches!(url.scheme(), "postgres" | "postgresql") {
+        return None;
+    }
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    if percent_decoded(host).starts_with('/') {
+        return None;
+    }
+    Some(bare_uri(metadata))
 }
 
 /// `uri` with no user, password, query or fragment: the part that names a place, and none of
@@ -857,17 +864,30 @@ mod tests {
         );
     }
 
-    /// A DuckLake's SQLite file is never sent; its Postgres is, without its login.
+    /// A DuckLake's Postgres server is sent, without its login, and nothing else its `metadata`
+    /// can name: not a SQLite file, a socket directory, or a scheme that names no server.
     #[cfg(feature = "catalog")]
     #[test]
     fn a_ducklakes_sqlite_file_is_not_named_and_its_server_is() {
-        for sqlite in [
+        for local in [
             "sqlite:///srv/lake/metadata.sqlite",
             "sqlite:/srv/lake/metadata.sqlite",
             "SQLite:///home/ana/lake/metadata.sqlite",
+            "postgres://ana@%2Fvar%2Frun%2Fpostgresql/lake",
+            "postgresql://%2ftmp/lake",
+            "postgres:///lake?host=/var/run/postgresql",
+            "file:///srv/lake/metadata.duckdb",
+            "duckdb:/srv/lake/metadata.duckdb",
+            "/srv/lake/metadata.sqlite",
+            "not a url",
         ] {
-            assert_eq!(catalog_uri(None, Some(sqlite)), None, "{sqlite}");
+            assert_eq!(catalog_uri(None, Some(local)), None, "{local}");
         }
+        assert_eq!(
+            catalog_uri(None, Some("POSTGRESQL://db.example.com:6432/lake")),
+            Some("POSTGRESQL://db.example.com:6432/lake".to_string()),
+            "a server's URL is sent as configured"
+        );
         assert_eq!(
             catalog_uri(
                 None,

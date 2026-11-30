@@ -671,7 +671,7 @@ file is in place): `START`, then `COMPLETE` or `FAIL`.
 | A file or directory here | `file` | its absolute path |
 | An object or prefix | `s3://<bucket>` (`s3a://` too), `gs://<bucket>` (`gcs://` too) | the key, without a trailing `/` |
 | An ADLS object | `abfss://<container>@<account>.dfs.core.windows.net` | the path. An `az://<container>/…` name takes the account from `AZURE_STORAGE_ACCOUNT_NAME`, as the read does; without it, no event is sent |
-| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg` or `ducklake`, the catalog's type, name and URI, and its warehouse when that is a URI). A DuckLake's URI is its Postgres, without the login. One whose catalog is a SQLite file has none: its path is never sent, and the symlink's namespace is `catalog://<name>` |
+| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg` or `ducklake`, the catalog's type, name and URI, and its warehouse when that is a URI). A DuckLake's URI is its Postgres server, named by its host, without the login. Any other `metadata` (a SQLite file, a Postgres reached through a socket directory named as its host) has none: it is never sent, and the symlink's namespace is `catalog://<name>` |
 | Postgres | `postgres://<host>:<port>` | `<database>.<schema>.<table>`: the table names its schema |
 | MySQL | `mysql://<host>:<port>` | `<database>.<table>` |
 | A `diff` side at `@<snapshot>` | | its table |

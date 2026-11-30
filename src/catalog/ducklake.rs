@@ -111,7 +111,11 @@ pub(crate) fn validate(config: &CatalogConfig) -> std::result::Result<(), String
     // refused here, at load, as it is at a read.
     #[cfg(feature = "postgres")]
     if metadata.to_ascii_lowercase().starts_with("postgres") {
-        crate::engine::database::metadata_pg_options(metadata).map_err(|e| e.to_string())?;
+        crate::engine::database::metadata_pg_options(metadata).map_err(|e| match e {
+            // The caller names the catalog; the kind of error is a read's business.
+            EngineError::Forbidden(why) | EngineError::Query(why) => why,
+            other => other.to_string(),
+        })?;
     }
     if let Some(path) = config.get("data-path") {
         data_path(path)?;
@@ -1636,6 +1640,10 @@ mod tests {
         ] {
             let err = with(remote).unwrap_err();
             assert!(err.contains("held to verified TLS"), "{err}");
+            assert!(
+                !err.starts_with("forbidden"),
+                "the caller names the catalog: {err}"
+            );
             assert!(!err.contains("hunter2"), "{err}");
         }
         for local in [

@@ -15,9 +15,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **What may stop reading after upgrading:** a catalog named by `localhost` whose server has no
     certificate for that name (name it `127.0.0.1`, or a socket); and one whose server's CA is not
     in Mozilla's roots, such as a private CA or Amazon RDS's, until `sslrootcert` names that CA.
-- **OpenLineage events never carry a DuckLake's SQLite path.** A catalog whose `metadata` is a
-  SQLite file is sent with no `metadataUri`, and its table's symlink is named in
-  `catalog://<name>`. A Postgres catalog is named by its server, without the login, as before.
+- **OpenLineage events never carry a path from a DuckLake's `metadata`.** Only a Postgres server,
+  named by its host and without the login, is sent as `metadataUri`. Anything else, a SQLite file
+  or a Postgres reached through a socket directory named as its host, is sent with none, and its
+  table's symlink is named in `catalog://<name>`.
 - **An `s3://` read under options that read no environment and name no credential source is
   refused**, instead of being signed with the host's role from instance metadata. This is the
   case for options built with `StoreOptions::empty()` that carry no keys, such as an embedding
