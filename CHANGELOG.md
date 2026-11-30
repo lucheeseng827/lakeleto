@@ -7,6 +7,32 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **REST catalogs can sign with AWS SigV4, for AWS Glue's and S3 Tables' endpoints.** A catalog with
+  `rest.sigv4-enabled = "true"`, `rest.signing-region` and `rest.signing-name` (`glue`,
+  `s3tables`; `execute-api` by default) signs every request instead of sending a token, as AWS's
+  Iceberg REST endpoints require.
+  - **Who signs:** the catalog's `client.access-key-id` and `client.secret-access-key` (and
+    `client.session-token`), pyiceberg's names; else the call's own AWS identity, when it names a
+    credential source of its own; else, only with `rest.signing-identity = "machine"`, this
+    machine's, from `AWS_*` variables, web identity, the ECS or EKS Pod Identity endpoint, or EC2
+    instance metadata. Profiles in `~/.aws/config` are not read.
+  - **Where to:** a `uri` under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, over `https`.
+    Any other endpoint needs `rest.sigv4-trusted-endpoint = "true"`.
+  - **Refused:** signing with `token`, `credential` or `header.authorization`; no `warehouse`
+    (without one, AWS answers for whichever account signs); a missing region;
+    half a key pair; a signing setting without `rest.sigv4-enabled`. A catalog's own
+    `GET /v1/config` cannot turn signing on, nor let this machine sign.
+  - **Refused before anything is sent:** an identity for another cloud; an identity that names no
+    credential of its own and reads no environment (empty, a region alone, a session token alone,
+    half of web identity or of Pod Identity), which AWS's SDK would sign as the host's instance
+    role; and a call this machine would sign for, without `rest.signing-identity = "machine"`,
+    which includes an identity that reads this machine's environment and names nothing of its own.
+  - **Renewal:** credentials the catalog vends are renewed as the call that loaded the table.
+  - **Region:** with no `s3.region` or `client.region`, the tables' files are read in the signing
+    region.
+  - **Checked against botocore:** the signatures are the ones AWS's Python SDK computes for the
+    same requests, an encoded ARN route prefix and a session token included. Not yet run against
+    Glue or S3 Tables themselves.
 - **A check report becomes a table: data-quality history as a mart.** `lakeleto create-table
   <name> --check-report <file>…` writes the reports `check -o json` prints as a table, a row for
   each gate of each report: when the check ran, the table, the gate, how it and the whole check

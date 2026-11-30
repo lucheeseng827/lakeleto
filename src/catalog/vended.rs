@@ -57,6 +57,10 @@ pub(crate) struct Renewal {
     pub(crate) namespace: Vec<String>,
     pub(crate) table: String,
     pub(crate) location: String,
+    /// The identity of the call that loaded the table, if it carried one. A catalog that signs
+    /// with the caller's AWS identity (SigV4 without keys of its own) renews as that caller,
+    /// never as this process.
+    pub(crate) identity: Option<StoreOptions>,
 }
 
 impl Renewal {
@@ -64,7 +68,7 @@ impl Renewal {
     async fn props(&self) -> Result<BTreeMap<String, String>> {
         let (creds, mut props) = self
             .catalog
-            .refresh_credentials(&self.namespace, &self.table)
+            .refresh_credentials(&self.namespace, &self.table, self.identity.as_ref())
             .await?;
         if let Some(cred) = longest_prefix(&creds, &self.location) {
             props.extend(cred.config.clone());
@@ -221,9 +225,13 @@ fn location_pairs(family: Family, props: &BTreeMap<String, String>) -> Vec<(Stri
                 pairs.push(("aws_allow_http".to_string(), "true".to_string()));
             }
         }
+        // A SigV4 catalog's region is its tables' region unless something says otherwise: Glue
+        // and S3 Tables are regional, and a read with no region goes to us-east-1 and is
+        // redirected.
         if let Some(region) = props
             .get("s3.region")
             .or_else(|| props.get("client.region"))
+            .or_else(|| props.get("rest.signing-region"))
         {
             pairs.push(("aws_region".to_string(), region.clone()));
         }
@@ -542,6 +550,7 @@ mod tests {
             namespace: vec!["db".to_string()],
             table: "orders".to_string(),
             location: "s3://b/warehouse/db/orders".to_string(),
+            identity: None,
         }
     }
 

@@ -3264,6 +3264,7 @@ dependencies = [
  "prost",
  "rcgen",
  "reqwest",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",

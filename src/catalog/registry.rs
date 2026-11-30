@@ -291,6 +291,7 @@ impl Catalogs {
                 namespace: namespace.to_vec(),
                 table: table.to_string(),
                 location,
+                identity: ctx.store_options().cloned(),
             };
             handle = handle.with_storage(storage_for(
                 &server,

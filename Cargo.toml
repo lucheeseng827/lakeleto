@@ -289,3 +289,4 @@ tempfile = "3"                                       # write throwaway parquet/c
 tower = { version = "0.5", features = ["util"] }     # ServiceExt::oneshot — drive the `serve` router in tests, no socket
 jsonschema = { version = "0.46", default-features = false }  # OpenLineage events held to the published schemas (tests/openlineage/)
 rcgen = "0.14"                                       # a throwaway certificate for the Flight SQL TLS tests (tests/flight.rs)
+ring = "0.17"                                        # HMAC-SHA256 for the REST catalog stand-in's SigV4 check (tests/support/rest_catalog.rs); already in the tree via object_store

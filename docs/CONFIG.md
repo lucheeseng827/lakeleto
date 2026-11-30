@@ -284,6 +284,12 @@ s3.path-style-access = true
 | `warehouse` | Sent to `GET /v1/config`, which answers with the catalog's defaults and route prefix |
 | `credential` | `<client-id>:<client-secret>` (or just the secret) for OAuth2 client credentials |
 | `token` | A static bearer token, instead of `credential` |
+| `rest.sigv4-enabled` | `true` to sign every request with AWS SigV4 instead of sending a token, as AWS Glue's and S3 Tables' endpoints require. See [AWS Glue and S3 Tables](#aws-glue-and-s3-tables-sigv4). |
+| `rest.signing-region` | The AWS region requests are signed for. Required with `rest.sigv4-enabled`, unless `client.region` is set |
+| `rest.signing-name` | The service requests are signed for: `glue`, `s3tables`, or `execute-api` (the default, as pyiceberg's) |
+| `rest.signing-identity` | `call` (the default) or `machine`: whether this machine's AWS credentials sign for a call that carries no AWS identity of its own. With `call`, such a call is refused. |
+| `rest.sigv4-trusted-endpoint` | `true` to sign for a `uri` that is not under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, such as a gateway or a test catalog. Without it, such a `uri` is refused at load. |
+| `client.access-key-id`, `client.secret-access-key`, `client.session-token` | AWS keys to sign with, pyiceberg's names. Without them, the call's own AWS identity signs. They sign; they do not read the table's files (that is `s3.*`). |
 | `oauth2-server-uri` | The token endpoint for `credential`. Set it: without it the login goes to the catalog's own `/v1/oauth/tokens`, which the REST spec deprecates, and Lakeleto warns. |
 | `scope` | The OAuth2 scope (default `catalog`) |
 | `header.<name>` | A header sent with every request. An empty value turns a header off, including `X-Iceberg-Access-Delegation`, which Lakeleto sends as `vended-credentials`. |
@@ -317,6 +323,85 @@ The first of these that applies:
 
 `lakeleto info` and `/v1/info` say which one a read used (`vended`, `catalog` or `ambient`), and
 the `/v1/schema` response carries it as `credentials`.
+
+### AWS Glue and S3 Tables (SigV4)
+
+*Added after 0.5.0.* With `rest.sigv4-enabled`, Lakeleto signs each request to a catalog with AWS
+SigV4 instead of sending a bearer token, as AWS Glue's and S3 Tables' Iceberg REST endpoints
+take it. Set `rest.sigv4-enabled`, the region, and the signing name AWS gives for the endpoint.
+`uri` carries no query (`?…`): a signed request's query is its own.
+
+```toml
+# AWS Glue Data Catalog. `warehouse` is the account ID (the catalog ID), or
+# "<account-id>:s3tablescatalog/<table-bucket>" for S3 Tables through Glue.
+[catalog.glue]
+uri = "https://glue.us-east-1.amazonaws.com/iceberg"
+warehouse = "111122223333"
+rest.sigv4-enabled = "true"
+rest.signing-region = "us-east-1"
+rest.signing-name = "glue"
+rest.signing-identity = "machine"   # this machine's AWS credentials sign the CLI's calls
+
+# Amazon S3 Tables' own endpoint. `warehouse` is the table bucket's ARN.
+[catalog.s3tables]
+uri = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+warehouse = "arn:aws:s3tables:us-east-1:111122223333:bucket/mybucket"
+rest.sigv4-enabled = "true"
+rest.signing-region = "us-east-1"
+rest.signing-name = "s3tables"
+rest.signing-identity = "machine"   # or the catalog's own client.access-key-id and
+                                    # client.secret-access-key
+```
+
+- **Whose credentials sign,** the first of these that applies:
+  1. the catalog's own `client.access-key-id` and `client.secret-access-key` (and
+     `client.session-token`);
+  2. the call's own AWS identity, as a server attaches its caller's, when it names a credential
+     source of its own: keys, web identity (its token file and its role both), or a container
+     credentials endpoint;
+  3. this machine's, **only with `rest.signing-identity = "machine"`**, for a call that carries no
+     identity (as the CLI's and `serve`'s do) or one that names nothing of its own but reads this
+     machine's environment. They are found as an `s3://` read finds them: `AWS_ACCESS_KEY_ID` and
+     `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), then web identity
+     (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`), then the ECS or EKS Pod Identity
+     credentials endpoint, then EC2 instance metadata. Profiles in `~/.aws/config` are not read:
+     `aws configure export-credentials --format env` prints the variables for one.
+- **Refused before anything is sent:**
+  - **an identity for another cloud,** which is never replaced by this machine's;
+  - **an identity that names no credential of its own and does not read this machine's
+    environment,** such as an empty one, one with only a region, a session token with no keys, or
+    half of web identity or of Pod Identity. AWS's SDK would sign it as the host's role from
+    instance metadata, and this is refused even with `rest.signing-identity = "machine"`;
+  - **a call this machine would sign for, without `rest.signing-identity = "machine"`:** one with
+    no identity, or one whose identity reads this machine's environment and names nothing of its
+    own (or only part of a source, which the environment may complete). Under `serve` that keeps
+    a remote caller from borrowing the server's role. With the setting, such a call signs as
+    whatever this machine's chain finds, the host's role included.
+- **An identity's own source is the one that signs.** When it names one, this machine's
+  `AWS_ACCESS_KEY_ID`, session token and web identity settings are left out, so they cannot
+  outrank the role it names.
+- **`warehouse` is required.** The catalog's configuration is fetched once and kept for every
+  caller, and without a warehouse AWS answers for whichever account signed, so the next caller
+  would be sent to the first caller's account.
+- **Only this configuration turns signing on.** A catalog's `GET /v1/config` cannot, and signing
+  replaces `token`, `credential` and `header.authorization`, so setting one with it is refused.
+- **Signed requests go to AWS, or to an endpoint you trust.** A signature, and the session token
+  of temporary credentials (`X-Amz-Security-Token`), go to whatever `uri` names. So `uri` must be
+  `https` to a host under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, or the catalog sets
+  `rest.sigv4-trusted-endpoint = "true"`, in which case `uri` must still be `https`, or `http` to
+  this machine, as for any login. Endpoints customers run, such as API Gateway's, are under those
+  domains too: the rule keeps a signature from going to a mistyped or non-AWS `uri`, not from
+  every host under them.
+- **The table's files** are read as above: credentials the catalog vends, the catalog's `s3.*`
+  keys, then this machine's. They are read in `s3.region` or `client.region`, else in
+  `rest.signing-region`. Vended credentials are renewed as the call that loaded the table.
+- **`storage-fallback = "none"` is about the files, not the login.** Whether this machine's AWS
+  credentials sign the catalog's requests is `rest.signing-identity`'s to say.
+- **Checked:** Lakeleto's signatures are the ones botocore, AWS's Python SDK, computes for the
+  same requests, an S3 Tables ARN prefix and a session token included. Every catalog request
+  Lakeleto sends is a read with no body, and is signed as one. Its query is sent in AWS's strict
+  encoding (a space as `%20`, never `+`), which every reading of it agrees on. They have not yet been run
+  against Glue or S3 Tables themselves.
 
 **Refused before any file is read:**
 - a table whose catalog requires row filters or column masks (`read-restrictions`), which Lakeleto
