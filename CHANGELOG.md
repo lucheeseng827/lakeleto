@@ -6,7 +6,41 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **An `s3://` read under options that read no environment and name no credential source is
+  refused**, instead of being signed with the host's role from instance metadata. This is the
+  case for options built with `StoreOptions::empty()` that carry no keys, such as an embedding
+  service's per-call identity. Options that name part of a source (half of web identity, a session
+  token alone) are refused whether or not they read the environment. `aws_skip_signature = true`
+  reads a public bucket unsigned. Reads with this machine's own variables are unchanged; GCS and
+  Azure reads are not held to this yet.
+
 ### Added
+- **DuckLake catalogs, read only.** A catalog with `type = "ducklake"` and `metadata` naming its
+  SQLite or Postgres database (`sqlite:///path/metadata.sqlite`, `postgres://…`) serves its tables
+  as `catalog://<name>/<schema>/<table>`, everywhere a `catalog://` reference goes, the SQL engine
+  included. Needs `sqlite` or `postgres` beside `catalog`, as the release binaries have.
+  - **At one snapshot:** a table is read at the newest, every catalog row filtered to it, and
+    `lakeleto diff` describes an older one (`@<id>` or `@<instant>`) from the catalog alone.
+  - **As DuckDB reads it:** columns matched to files by id, so a rename reads through; a column
+    added with a default reads as that default in older rows; rows deleted through delete files or
+    kept as deleted by the catalog are dropped; rows the catalog keeps inlined in its database are
+    read, up to a million a table; a table with no rows reads as its columns.
+  - **Where the data is:** the catalog's data path, or `data-path`, which a lake whose recorded
+    path is relative (as DuckDB resolves it against its working directory) needs. Data in an object
+    store is read with the catalog's `s3.*` keys, else this machine's credentials unless
+    `storage-fallback = "none"`.
+  - **Refused:** another DuckLake format version than 1.1, an encrypted lake, a non-Parquet file,
+    a file mapped by column name, a nested column or an unmapped type, a merged file at a snapshot
+    older than its newest rows, and a file path outside the data path.
+  - **Checked against DuckDB:** a lake DuckDB wrote (`tests/data/ducklake_lake.py`) is read and
+    each answer compared with DuckDB's own: with its catalog in SQLite in the test suite, and in
+    Postgres when `LAKELETO_TEST_DUCKLAKE_PG` names one (run by hand, not in CI).
+- **Nessie and Unity Catalog OSS in the catalog interop run.** `ops/catalog-interop/` now runs
+  its checks (listings, rows and an added column, SQL, `head`, `serve`) against Project Nessie, which
+  vends credentials through AssumeRole, and Unity Catalog OSS over local files, beside Polaris and
+  Lakekeeper. `interop.py --catalogs` runs a subset. Unity Catalog's S3 credential vending, which
+  goes through AWS STS, is not exercised yet.
 - **REST catalogs can sign with AWS SigV4, for AWS Glue's and S3 Tables' endpoints.** A catalog with
   `rest.sigv4-enabled = "true"`, `rest.signing-region` and `rest.signing-name` (`glue`,
   `s3tables`; `execute-api` by default) signs every request instead of sending a token, as AWS's
@@ -16,17 +50,22 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     credential source of its own; else, only with `rest.signing-identity = "machine"`, this
     machine's, from `AWS_*` variables, web identity, the ECS or EKS Pod Identity endpoint, or EC2
     instance metadata. Profiles in `~/.aws/config` are not read.
-  - **Where to:** a `uri` under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, over `https`.
-    Any other endpoint needs `rest.sigv4-trusted-endpoint = "true"`.
   - **Refused:** signing with `token`, `credential` or `header.authorization`; no `warehouse`
     (without one, AWS answers for whichever account signs); a missing region;
     half a key pair; a signing setting without `rest.sigv4-enabled`. A catalog's own
     `GET /v1/config` cannot turn signing on, nor let this machine sign.
-  - **Refused before anything is sent:** an identity for another cloud; an identity that names no
-    credential of its own and reads no environment (empty, a region alone, a session token alone,
-    half of web identity or of Pod Identity), which AWS's SDK would sign as the host's instance
-    role; and a call this machine would sign for, without `rest.signing-identity = "machine"`,
-    which includes an identity that reads this machine's environment and names nothing of its own.
+  - **Refused before anything is sent:** an identity for another cloud; an identity that names
+    part of a source (half of web identity or of Pod Identity, a session token alone), with or
+    without this machine's environment and even with `rest.signing-identity = "machine"`; an
+    identity that names no credential and reads no environment (empty, a region alone), which
+    AWS's SDK would sign as the host's instance role; and a call this machine would sign for,
+    without `rest.signing-identity = "machine"`, which includes an identity that reads this
+    machine's environment and names nothing of a source.
+  - **Where to, exactly:** the `uri` must be AWS's endpoint for the signing name and region
+    (`glue.us-east-1.amazonaws.com`, `s3tables.us-east-1.amazonaws.com`, their `-fips`,
+    `amazonaws.com.cn` and `api.aws` forms, or `<api-id>.execute-api.<region>.amazonaws.com`).
+    A bucket's host, another region's or another service's endpoint needs
+    `rest.sigv4-trusted-endpoint = "true"` like any other.
   - **Renewal:** credentials the catalog vends are renewed as the call that loaded the table.
   - **Region:** with no `s3.region` or `client.region`, the tables' files are read in the signing
     region.

@@ -23,6 +23,7 @@ use object_store::azure::AzureCredential;
 use object_store::gcp::GcpCredential;
 use object_store::CredentialProvider;
 
+use super::config::CatalogConfig;
 use super::rest::{LoadedTable, RestCatalog, ServerConfig, StorageCredential};
 use super::TableStorage;
 use crate::error::{EngineError, Result};
@@ -129,23 +130,56 @@ pub(crate) fn storage_for(
             ),
         });
     }
-    // The catalog's own keys, as configured here, with the location settings around them.
-    if let Some(options) = configured_options(family, catalog.config().props(), &location) {
+    keys_or_fallback(catalog.config(), family, &props, &location, || {
+        format!(
+            "catalog `{}` neither vended credentials for {location} nor has storage keys \
+             configured",
+            catalog.name()
+        )
+    })
+}
+
+/// How the files at `location` of a catalog that vends no credentials are read: a DuckLake
+/// catalog's. With the storage keys configured for it, else as the engine reads any location,
+/// with the catalog's location settings (an endpoint, a region), unless its `storage-fallback` is
+/// `none`.
+pub(crate) fn configured_storage(config: &CatalogConfig, location: &str) -> Result<TableStorage> {
+    let Some(family) = family(location) else {
+        return Ok(TableStorage::Ambient(Vec::new()));
+    };
+    keys_or_fallback(config, family, config.props(), location, || {
+        format!(
+            "catalog `{}` has no storage keys configured for {location}",
+            config.name()
+        )
+    })
+}
+
+/// The catalog's own keys, as configured here, with the location settings `props` around them;
+/// else this machine's credentials, unless the catalog's `storage-fallback` is `none`, when
+/// `without` says what it lacks.
+fn keys_or_fallback(
+    config: &CatalogConfig,
+    family: Family,
+    props: &BTreeMap<String, String>,
+    location: &str,
+    without: impl FnOnce() -> String,
+) -> Result<TableStorage> {
+    if let Some(options) = configured_options(family, config.props(), location) {
         return Ok(TableStorage::Catalog(
             options
-                .with_config_pairs(location_pairs(family, &props))
-                .with_scope(format!("catalog://{}", catalog.name())),
+                .with_config_pairs(location_pairs(family, props))
+                .with_scope(format!("catalog://{}", config.name())),
         ));
     }
-    if catalog.config().get("storage-fallback") == Some("none") {
+    if config.get("storage-fallback") == Some("none") {
         return Err(EngineError::Forbidden(format!(
-            "catalog `{}` neither vended credentials for {location} nor has storage keys \
-             configured, and its `storage-fallback` is `none`, so Lakeleto does not read the table \
-             with this machine's credentials",
-            catalog.name()
+            "{}, and its `storage-fallback` is `none`, so Lakeleto does not read the table with \
+             this machine's credentials",
+            without()
         )));
     }
-    Ok(TableStorage::Ambient(location_pairs(family, &props)))
+    Ok(TableStorage::Ambient(location_pairs(family, props)))
 }
 
 /// Do `props` carry credentials for `family`, by themselves?

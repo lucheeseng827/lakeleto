@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use super::config::{self, CatalogConfig};
+use super::ducklake::DuckLake;
 use super::reference::{is_catalog_uri, CatalogRef};
-use super::rest::RestCatalog;
+use super::rest::{Names, RestCatalog};
 use super::vended::{storage_for, Renewal};
 use super::{Catalog, TableHandle};
 use crate::context::RequestContext;
@@ -23,8 +24,60 @@ use crate::source::{is_object_uri, DirEntry, DirListing, Format};
 /// A client for each catalog is built once and kept, so its login token and what its
 /// `GET /v1/config` said are fetched once per process rather than once per read.
 pub struct Catalogs {
-    state: OnceLock<std::result::Result<BTreeMap<String, Arc<RestCatalog>>, String>>,
+    state: OnceLock<std::result::Result<BTreeMap<String, Client>, String>>,
     load: Box<dyn Fn() -> Result<config::Loaded> + Send + Sync>,
+}
+
+/// A configured catalog's client: an Iceberg REST catalog's, or a DuckLake's. Building either
+/// connects to nothing.
+enum Client {
+    Rest(Arc<RestCatalog>),
+    DuckLake(Arc<DuckLake>),
+}
+
+impl Client {
+    fn new(config: CatalogConfig) -> Result<Client> {
+        Ok(match config.kind() {
+            "ducklake" => Client::DuckLake(Arc::new(DuckLake::new(config)?)),
+            _ => Client::Rest(Arc::new(RestCatalog::new(config)?)),
+        })
+    }
+
+    fn config(&self) -> &CatalogConfig {
+        match self {
+            Client::Rest(c) => c.config(),
+            Client::DuckLake(c) => c.config(),
+        }
+    }
+
+    fn namespaces(&self, ctx: &RequestContext, levels: &[String]) -> Result<Names> {
+        match self {
+            Client::Rest(c) => c.namespaces(ctx, levels),
+            Client::DuckLake(c) => c.namespaces(ctx, levels),
+        }
+    }
+
+    fn tables(&self, ctx: &RequestContext, levels: &[String]) -> Result<Names> {
+        match self {
+            Client::Rest(c) => c.tables(ctx, levels),
+            Client::DuckLake(c) => c.tables(ctx, levels),
+        }
+    }
+
+    fn namespace_exists(&self, ctx: &RequestContext, levels: &[String]) -> Result<bool> {
+        match self {
+            Client::Rest(c) => c.namespace_exists(ctx, levels),
+            Client::DuckLake(c) => c.namespace_exists(ctx, levels),
+        }
+    }
+
+    /// The format a listing names this catalog's tables by.
+    fn table_format(&self) -> &'static str {
+        match self {
+            Client::Rest(_) => Format::Iceberg.as_str(),
+            Client::DuckLake(_) => "ducklake",
+        }
+    }
 }
 
 /// A listing of a catalog's namespaces and tables, and whether it was cut short.
@@ -93,7 +146,7 @@ impl Catalogs {
     }
 
     /// A client per catalog, built the first time they are asked for.
-    fn clients(&self) -> Result<&BTreeMap<String, Arc<RestCatalog>>> {
+    fn clients(&self) -> Result<&BTreeMap<String, Client>> {
         self.state
             .get_or_init(|| {
                 let loaded = (self.load)().map_err(|e| e.to_string())?;
@@ -101,8 +154,8 @@ impl Catalogs {
                     .catalogs
                     .into_iter()
                     .map(|(name, config)| {
-                        let client = RestCatalog::new(config).map_err(|e| e.to_string())?;
-                        Ok((name, Arc::new(client)))
+                        let client = Client::new(config).map_err(|e| e.to_string())?;
+                        Ok((name, client))
                     })
                     .collect()
             })
@@ -115,7 +168,7 @@ impl Catalogs {
         Ok(self.clients()?.values().map(|c| c.config()).collect())
     }
 
-    fn client(&self, name: &str) -> Result<&Arc<RestCatalog>> {
+    fn client(&self, name: &str) -> Result<&Client> {
         let clients = self.clients()?;
         clients.get(name).ok_or_else(|| {
             let configured = if clients.is_empty() {
@@ -187,7 +240,8 @@ impl Catalogs {
             })
             .collect();
         let mut truncated = namespaces.truncated;
-        // Iceberg keeps tables in namespaces, so a catalog itself holds none.
+        // Iceberg keeps tables in namespaces, and DuckLake in schemas, so a catalog itself holds
+        // none.
         if !levels.is_empty() {
             let tables = client.tables(ctx, levels)?;
             truncated |= tables.truncated;
@@ -195,7 +249,7 @@ impl Catalogs {
                 name: table.clone(),
                 path: namespace.child_table(table).to_string(),
                 kind: "file",
-                format: Some(Format::Iceberg.as_str().to_string()),
+                format: Some(client.table_format().to_string()),
                 size: None,
             }));
         }
@@ -232,13 +286,13 @@ impl Catalogs {
         if namespace.is_empty() {
             return Err(EngineError::UnsupportedFormat {
                 detail: format!(
-                    "{reference} names a table directly under catalog `{name}`, and an Iceberg \
-                     catalog keeps its tables in namespaces: catalog://{name}/<namespace>/{table}"
+                    "{reference} names a table directly under catalog `{name}`, and a catalog \
+                     keeps its tables in namespaces: catalog://{name}/<namespace>/{table}"
                 ),
             });
         }
-        let client = self.client(name)?;
-        let Some(loaded) = client.load_table(ctx, namespace, table)? else {
+        let found = self.client(name)?;
+        let missing = |client: &Client| -> Result<TableHandle> {
             let as_namespace = reference.as_namespace();
             if client.namespace_exists(ctx, as_namespace.namespace())? {
                 return Err(EngineError::UnsupportedFormat {
@@ -248,10 +302,22 @@ impl Catalogs {
                     ),
                 });
             }
-            return Err(EngineError::Io(std::io::Error::new(
+            Err(EngineError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("catalog `{name}` has no table `{}`", reference.dotted()),
-            )));
+            )))
+        };
+        let client = match found {
+            Client::Rest(client) => client,
+            Client::DuckLake(lake) => {
+                return match lake.load_table(ctx, namespace, table)? {
+                    Some(handle) => Ok(handle),
+                    None => missing(found),
+                };
+            }
+        };
+        let Some(loaded) = client.load_table(ctx, namespace, table)? else {
+            return missing(found);
         };
         if loaded.config.get("scan-planning-mode").map(String::as_str) == Some("server") {
             return Err(EngineError::UnsupportedOperation {

@@ -1462,6 +1462,7 @@ async fn info(
         blocking(move || Ok(crate::source::size_on_disk(&path))).await?
     };
     let format = source.format.to_string();
+    let catalog = source.is_catalog();
     let path = source.display();
     let engine = st.engine(Need::Read(&source))?;
     let engine_name = engine.name().to_string();
@@ -1469,7 +1470,12 @@ async fn info(
     let schema = blocking(move || engine.schema(&ctx, &source)).await?;
     Ok(Json(SourceInfo {
         path,
-        format: Some(format),
+        // A catalog's table is in the format its read reports (`ducklake`, `iceberg`).
+        format: Some(if catalog {
+            schema.format.clone()
+        } else {
+            format
+        }),
         engine: engine_name,
         size_bytes,
         row_count: schema.row_count,

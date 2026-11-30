@@ -68,6 +68,11 @@ impl PathCatalog {
         // not an override to apply.
         if path.to_str().is_some_and(is_catalog_uri) {
             let source = catalog_table(path)?.into_source();
+            // A DuckLake's tables are read as `ducklake`, which is no file format: naming it
+            // agrees with the catalog as `iceberg` does, and the catalog says which it is.
+            if format.eq_ignore_ascii_case("ducklake") {
+                return Ok(source);
+            }
             return match Format::parse(format) {
                 Some(f) if f != source.format => Err(EngineError::UnsupportedFormat {
                     detail: format!(

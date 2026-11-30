@@ -2392,6 +2392,182 @@ fn mysql_count_value(rows: &[MySqlRow]) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
+// A database that holds another format's metadata
+// ---------------------------------------------------------------------------------------
+
+/// A read-only connection to a SQLite or Postgres database that holds a table format's metadata:
+/// a DuckLake catalog. It reuses this module's pools, so it is read-only the same way a database
+/// source is (SQLite opened `read_only`, Postgres sessions `default_transaction_read_only`), and
+/// every message names the URL with its password redacted.
+#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
+pub(crate) enum MetaDb {
+    #[cfg(feature = "sqlite")]
+    Sqlite(SqlitePool),
+    #[cfg(feature = "postgres")]
+    Postgres(PgPool),
+}
+
+/// One value a [`MetaDb`] query returned.
+#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MetaVal {
+    Null,
+    Int(i64),
+    Float(f64),
+    /// Postgres's `boolean`; SQLite has none.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Bool(bool),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
+impl MetaVal {
+    pub(crate) fn int(&self) -> Option<i64> {
+        match self {
+            MetaVal::Int(v) => Some(*v),
+            MetaVal::Bool(b) => Some(i64::from(*b)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            MetaVal::Text(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
+impl MetaDb {
+    /// Open (or reuse) the database at `url`: `sqlite:///path/to/file` or `postgres://…`. Nothing
+    /// is created: a SQLite file that does not exist is an error.
+    pub(crate) fn open(url: &str) -> Result<MetaDb> {
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+        match scheme.as_deref() {
+            #[cfg(feature = "sqlite")]
+            Some("sqlite") => Ok(MetaDb::Sqlite(get_pool(url)?)),
+            #[cfg(feature = "postgres")]
+            Some("postgres" | "postgresql") => Ok(MetaDb::Postgres(get_pg_pool(url)?)),
+            #[cfg(not(feature = "sqlite"))]
+            Some("sqlite") => Err(dialect_not_built("sqlite", "sqlite")),
+            #[cfg(not(feature = "postgres"))]
+            Some("postgres" | "postgresql") => Err(dialect_not_built("postgres", "postgres")),
+            _ => Err(EngineError::Other(format!(
+                "`{}` is not a SQLite or Postgres URL",
+                safe(url)
+            ))),
+        }
+    }
+
+    /// Whether this is Postgres, whose SQL differs from SQLite's in places.
+    pub(crate) fn is_postgres(&self) -> bool {
+        match self {
+            #[cfg(feature = "sqlite")]
+            MetaDb::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            MetaDb::Postgres(_) => true,
+        }
+    }
+
+    /// Run `sql`, whose parameters are written `?` and bound in order, and return every row.
+    pub(crate) fn rows(&self, sql: &str, params: &[MetaParam]) -> Result<Vec<Vec<MetaVal>>> {
+        let bound: Vec<Bound> = params
+            .iter()
+            .map(|p| match p {
+                MetaParam::Int(v) => Bound::Int(*v),
+                MetaParam::Text(v) => Bound::Text(v.clone()),
+            })
+            .collect();
+        match self {
+            #[cfg(feature = "sqlite")]
+            MetaDb::Sqlite(pool) => fetch_all(pool, sql, &bound)?
+                .iter()
+                .map(|row| (0..row.len()).map(|i| sqlite_meta_val(row, i)).collect())
+                .collect(),
+            #[cfg(feature = "postgres")]
+            MetaDb::Postgres(pool) => pg_fetch_all(pool, &numbered_params(sql), &bound)?
+                .iter()
+                .map(|row| (0..row.len()).map(|i| pg_meta_val(row, i)).collect())
+                .collect(),
+        }
+    }
+}
+
+/// A value bound to a [`MetaDb`] query.
+#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
+#[derive(Debug, Clone)]
+pub(crate) enum MetaParam {
+    Int(i64),
+    Text(String),
+}
+
+/// `?` placeholders as Postgres writes them: `$1`, `$2`, …. The SQL this is given is this crate's
+/// own, with no `?` inside a literal.
+#[cfg(all(feature = "catalog", feature = "postgres"))]
+fn numbered_params(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut n = 0;
+    for c in sql.chars() {
+        if c == '?' {
+            n += 1;
+            out.push_str(&format!("${n}"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(all(feature = "catalog", feature = "sqlite"))]
+fn sqlite_meta_val(row: &SqliteRow, i: usize) -> Result<MetaVal> {
+    use sqlx::ValueRef;
+    let raw = row
+        .try_get_raw(i)
+        .map_err(|e| EngineError::Query(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(MetaVal::Null);
+    }
+    let kind = raw.type_info().name().to_ascii_uppercase();
+    let err = |e: sqlx::Error| EngineError::Query(e.to_string());
+    Ok(match kind.as_str() {
+        "INTEGER" | "BOOLEAN" | "INT" | "BIGINT" => MetaVal::Int(row.try_get(i).map_err(err)?),
+        "REAL" | "FLOAT" | "DOUBLE" => MetaVal::Float(row.try_get(i).map_err(err)?),
+        "BLOB" => MetaVal::Bytes(row.try_get(i).map_err(err)?),
+        _ => MetaVal::Text(row.try_get(i).map_err(err)?),
+    })
+}
+
+#[cfg(all(feature = "catalog", feature = "postgres"))]
+fn pg_meta_val(row: &PgRow, i: usize) -> Result<MetaVal> {
+    use sqlx::ValueRef;
+    let raw = row
+        .try_get_raw(i)
+        .map_err(|e| EngineError::Query(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(MetaVal::Null);
+    }
+    let kind = raw.type_info().name().to_ascii_uppercase();
+    let err = |e: sqlx::Error| EngineError::Query(e.to_string());
+    Ok(match kind.as_str() {
+        "INT8" => MetaVal::Int(row.try_get(i).map_err(err)?),
+        "INT4" => MetaVal::Int(row.try_get::<i32, _>(i).map_err(err)?.into()),
+        "INT2" => MetaVal::Int(row.try_get::<i16, _>(i).map_err(err)?.into()),
+        "FLOAT8" => MetaVal::Float(row.try_get(i).map_err(err)?),
+        "FLOAT4" => MetaVal::Float(row.try_get::<f32, _>(i).map_err(err)?.into()),
+        "BOOL" => MetaVal::Bool(row.try_get(i).map_err(err)?),
+        "BYTEA" => MetaVal::Bytes(row.try_get(i).map_err(err)?),
+        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => MetaVal::Text(row.try_get(i).map_err(err)?),
+        other => {
+            return Err(EngineError::Query(format!(
+                "a metadata column of Postgres type {other} is not read: cast it to text"
+            )))
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------
 

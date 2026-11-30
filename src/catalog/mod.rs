@@ -29,6 +29,8 @@ use crate::source::{Codec, DirListing, Format, Source};
 
 #[cfg(feature = "catalog")]
 pub mod config;
+#[cfg(feature = "catalog")]
+mod ducklake;
 mod path;
 mod reference;
 #[cfg(feature = "catalog")]
@@ -93,6 +95,40 @@ pub struct TableHandle {
     /// location is read.
     #[cfg(feature = "object-store")]
     pub storage: Option<TableStorage>,
+    /// The table's planner, for a catalog that plans its tables itself from its own database
+    /// rather than handing over a metadata file: a DuckLake catalog. `location` is then the
+    /// table's directory, which its files are under.
+    #[cfg(feature = "catalog")]
+    pub planner: Option<std::sync::Arc<dyn PlanTable>>,
+}
+
+/// A table its catalog plans itself, from the catalog's own database: a DuckLake table, whose
+/// files, deleted rows, schema and history are rows in a SQL database rather than files beside
+/// the data.
+///
+/// The engine calls it once it has decided whose credentials read the table's files, and hands
+/// it the means to read one, so a file the plan needs (a delete file) is read as the data is.
+#[cfg(feature = "catalog")]
+pub trait PlanTable: Send + Sync + std::fmt::Debug {
+    /// The format the table is in, as messages and listings name it: `ducklake`.
+    fn format(&self) -> &'static str;
+
+    /// The table's read plan at its newest snapshot: its Parquet files with the rows deleted from
+    /// each, its schema, and the rows the catalog keeps itself, as Parquet in memory. `read`
+    /// returns the bytes of a file under the table.
+    fn plan(
+        &self,
+        ctx: &RequestContext,
+        read: &dyn Fn(&Path) -> Result<Bytes>,
+    ) -> Result<crate::iceberg::TablePlan>;
+
+    /// The table described at snapshot `at` (the newest when `None`), from the catalog's database
+    /// alone: no file is read.
+    fn describe(
+        &self,
+        ctx: &RequestContext,
+        at: Option<&crate::snapshot::SnapshotRef>,
+    ) -> Result<crate::snapshot::TableMetadata>;
 }
 
 /// Whose credentials read a catalog table's files.
@@ -132,6 +168,8 @@ impl TableHandle {
             properties: BTreeMap::new(),
             #[cfg(feature = "object-store")]
             storage: None,
+            #[cfg(feature = "catalog")]
+            planner: None,
         }
     }
 
@@ -157,6 +195,13 @@ impl TableHandle {
     #[cfg(feature = "object-store")]
     pub fn with_storage(mut self, storage: TableStorage) -> TableHandle {
         self.storage = Some(storage);
+        self
+    }
+
+    /// This table, planned by `planner` rather than from a metadata file.
+    #[cfg(feature = "catalog")]
+    pub fn with_planner(mut self, planner: std::sync::Arc<dyn PlanTable>) -> TableHandle {
+        self.planner = Some(planner);
         self
     }
 

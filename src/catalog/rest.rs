@@ -168,6 +168,7 @@ pub(crate) struct StorageCredential {
 }
 
 /// One listing: at most [`LIST_CAP`] names, and whether the catalog had more.
+#[derive(Default)]
 pub(crate) struct Names {
     pub(crate) names: Vec<String>,
     pub(crate) truncated: bool,
@@ -693,10 +694,11 @@ impl RestCatalog {
     ///   as the call that loaded it.
     ///
     /// Anything else is declined before a request is sent: an identity for another cloud, one that
-    /// names nothing and reads no environment (object_store would sign it as the host's instance
-    /// role), and this machine's credentials where the catalog has not opted in. With the opt-in,
-    /// an identity that reads this machine's environment and names only part of a source signs as
-    /// whatever this machine's chain then finds, the host's role included.
+    /// names part of a source (environment or not), one that names nothing and reads no
+    /// environment (object_store would sign either as the host's instance role), and this
+    /// machine's credentials where the catalog has not opted in. With the opt-in, an identity that
+    /// reads this machine's environment and names nothing of a source signs as whatever this
+    /// machine's chain finds, the host's role included.
     fn signing_identity(
         &self,
         ctx: Option<&RequestContext>,
@@ -1178,7 +1180,8 @@ mod tests {
                 .with("uri", "https://glue.us-east-1.amazonaws.com/iceberg")
                 .with("warehouse", "111122223333")
                 .with("rest.sigv4-enabled", "true")
-                .with("rest.signing-region", "us-east-1"),
+                .with("rest.signing-region", "us-east-1")
+                .with("rest.signing-name", "glue"),
         )
         .unwrap();
         let token = crate::CancelToken::new();

@@ -397,11 +397,22 @@ fn catalog_table(
     let handle = catalogs
         .load_table(ctx, &parsed)
         .map_err(|e| format!("{reference} could not be located: {e}"))?;
-    let metadata = handle
-        .metadata
-        .as_deref()
-        .ok_or_else(|| format!("{reference}: the catalog handed over no metadata"))?;
-    let root = crate::engine::local::table_root(metadata, &handle.location.to_string_lossy());
+    // A catalog that plans its tables itself (a DuckLake) hands over the table's directory; one
+    // that hands over Iceberg metadata says where the table is in it.
+    let root = match &handle.planner {
+        Some(_) => handle.location.to_string_lossy().into_owned(),
+        None => {
+            let metadata = handle
+                .metadata
+                .as_deref()
+                .ok_or_else(|| format!("{reference}: the catalog handed over no metadata"))?;
+            crate::engine::local::table_root(metadata, &handle.location.to_string_lossy())
+        }
+    };
+    let framework = handle
+        .planner
+        .as_ref()
+        .map_or("iceberg", |planner| planner.format());
     let mut dataset = match crate::source::is_object_uri(&root) {
         true => object(&root)?,
         false => local(Path::new(&root))?,
@@ -412,7 +423,12 @@ fn catalog_table(
         .iter()
         .find(|c| c.name() == name)
         .ok_or_else(|| format!("{reference}: catalog `{name}` is not configured"))?;
-    let uri = config.uri().map(bare_uri).unwrap_or_default();
+    // A DuckLake's catalog is its database, named without its login.
+    let uri = config
+        .uri()
+        .or_else(|| config.get("metadata"))
+        .map(bare_uri)
+        .unwrap_or_default();
     let producer = producer();
     dataset.facets.insert(
         "symlinks".to_string(),
@@ -425,7 +441,7 @@ fn catalog_table(
     let mut catalog = json!({
         "_producer": producer,
         "_schemaURL": CATALOG_SCHEMA,
-        "framework": "iceberg",
+        "framework": framework,
         "type": config.kind(),
         "name": name,
         "metadataUri": uri,

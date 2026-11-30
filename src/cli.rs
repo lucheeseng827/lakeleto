@@ -822,8 +822,12 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             let schema = engine.schema(&ctx, &source)?;
             let info = render::SourceInfo {
                 path: source.display(),
-                // With `--remote-url` the server detects the format, so there is none here.
-                format: (!source.is_unresolved()).then(|| source.format.to_string()),
+                // With `--remote-url` the server detects the format, so there is none here. A
+                // catalog's table is in the format its read reports (`ducklake`, `iceberg`).
+                format: (!source.is_unresolved()).then(|| match source.is_catalog() {
+                    true => schema.format.clone(),
+                    false => source.format.to_string(),
+                }),
                 engine: engine.name().to_string(),
                 // Only a source resolved here is sized here. With `--remote-url` the path is a
                 // reference for the server, and a local directory that happens to share its name
@@ -2302,9 +2306,14 @@ fn catalog_ls(
             ),
             (
                 "uri",
+                // A DuckLake's is its database, shown without its password.
                 configs
                     .iter()
-                    .map(|c| c.uri().unwrap_or_default().to_string())
+                    .map(|c| match (c.uri(), c.get("metadata")) {
+                        (Some(uri), _) => uri.to_string(),
+                        (None, Some(db)) => crate::source::redact_uri_password(db).into_owned(),
+                        (None, None) => String::new(),
+                    })
                     .collect(),
             ),
         ]

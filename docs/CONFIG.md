@@ -144,7 +144,7 @@ extension → magic bytes**. Override with `--format` / `?format=` (accepts
 | Directory of `.parquet` files | a dir with `.parquet` files (recursive; `foo.parquet/part-*` splits and Hive `key=value` partition subdirs); `_`/`.` sidecars skipped, columns unioned, partition keys become columns | local (default) |
 | Iceberg table | a directory containing a `metadata/` subdir | `--features iceberg` |
 | `s3://` / `gs://` / `az://` URI | scheme (see below); classified by the key's extension (needs explicit `--format` if the name has no known extension) | `--features object-store` |
-| `catalog://<catalog>/<namespace>/<table>` | scheme; a table an Iceberg REST catalog serves (see [Catalogs](#catalogs-catalogstoml)) | `--features catalog` |
+| `catalog://<catalog>/<namespace>/<table>` | scheme; a table an Iceberg REST catalog or a DuckLake serves (see [Catalogs](#catalogs-catalogstoml)) | `--features catalog` (a DuckLake also `sqlite` or `postgres`) |
 | Compressed text: `.csv.gz`, `.ndjson.zst`, `.tsv.bz2`, `.json.xz` | the last extension is the codec (`gz`, `zst`, `bz2`, `xz`), the one before it the format | local (default), as the format it holds: gzip in every build, zstd, bzip2 and xz with `--features compression`; a codec the build lacks is refused, naming the feature. Decompressed as it is read, from an object store as it streams; a JSON records member is read from the start each time. Each read stops at `--max-decompressed`. `sql` too, a pass at a time through the same reader and under the same limit. |
 
 ### JSON layouts
@@ -240,8 +240,11 @@ filesystem error. Object-store credentials come only from the environment (see
 With `--features catalog`, a table in an Iceberg REST catalog is named by a `catalog://` reference
 wherever a path goes: the CLI, `?path=`, `/v1/list?dir=`, `--table name=…` and a workspace's saved
 connections. Polaris, Lakekeeper, Nessie and Unity Catalog serve the protocol, and Lakeleto is
-tested against Polaris and Lakekeeper, with the credentials each vends. Glue and S3 Tables serve
-it behind AWS request signing, which this release does not do yet.
+tested against all four (`ops/catalog-interop/`): Polaris, Lakekeeper and Nessie with the
+credentials each vends, and Unity Catalog over files on the same machine. Glue and S3 Tables serve
+it behind AWS request signing ([below](#aws-glue-and-s3-tables-sigv4)). A
+[DuckLake](#ducklake-catalogs), whose catalog is a SQLite or Postgres database, is named the same
+way.
 
 ```text
 catalog://<catalog>/<level>/…/<level>/<table>
@@ -279,7 +282,7 @@ s3.path-style-access = true
 
 | Key | Meaning |
 |---|---|
-| `type` | `rest`, the default and the only type this release reads |
+| `type` | `rest`, the default, or `ducklake` ([DuckLake catalogs](#ducklake-catalogs), which take their own keys) |
 | `uri` | The catalog's base URI. Over `https`, or over plain `http` only to this machine (`localhost`, `127.0.0.1`, `::1`): a catalog sends logins and storage credentials. |
 | `warehouse` | Sent to `GET /v1/config`, which answers with the catalog's defaults and route prefix |
 | `credential` | `<client-id>:<client-secret>` (or just the secret) for OAuth2 client credentials |
@@ -288,7 +291,7 @@ s3.path-style-access = true
 | `rest.signing-region` | The AWS region requests are signed for. Required with `rest.sigv4-enabled`, unless `client.region` is set |
 | `rest.signing-name` | The service requests are signed for: `glue`, `s3tables`, or `execute-api` (the default, as pyiceberg's) |
 | `rest.signing-identity` | `call` (the default) or `machine`: whether this machine's AWS credentials sign for a call that carries no AWS identity of its own. With `call`, such a call is refused. |
-| `rest.sigv4-trusted-endpoint` | `true` to sign for a `uri` that is not under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, such as a gateway or a test catalog. Without it, such a `uri` is refused at load. |
+| `rest.sigv4-trusted-endpoint` | `true` to sign for a `uri` that is not AWS's endpoint for the signing name and region (`<signing-name>.<region>.amazonaws.com` and its `amazonaws.com.cn`, `api.aws` and `-fips` forms), such as a VPC endpoint, a gateway or a test catalog. Without it, such a `uri` is refused at load. |
 | `client.access-key-id`, `client.secret-access-key`, `client.session-token` | AWS keys to sign with, pyiceberg's names. Without them, the call's own AWS identity signs. They sign; they do not read the table's files (that is `s3.*`). |
 | `oauth2-server-uri` | The token endpoint for `credential`. Set it: without it the login goes to the catalog's own `/v1/oauth/tokens`, which the REST spec deprecates, and Lakeleto warns. |
 | `scope` | The OAuth2 scope (default `catalog`) |
@@ -323,6 +326,14 @@ The first of these that applies:
 
 `lakeleto info` and `/v1/info` say which one a read used (`vended`, `catalog` or `ambient`), and
 the `/v1/schema` response carries it as `credentials`.
+
+**An `s3://` read never signs as the host's role by accident.** A read whose options read no
+environment (as an embedding service's per-call identity can) and name no credential source of
+their own is refused, rather than signed with the role from the host's instance metadata. So is
+one that names part of a source (half of web identity, a session token alone), whether or not it
+reads the environment. To read a public bucket unsigned, set `aws_skip_signature = true`. Reads
+with this machine's own variables, as the CLI and `serve` make them, are unchanged. GCS and Azure
+reads are not held to this yet.
 
 ### AWS Glue and S3 Tables (SigV4)
 
@@ -368,15 +379,18 @@ rest.signing-identity = "machine"   # or the catalog's own client.access-key-id 
      `aws configure export-credentials --format env` prints the variables for one.
 - **Refused before anything is sent:**
   - **an identity for another cloud,** which is never replaced by this machine's;
-  - **an identity that names no credential of its own and does not read this machine's
-    environment,** such as an empty one, one with only a region, a session token with no keys, or
-    half of web identity or of Pod Identity. AWS's SDK would sign it as the host's role from
-    instance metadata, and this is refused even with `rest.signing-identity = "machine"`;
+  - **an identity that names part of a source:** half of web identity (a token file or a role,
+    not both), half of Pod Identity, or a session token with no keys. It is refused whether or not
+    it reads this machine's environment, and even with `rest.signing-identity = "machine"`: the
+    environment could complete it as another principal, and AWS's SDK would sign what is left
+    incomplete as the host's role. A tenant's role on a host's projected token names both;
+  - **an identity that names no credential and does not read this machine's environment,** such as
+    an empty one or one with only a region, which AWS's SDK would sign as the host's role from
+    instance metadata. Refused even with `rest.signing-identity = "machine"`;
   - **a call this machine would sign for, without `rest.signing-identity = "machine"`:** one with
-    no identity, or one whose identity reads this machine's environment and names nothing of its
-    own (or only part of a source, which the environment may complete). Under `serve` that keeps
-    a remote caller from borrowing the server's role. With the setting, such a call signs as
-    whatever this machine's chain finds, the host's role included.
+    no identity, or one whose identity reads this machine's environment and names nothing of a
+    source. Under `serve` that keeps a remote caller from borrowing the server's role. With the
+    setting, such a call signs as whatever this machine's chain finds, the host's role included.
 - **An identity's own source is the one that signs.** When it names one, this machine's
   `AWS_ACCESS_KEY_ID`, session token and web identity settings are left out, so they cannot
   outrank the role it names.
@@ -385,13 +399,15 @@ rest.signing-identity = "machine"   # or the catalog's own client.access-key-id 
   would be sent to the first caller's account.
 - **Only this configuration turns signing on.** A catalog's `GET /v1/config` cannot, and signing
   replaces `token`, `credential` and `header.authorization`, so setting one with it is refused.
-- **Signed requests go to AWS, or to an endpoint you trust.** A signature, and the session token
-  of temporary credentials (`X-Amz-Security-Token`), go to whatever `uri` names. So `uri` must be
-  `https` to a host under `amazonaws.com`, `amazonaws.com.cn` or `api.aws`, or the catalog sets
-  `rest.sigv4-trusted-endpoint = "true"`, in which case `uri` must still be `https`, or `http` to
-  this machine, as for any login. Endpoints customers run, such as API Gateway's, are under those
-  domains too: the rule keeps a signature from going to a mistyped or non-AWS `uri`, not from
-  every host under them.
+- **Signed requests go to AWS's endpoint, or to one you trust.** A signature, and the session
+  token of temporary credentials (`X-Amz-Security-Token`), go to whatever `uri` names. So `uri`
+  must be `https` to AWS's endpoint for the signing name in the signing region:
+  `<signing-name>.<region>.amazonaws.com` (`glue.us-east-1.amazonaws.com`,
+  `s3tables.us-east-1.amazonaws.com`), its `-fips`, `amazonaws.com.cn` and `api.aws` forms, or
+  `<api-id>.execute-api.<region>.amazonaws.com` for API Gateway. A bucket's host, another
+  region's endpoint or another service's is refused, though it is under `amazonaws.com`.
+  Anything else needs `rest.sigv4-trusted-endpoint = "true"`, and `uri` must still be `https`, or
+  `http` to this machine, as for any login.
 - **The table's files** are read as above: credentials the catalog vends, the catalog's `s3.*`
   keys, then this machine's. They are read in `s3.region` or `client.region`, else in
   `rest.signing-region`. Vended credentials are renewed as the call that loaded the table.
@@ -410,6 +426,57 @@ rest.signing-identity = "machine"   # or the catalog's own client.access-key-id 
 - a table whose catalog signs requests itself (`s3.remote-signing-enabled`) instead of vending
   credentials.
 
+### DuckLake catalogs
+
+*Added after 0.5.0.* A [DuckLake](https://ducklake.select) keeps its catalog (schemas, tables,
+columns, data files, deleted rows and every snapshot) as rows in a SQL database, and its data as
+Parquet files. With `--features catalog` and `sqlite` or `postgres`, Lakeleto reads one, read
+only, wherever a `catalog://` reference goes: `catalog://<name>/<schema>/<table>`.
+
+```toml
+[catalog.lake]
+type = "ducklake"
+metadata = "sqlite:///srv/lake/metadata.sqlite"   # or postgres://reader@db.example.com/lake
+data-path = "s3://bucket/lake/"                     # where the data is, if the catalog says it relative
+s3.region = "eu-west-1"
+```
+
+| Key | Meaning |
+|---|---|
+| `metadata` | The catalog's database: `sqlite:///absolute/path` or `postgres://user[:password]@host/database`. It is opened read only (a Postgres session with `default_transaction_read_only`). A URL that carries a password is a secret: Lakeleto never prints it, and warns when `catalogs.toml` holds it and others can read the file. Set it with `LAKELETO_CATALOG__<NAME>__METADATA` to keep it out of the file. |
+| `data-path` | Where the lake's data is, an absolute path or an object-store URI. Needed when the catalog records its data path relative (`DATA_PATH 'data/'`), which DuckDB resolves against the directory it runs in; it replaces the recorded one when set. |
+| `metadata-schema` | The Postgres schema the catalog's tables are in, when not the connection's default (DuckDB's `METADATA_SCHEMA`). |
+| `s3.*`, `gcs.*`, `adls.*`, `storage-fallback` | Storage keys and settings for data in an object store, as for a REST catalog that vends none: the catalog's keys, else this machine's credentials unless `storage-fallback = "none"`. |
+
+- **A schema is a namespace, one level deep.** `catalog://lake/` lists the schemas, and
+  `catalog://lake/main/` the tables in `main`. Listings, `schema` and `info` name the format
+  `ducklake`, and `--format ducklake` (like `iceberg`) agrees with any catalog reference.
+- **A table is read at one snapshot, its newest.** Every row read from the catalog is the one
+  visible at that snapshot, so what DuckDB commits meanwhile does not mix into the answer.
+  `lakeleto diff catalog://lake/main/orders@12 catalog://lake/main/orders` compares two snapshots
+  by the catalog alone, reading no data file: an `@<snapshot>` is its id, or an RFC 3339 instant
+  for the newest snapshot at or before it.
+- **Columns are matched to data files by id**, which DuckDB writes into each file and a rename
+  keeps, so a renamed column reads in files written before the rename. A column added with a
+  default reads as that default in rows written before it.
+- **Deleted rows are dropped,** whether a delete file holds them or the catalog keeps them itself.
+- **Rows the catalog keeps itself** (DuckDB inlines a small insert into the database rather than
+  writing a file) are read with the rest, up to a million a table: past that, flush them to Parquet
+  with `CALL ducklake_flush_inlined_data(…)`.
+- **Checked against DuckDB:** the tests read a lake DuckDB wrote (`tests/data/ducklake_lake.py`)
+  and compare each answer with DuckDB's own, with its catalog in SQLite, and in Postgres when
+  `LAKELETO_TEST_DUCKLAKE_PG` names one (see `tests/ducklake.rs`).
+
+**Refused rather than read wrongly:**
+- a catalog in another DuckLake format version than 1.1, or an encrypted lake;
+- a data or delete file that is not Parquet, or a data file added from outside the lake, whose
+  columns are mapped by name;
+- a nested column (`STRUCT`, `LIST`, `MAP`), or a type with no Arrow equivalent here (`INTERVAL`,
+  `HUGEINT`, `VARIANT`, geometry);
+- a file DuckDB merged from several snapshots' files, at a snapshot older than the newest it
+  holds: which of its rows that snapshot saw is written in the file row by row, and not read;
+- a file path that leaves the lake's data path.
+
 ## Feature flags
 
 `Cargo.toml` `[features]`. `default = []` — the pure-Rust local reader (Parquet, CSV/TSV, JSON
@@ -420,7 +487,7 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 | *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
 | `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg, Delta and Parquet directories through the local reader, loaded into memory for the query. |
 | `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), schema evolution, statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
-| `catalog` | Iceberg REST catalogs (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. |
+| `catalog` | Iceberg REST catalogs and DuckLakes (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. A DuckLake's catalog database needs `sqlite` or `postgres` too, as the release binaries have. |
 | `object-store` | BYO-credential `s3://`/`gs://`/`az://` reads (object_store + url + futures + tokio) | Every read op over a remote URI with *your own* env credentials, zero hosted compute. Ranged Parquet reads (footer + touched row groups); JSON and CSV streamed, a request per read, and a located JSON records member by its range. With `iceberg`, a table in a store is read in place: the current snapshot's metadata and manifests are fetched, and its data files are read by ranged requests. Nothing is copied to disk. |
 | `serve` | `lakeleto serve` / `lakeleto open` (axum + rust-embed + tokio) | The HTTP/JSON `/v1/*` API and the embedded SPA (bundled via rust-embed — air-gapped). Add `sql` too for a working `POST /v1/query`. |
 | `remote` | `RemoteEngine` → the over-HTTP seam (reqwest) | `--engine remote` / `--remote-url`; a client for another `lakeleto serve` (optional). Also enables `--workspace-remote` sync in `serve`. |
@@ -652,7 +719,7 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/healthz` | Liveness (`ok`); always open, even with a token. |
 | `GET` | `/v1/engines` | The protocol version, what each engine does, the server's limits, and the endpoints it answers (see [below](#the-protocol-version-and-v1engines)). |
 | `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count. |
-| `GET` | `/v1/info?path=&format=` | Format, engine, size, rows, columns. |
+| `GET` | `/v1/info?path=&format=` | Format (`ducklake` for a DuckLake table), engine, size, rows, columns. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
 | `GET` | `/v1/profile?path=&scan=&format=&distributions=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution; `distributions=false` leaves them out). |
 | `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |

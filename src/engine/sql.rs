@@ -1805,7 +1805,11 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("GCS"), "{err}");
 
-            let ctx = RequestContext::detached().with_store_options(StoreOptions::empty());
+            // Credential-free, and saying so: an S3 read under options that name nothing is
+            // refused rather than signed as the host's role.
+            let ctx = RequestContext::detached().with_store_options(
+                StoreOptions::empty().with_config("aws_skip_signature", "true"),
+            );
             let session = SessionContext::new();
             engine
                 .register_remote_store(&ctx, &session, "s3://bucket/t.parquet")
@@ -1837,8 +1841,11 @@ mod tests {
             // ever signed with the wrong identity.
             assert!(session.runtime_env().object_store(bucket()).is_err());
 
-            // ...and the same engine serves the same URL once the call brings an identity.
-            let ctx = RequestContext::detached().with_store_options(StoreOptions::empty());
+            // ...and the same engine serves the same URL once the call brings an identity (here
+            // one that signs nothing, for a public bucket).
+            let ctx = RequestContext::detached().with_store_options(
+                StoreOptions::empty().with_config("aws_skip_signature", "true"),
+            );
             engine
                 .register_remote_store(&ctx, &session, "s3://bucket/t.parquet")
                 .unwrap();
