@@ -34,9 +34,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pandas and scipy on 28 files from 22 popular UCI datasets — rows, columns, non-null counts and
   numeric sums.
   - **Tables in ZIP archives** (`--features zip`, in the release binaries): `data.zip/iris.data`,
-    through a ZIP inside one, or `data.zip` alone for its one table. Read as it inflates, under
-    `--max-decompressed` and checked against its checksum, nothing extracted to disk. The browser
-    lists an archive as a folder; `--root` confines the archive.
+    through ZIPs inside one (four deep at most; a deeper one is refused before it is inflated, and
+    one opened is kept inflated for the next read when it fits in 256 MiB), or `data.zip` alone for its one
+    table. Read as it inflates, under `--max-decompressed` and checked against its checksum,
+    nothing extracted to disk. The browser lists an archive as a folder; `--root` confines the
+    archive.
   - **Plain-text tables** (`.data`, `.test`, `.txt`, `.dat`, format `text`): the separator (runs of
     spaces among them), a header or none (`column_1`…), lines before the table, spaces after each
     separator and `?` as missing, sniffed from the first 64 KiB. A row whose every field is empty or
@@ -47,7 +49,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Weka ARFF** (`.arff`): typed by its header; dense and sparse rows.
   - **Spreadsheets** (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`; `--features excel`, in the release
     binaries): the first sheet with cells, its header the widest row of text above the data, each
-    column typed by its cells.
+    column typed by its cells. Held to 512 MiB stored and inflated, a member that inflates past
+    the size it declares refused. A file is parsed once a version, not for each window of rows,
+    and kept when it fits in 256 MiB of parsed sheets.
   - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`
     (`` `;`-separated, with a header ``, `sheet `Data`, header in row 2`), and `/v1/schema` and the
     UI carry it as `read_as`.

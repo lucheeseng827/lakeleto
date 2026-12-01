@@ -3,16 +3,18 @@
 //!
 //! A workbook is read from its first sheet that holds cells, and which sheet that was is said
 //! ([`FileSchema::read_as`]), with the workbook's other sheets.
-//! - **The header** is the last of the rows of text the sheet starts with, so a title above the
-//!   names (or a second row of names, as `default of credit card clients.xls` has) is skipped. A
-//!   sheet that starts with numbers has no header, and its columns are `column_1`….
+//! - **The header** is the widest of the rows of text above the sheet's typed rows, so a title
+//!   above the names (or a first, narrower row of names, as `default of credit card clients.xls`
+//!   has) is skipped, and a row of text below them is data. Text running past ten rows, or making
+//!   up the sheet, has its first row as the header. A sheet that starts with numbers has no
+//!   header, and its columns are `column_1`….
 //! - **A column's type** is its cells': whole numbers are `Int64`, other numbers `Float64`, dates
 //!   `Timestamp`, booleans `Boolean`, and a column that mixes kinds is text, each cell as written.
 //!   An error cell (`#N/A`) and an empty one are null. Empty rows are skipped.
 //!
 //! A workbook is read whole into memory, so it is held to [`MAX_BYTES`] as stored, and a zipped
-//! workbook (all but `.xls`) to the same inflated, by the sizes its directory declares, before
-//! `calamine` opens it.
+//! workbook (all but `.xls`) to the same inflated: by the sizes its directory declares, before
+//! `calamine` opens it, which the `zip` crate holds each member to as it inflates.
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -46,7 +48,7 @@ impl FormatReader for Excel {
     }
 
     fn schema(&self, input: Input<'_>, _opts: &ReadOptions<'_>) -> Result<FileSchema> {
-        let sheet = imp::Sheet::read(input)?;
+        let sheet = imp::Sheet::cached(input)?;
         Ok(FileSchema {
             schema: sheet.schema(),
             records_path: None,
@@ -61,7 +63,7 @@ impl FormatReader for Excel {
         opts: &ReadOptions<'_>,
         row_limit: Option<usize>,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let sheet = imp::Sheet::read(input)?;
+        let sheet = imp::Sheet::cached(input)?;
         let schema = sheet.schema();
         let mut out = Vec::new();
         let mut rows = 0usize;
@@ -86,7 +88,7 @@ fn pass(
     _schema: &SchemaRef,
     each: &mut dyn FnMut(RecordBatch) -> bool,
 ) -> Result<Pass> {
-    imp::Sheet::read(input)?.batches(opts.batch_size, each)?;
+    imp::Sheet::cached(input)?.batches(opts.batch_size, each)?;
     Ok(Pass::Done)
 }
 
@@ -99,7 +101,7 @@ mod imp {
     pub(super) struct Sheet;
 
     impl Sheet {
-        pub(super) fn read(input: Input<'_>) -> Result<Sheet> {
+        pub(super) fn cached(input: Input<'_>) -> Result<Sheet> {
             let what = match input {
                 Input::File(path) => path.display().to_string(),
                 Input::Bytes(_) => "this workbook".to_string(),
@@ -142,10 +144,23 @@ mod imp {
     };
     use arrow_array::ArrayRef;
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use calamine::{Data, Reader};
+    use calamine::{Data, Range, Reader};
 
     use super::*;
     use crate::error::EngineError;
+    use crate::format::{Version, Weighed};
+
+    /// The most bytes of parsed sheets kept between reads: a workbook is parsed once a version,
+    /// not for every window of rows the grid asks for, schema, count or SQL pass.
+    const SHEET_BUDGET: usize = 256 * 1024 * 1024;
+
+    static SHEETS: Weighed<Version, Sheet> = Weighed::new(SHEET_BUDGET);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Workbooks parsed on this thread, for the tests that a version is parsed once.
+        static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// Most rows of text above a sheet's typed rows taken as a title and its header: a longer run
     /// is data under the first row's names.
@@ -154,7 +169,7 @@ mod imp {
     /// Most other sheets named in what was read.
     const LISTED: usize = 8;
 
-    /// A non-empty row's number, 1-based, and its cells.
+    /// A non-empty row's place in the range, 0-based, and its cells.
     type Row<'a> = (usize, &'a [Data]);
 
     /// A column's type, from its cells.
@@ -167,7 +182,7 @@ mod imp {
         Text,
     }
 
-    /// One sheet's cells, as a table.
+    /// One sheet's cells, as a table: calamine's range itself, read from where the data starts.
     pub(super) struct Sheet {
         name: String,
         others: Vec<String>,
@@ -175,19 +190,59 @@ mod imp {
         header_row: Option<usize>,
         names: Vec<String>,
         kinds: Vec<Kind>,
-        rows: Vec<Vec<Data>>,
+        range: Range<Data>,
+        /// The range's row the data starts at: its non-empty rows from here on.
+        first: usize,
     }
 
     impl Sheet {
+        /// The first sheet of the workbook `input` that holds cells, as a table: parsed once a
+        /// version of the file, and kept within [`SHEET_BUDGET`] when it fits. Requests that
+        /// miss together wait for one parse. Bytes have no version and are parsed each time.
+        pub(super) fn cached(input: Input<'_>) -> Result<Arc<Sheet>> {
+            let Some(version) = Version::of(input) else {
+                return Ok(Arc::new(Sheet::read(input)?));
+            };
+            SHEETS.get_or_load(&version, || {
+                let sheet = Sheet::read(input)?;
+                // A file replaced while it was read is not kept under the version it had before:
+                // that version would come back only with the file restored as it was, and the
+                // sheet read would be another's. An object's reads are pinned to its version.
+                let unmoved = Version::of(input).as_ref() == Some(&version);
+                let weight = unmoved.then(|| sheet.weight());
+                Ok((sheet, weight))
+            })
+        }
+
+        /// The bytes the sheet holds, about: its cells and their text.
+        fn weight(&self) -> usize {
+            let (height, width) = self.range.get_size();
+            let text: usize = self
+                .range
+                .used_cells()
+                .map(|(_, _, cell)| match cell {
+                    Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.capacity(),
+                    _ => 0,
+                })
+                .sum();
+            // Saturating: a sheet that weighs more than a `usize` holds is too heavy to keep.
+            height
+                .saturating_mul(width)
+                .saturating_mul(std::mem::size_of::<Data>())
+                .saturating_add(text)
+        }
+
         /// The first sheet of the workbook `input` that holds cells, as a table.
         pub(super) fn read(input: Input<'_>) -> Result<Sheet> {
+            #[cfg(test)]
+            PARSED.with(|n| n.set(n.get() + 1));
             let shown = match input {
                 Input::File(path) => path.display().to_string(),
                 Input::Bytes(_) => "the workbook".to_string(),
                 Input::Object(object) => object.uri().to_string(),
             };
             let bytes = load(input, &shown)?;
-            check_inflated(&bytes, &shown)?;
+            check_inflated(&bytes, &shown, MAX_BYTES)?;
             let mut book = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
                 .map_err(|e| bad(&shown, e))?;
             let names = book.sheet_names();
@@ -205,7 +260,7 @@ mod imp {
                 });
             };
             let others = names.into_iter().filter(|n| *n != name).collect();
-            Ok(table(name, others, range.rows()))
+            Ok(table(name, others, range))
         }
 
         pub(super) fn schema(&self) -> SchemaRef {
@@ -263,7 +318,16 @@ mod imp {
             each: &mut dyn FnMut(RecordBatch) -> bool,
         ) -> Result<()> {
             let schema = self.schema();
-            for chunk in self.rows.chunks(size.max(1)) {
+            let mut rows = self
+                .range
+                .rows()
+                .skip(self.first)
+                .filter(|row| !is_empty(row));
+            loop {
+                let chunk: Vec<&[Data]> = rows.by_ref().take(size.max(1)).collect();
+                if chunk.is_empty() {
+                    break;
+                }
                 let columns: Vec<ArrayRef> = self
                     .kinds
                     .iter()
@@ -314,10 +378,13 @@ mod imp {
         Ok(out)
     }
 
-    /// A zipped workbook (`.xlsx`, `.xlsb`, `.ods`) whose members declare more than
-    /// [`MAX_BYTES`] inflated is refused before `calamine` inflates them, which it does with no
-    /// limit of its own. A workbook that is not a ZIP (`.xls`) is its stored bytes.
-    fn check_inflated(bytes: &[u8], shown: &str) -> Result<()> {
+    /// A zipped workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) whose members declare more than
+    /// `cap` bytes inflated is refused before `calamine`, which has no limit of its own, inflates
+    /// any. The declaration is what holds the bytes: the `zip` crate `calamine` reads members
+    /// through refuses a member that inflates past the size it declares, so the declared total
+    /// bounds the inflated one (`a_workbook_that_understates_its_size_is_refused`). A workbook that
+    /// is not a ZIP (`.xls`) is its stored bytes, held to [`MAX_BYTES`] by [`load`].
+    fn check_inflated(bytes: &[u8], shown: &str, cap: u64) -> Result<()> {
         let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
             return Ok(());
         };
@@ -327,10 +394,10 @@ mod imp {
                 total = total.saturating_add(file.size());
             }
         }
-        if total > MAX_BYTES {
+        if total > cap {
             return Err(EngineError::TooLarge(format!(
-                "{shown} inflates to {total} bytes, more than {MAX_BYTES}, the most Lakeleto \
-                 reads a workbook to"
+                "{shown} inflates to {total} bytes, more than {cap}, the most Lakeleto reads a \
+                 workbook to"
             )));
         }
         Ok(())
@@ -358,16 +425,28 @@ mod imp {
             })
     }
 
-    /// A sheet's rows as a table — see the module docs.
-    fn table<'a>(
-        name: String,
-        others: Vec<String>,
-        rows: impl Iterator<Item = &'a [Data]>,
-    ) -> Sheet {
-        let rows: Vec<(usize, &[Data])> = rows
+    /// A sheet's range as a table — see the module docs.
+    fn table(name: String, others: Vec<String>, range: Range<Data>) -> Sheet {
+        let (header_row, first, names, kinds) = layout(&range);
+        Sheet {
+            name,
+            others,
+            header_row,
+            names,
+            kinds,
+            range,
+            first,
+        }
+    }
+
+    /// Where a range's header is (its row, 1-based), the range row its data starts at, and its
+    /// columns' names and kinds.
+    fn layout(range: &Range<Data>) -> (Option<usize>, usize, Vec<String>, Vec<Kind>) {
+        // Each non-empty row, by its 0-based place in the range.
+        let rows: Vec<(usize, &[Data])> = range
+            .rows()
             .enumerate()
             .filter(|(_, r)| !is_empty(r))
-            .map(|(i, r)| (i + 1, r))
             .collect();
         let leading = rows.iter().take_while(|(_, r)| is_text(r)).count();
         let (header, data): (Option<Row<'_>>, &[Row<'_>]) = match leading {
@@ -416,14 +495,12 @@ mod imp {
         let kinds = (0..width)
             .map(|j| kind(data.iter().filter_map(|(_, r)| r.get(j))))
             .collect();
-        Sheet {
-            name,
-            others,
-            header_row: header.map(|(i, _)| i),
+        (
+            header.map(|(i, _)| i + 1),
+            header.map_or(0, |(i, _)| i + 1),
             names,
             kinds,
-            rows: data.iter().map(|(_, r)| r.to_vec()).collect(),
-        }
+        )
     }
 
     /// Column names from `header`'s cells: an empty one is `column_<n>`, a repeated one gets
@@ -589,11 +666,15 @@ mod imp {
         }
 
         fn sheet(rows: Vec<Vec<Data>>) -> Sheet {
-            table(
-                "Data".into(),
-                vec!["Notes".into()],
-                rows.iter().map(Vec::as_slice),
-            )
+            let height = rows.len().max(1) as u32;
+            let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32;
+            let mut range = Range::new((0, 0), (height - 1, width - 1));
+            for (i, row) in rows.into_iter().enumerate() {
+                for (j, cell) in row.into_iter().enumerate() {
+                    range.set_value((i as u32, j as u32), cell);
+                }
+            }
+            table("Data".into(), vec!["Notes".into()], range)
         }
 
         fn all(sheet: &Sheet) -> RecordBatch {
@@ -681,6 +762,156 @@ mod imp {
             let t = sheet(vec![vec![s("name"), s("city")], vec![s("ana"), s("porto")]]);
             assert_eq!(t.names, ["name", "city"]);
             assert_eq!(all(&t).num_rows(), 1);
+        }
+
+        /// A workbook of one sheet holding `body`'s cells, its parts `method`-compressed, each
+        /// declaring the size `declared` gives it (by its name and real size) in its local header
+        /// and in the central directory.
+        fn workbook(
+            body: &str,
+            method: zip::CompressionMethod,
+            declared: impl Fn(&str, u32) -> u32,
+        ) -> Vec<u8> {
+            use std::io::Write;
+            let sheet = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{body}</sheetData></worksheet>"
+            );
+            let parts: [(&str, &str); 5] = [
+                (
+                    "[Content_Types].xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ];
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, part) in parts {
+                zip.start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default().compression_method(method),
+                )
+                .unwrap();
+                zip.write_all(part.as_bytes()).unwrap();
+            }
+            let mut bytes = zip.finish().unwrap().into_inner();
+            // Each header's (size field, name length field, name start) by its signature.
+            let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+            let mut at = 0;
+            while at + 4 <= bytes.len() {
+                let fields = match &bytes[at..at + 4] {
+                    b"PK\x03\x04" => Some((at + 22, at + 26, at + 30)),
+                    b"PK\x01\x02" => Some((at + 24, at + 28, at + 46)),
+                    _ => None,
+                };
+                if let Some((size_at, len_at, name_at)) = fields {
+                    let name_len = u16_at(&bytes, len_at);
+                    let name =
+                        String::from_utf8(bytes[name_at..name_at + name_len].to_vec()).unwrap();
+                    let real = u32::from_le_bytes(bytes[size_at..size_at + 4].try_into().unwrap());
+                    let size = declared(&name, real);
+                    bytes[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+                }
+                at += 1;
+            }
+            bytes
+        }
+
+        /// The cells of `rows` rows of two numbers each, as a sheet's XML.
+        fn cells(rows: usize) -> String {
+            (1..=rows)
+                .map(|r| format!("<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><v>2.5</v></c></row>"))
+                .collect()
+        }
+
+        /// A workbook is held to the cap by its declared sizes, and its declared sizes hold: a
+        /// sheet that inflates past the size it declares is refused as it is read, through the
+        /// path `calamine` reads it by, stored or deflated. Were the `zip` crate ever to inflate past
+        /// a declared size, this would fail, and the declaration would no longer bound the bytes.
+        ///
+        /// Built as a `.xlsx`: `.xlsm`, `.xlsb` and `.ods` are ZIPs read through the same
+        /// `zip` crate, and `.xls`, which is not a ZIP, is held to the cap by its file size.
+        #[test]
+        fn a_workbook_that_understates_its_size_is_refused() {
+            for method in [
+                zip::CompressionMethod::Deflated,
+                zip::CompressionMethod::Stored,
+            ] {
+                let honest = workbook(&cells(200), method, |_, real| real);
+                let sheet = Sheet::read(Input::Bytes(&honest)).unwrap();
+                assert_eq!(sheet.names, ["column_1", "column_2"], "{method:?}");
+
+                // Declared over the cap: refused before a byte is inflated.
+                let err = check_inflated(&honest, "w.xlsx", 1000).unwrap_err();
+                assert!(matches!(err, EngineError::TooLarge(_)), "{method:?}: {err}");
+
+                // The sheet declared at 100 bytes, inflating to thousands: under the cap by its
+                // declaration, and refused by what it inflates to.
+                let understated = workbook(&cells(200), method, |name, real| {
+                    if name.ends_with("sheet1.xml") {
+                        100
+                    } else {
+                        real
+                    }
+                });
+                check_inflated(&understated, "w.xlsx", 2000).unwrap();
+                let err = Sheet::read(Input::Bytes(&understated))
+                    .err()
+                    .unwrap_or_else(|| panic!("{method:?}: an understated sheet was read"));
+                // The `zip` crate's own words (9.x: "File is larger than its declared uncompressed
+                // size"). Matched because a sheet cut at its declared size would also fail, as XML
+                // cut short, for the wrong reason; a release that rewords it fails here, to be read.
+                assert!(err.to_string().contains("declared"), "{method:?}: {err}");
+            }
+        }
+
+        /// A workbook is parsed once a version of the file: its schema, each window of its rows and
+        /// each SQL pass read the sheet parsed the first time, until the file changes. Bytes,
+        /// which have no version, are parsed each time.
+        #[test]
+        fn a_workbook_is_parsed_once_a_version() {
+            let parsed = || PARSED.with(std::cell::Cell::get);
+            let rows = |sheet: &Sheet| {
+                let mut n = 0;
+                sheet
+                    .batches(16, &mut |b| {
+                        n += b.num_rows();
+                        true
+                    })
+                    .unwrap();
+                n
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("w.xlsx");
+            let deflated = zip::CompressionMethod::Deflated;
+            std::fs::write(&path, workbook(&cells(50), deflated, |_, real| real)).unwrap();
+            let before = parsed();
+            let first = Sheet::cached(Input::File(&path)).unwrap();
+            let again = Sheet::cached(Input::File(&path)).unwrap();
+            assert!(Arc::ptr_eq(&first, &again));
+            assert_eq!(parsed() - before, 1);
+            assert_eq!(rows(&again), 50);
+
+            // A changed file is another version, parsed again.
+            std::fs::write(&path, workbook(&cells(60), deflated, |_, real| real)).unwrap();
+            let changed = Sheet::cached(Input::File(&path)).unwrap();
+            assert_eq!(parsed() - before, 2);
+            assert_eq!(rows(&changed), 60);
+
+            let bytes = workbook(&cells(5), deflated, |_, real| real);
+            Sheet::cached(Input::Bytes(&bytes)).unwrap();
+            Sheet::cached(Input::Bytes(&bytes)).unwrap();
+            assert_eq!(parsed() - before, 4);
         }
 
         /// The widest of the rows of text above the typed ones names the columns: a row of data

@@ -27,6 +27,12 @@ pub(crate) const EXTENSION: &str = "zip";
 #[cfg_attr(not(feature = "zip"), allow(dead_code))]
 pub(crate) const NESTED_MAX: u64 = 512 * 1024 * 1024;
 
+/// The most archives opened inside an archive, one in another: `bank.zip` in
+/// `bank+marketing.zip` is one. A ZIP nested deeper is refused before it is inflated, so a chain
+/// of thousands of tiny archives costs a few reads, not a stack or a heap.
+#[cfg_attr(not(feature = "zip"), allow(dead_code))]
+pub(crate) const MAX_NESTING: usize = 4;
+
 /// Whether `path`'s name says it is an archive.
 pub(crate) fn is_archive_name(path: &Path) -> bool {
     path.extension()
@@ -171,27 +177,61 @@ mod imp {
     use std::sync::Arc;
 
     use super::*;
-    use crate::format::RemoteObject;
+    use crate::format::{RemoteObject, Weighed};
 
     /// What a member's bytes are read through.
     const BUFFER: usize = 64 * 1024;
 
+    /// The most bytes of archives inside archives kept inflated between reads, so each request
+    /// on a member of one (a schema, a window of rows, a listing) does not inflate it again.
+    const NESTED_BUDGET: usize = 256 * 1024 * 1024;
+
+    /// Archives inside archives, inflated, by [`Holder::key`] and the member's place.
+    static NESTED: Weighed<String, Vec<u8>> = Weighed::new(NESTED_BUDGET);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Archives inside archives inflated on this thread, for the tests that one is inflated
+        /// once a version.
+        static INFLATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Most members listed by name in a message.
     const LISTED: usize = 12;
 
-    /// Where an archive's own bytes are: a file, or the inflated bytes of an archive inside one.
+    /// Where an archive's own bytes are: a file, or the inflated bytes of an archive inside one,
+    /// with the [`Holder::key`] they were inflated under.
     #[derive(Debug, Clone)]
     enum Holder {
         File(PathBuf),
-        Bytes(Arc<[u8]>),
+        Bytes(Arc<Vec<u8>>, Option<Arc<str>>),
     }
 
     impl Holder {
         fn open(&self) -> Result<Box<dyn ReadSeek + '_>> {
             Ok(match self {
                 Holder::File(path) => Box::new(File::open(path)?),
-                Holder::Bytes(bytes) => Box::new(Cursor::new(&bytes[..])),
+                Holder::Bytes(bytes, _) => Box::new(Cursor::new(bytes.as_slice())),
             })
+        }
+
+        /// What these bytes are, to keep what is inflated from them by: the file as of its
+        /// length and modification time, or the archive and member they were inflated from.
+        /// `None` when the file's version cannot be read, and then nothing is kept.
+        fn key(&self) -> Option<String> {
+            match self {
+                Holder::File(path) => {
+                    let meta = std::fs::metadata(path).ok()?;
+                    let modified = meta
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos();
+                    Some(format!("{}@{}:{modified}", path.display(), meta.len()))
+                }
+                Holder::Bytes(_, key) => key.as_deref().map(str::to_string),
+            }
         }
 
         /// The archive's members, as its central directory lists them.
@@ -295,6 +335,7 @@ mod imp {
             Holder::File(archive.to_path_buf()),
             &archive_name(archive),
             rest,
+            0,
         )?;
         Ok(chain)
     }
@@ -310,6 +351,7 @@ mod imp {
         let mut holder = Holder::File(archive.to_path_buf());
         let mut inner = shown.clone();
         let mut folder = rest.trim_end_matches('/').to_string();
+        let mut depth = 0;
         // Into each archive the folder is inside of.
         'outer: loop {
             let entries = holder.entries(&inner)?;
@@ -321,8 +363,9 @@ mod imp {
                     .find(|e| e.name == head && is_archive_name(Path::new(head)))
                 {
                     refuse_unreadable(&inner, entry)?;
-                    let bytes = inflate_whole(&holder, &inner, entry)?;
-                    holder = Holder::Bytes(bytes.into());
+                    refuse_deeper(&inner, entry, depth)?;
+                    holder = inflate_whole(&holder, &inner, entry)?;
+                    depth += 1;
                     inner = format!("{inner}/{head}");
                     folder = folder[cut..].trim_start_matches('/').to_string();
                     continue 'outer;
@@ -395,15 +438,21 @@ mod imp {
     }
 
     /// The archive holding the member `rest` names, its entry and its full path below `holder`;
-    /// an empty `rest`, or one naming an archive, is that archive's one table.
-    fn walk(holder: Holder, shown: &str, rest: &str) -> Result<(Holder, Entry, String)> {
+    /// an empty `rest`, or one naming an archive, is that archive's one table. `holder` is
+    /// `depth` archives inside the file.
+    fn walk(
+        holder: Holder,
+        shown: &str,
+        rest: &str,
+        depth: usize,
+    ) -> Result<(Holder, Entry, String)> {
         let entries = holder.entries(shown)?;
         if rest.is_empty() {
             let entry = pick(shown, &entries)?;
-            return into(holder, shown, entry, "");
+            return into(holder, shown, entry, "", depth);
         }
         if let Some(entry) = entries.iter().find(|e| e.name == rest) {
-            return into(holder, shown, entry.clone(), "");
+            return into(holder, shown, entry.clone(), "", depth);
         }
         // A member inside an archive inside this one: the longest name before the rest that is an
         // archive here.
@@ -414,7 +463,7 @@ mod imp {
                 .iter()
                 .find(|e| e.name == head && is_archive_name(Path::new(head)))
             {
-                return into(holder, shown, entry.clone(), tail);
+                return into(holder, shown, entry.clone(), tail, depth);
             }
             cut = at;
         }
@@ -424,19 +473,25 @@ mod imp {
         )))
     }
 
-    /// `entry` of `holder`: read as it is, or — an archive — looked inside for `rest`.
+    /// `entry` of `holder`, which is `depth` archives inside the file: read as it is, or — an
+    /// archive — looked inside for `rest`.
     fn into(
         holder: Holder,
         shown: &str,
         entry: Entry,
         rest: &str,
+        depth: usize,
     ) -> Result<(Holder, Entry, String)> {
         refuse_unreadable(shown, &entry)?;
         match kind(&entry.name) {
             Kind::Archive => {
-                let bytes = inflate_whole(&holder, shown, &entry)?;
+                refuse_deeper(shown, &entry, depth)?;
+                let opened = inflate_whole(&holder, shown, &entry)?;
+                // This walk's hold on the archive it came from ends here, before it goes down;
+                // what NESTED keeps of the levels it inflated stays within its budget.
+                drop(holder);
                 let inner = format!("{shown}/{}", entry.name);
-                let (holder, found, chain) = walk(Holder::Bytes(bytes.into()), &inner, rest)?;
+                let (holder, found, chain) = walk(opened, &inner, rest, depth + 1)?;
                 Ok((holder, found, format!("{}/{chain}", entry.name)))
             }
             Kind::Table(_) | Kind::Other if !rest.is_empty() => Err(not_found(format!(
@@ -549,6 +604,22 @@ mod imp {
         format!(": it holds {}{more}", shown.join(", "))
     }
 
+    /// An archive `entry` of one that is already `depth` archives inside the file, refused when
+    /// opening it would go past [`MAX_NESTING`].
+    fn refuse_deeper(shown: &str, entry: &Entry, depth: usize) -> Result<()> {
+        if depth < MAX_NESTING {
+            return Ok(());
+        }
+        Err(EngineError::UnsupportedFormat {
+            detail: format!(
+                "{shown}/{} is nested {} ZIPs deep: Lakeleto opens ZIPs inside ZIPs \
+                 {MAX_NESTING} deep at most; extract it first",
+                entry.name,
+                depth + 1
+            ),
+        })
+    }
+
     fn refuse_unreadable(shown: &str, entry: &Entry) -> Result<()> {
         if entry.encrypted {
             return Err(EngineError::UnsupportedFormat {
@@ -572,22 +643,42 @@ mod imp {
 
     /// An archive inside an archive, inflated whole to be opened: refused past [`NESTED_MAX`]
     /// (or `--max-decompressed`, when lower) by its declared size before a byte is inflated, and
-    /// by the bytes themselves should the declaration lie.
-    fn inflate_whole(holder: &Holder, shown: &str, entry: &Entry) -> Result<Vec<u8>> {
+    /// by the bytes themselves should the declaration lie. Inflated once a version of the file:
+    /// kept in [`NESTED`], when it fits its budget, for the next request on it, and requests that
+    /// miss together wait for one inflation.
+    fn inflate_whole(holder: &Holder, shown: &str, entry: &Entry) -> Result<Holder> {
         let cap = NESTED_MAX.min(crate::source::max_decompressed());
         let uri = format!("{shown}/{}", entry.name);
+        // Before the cache too: what it keeps is exactly the declared size (checked as it was
+        // inflated), so bytes kept under a cap since lowered are refused here.
         if entry.size > cap {
             return Err(EngineError::TooLarge(crate::format::codec::too_large(
                 &uri, cap,
             )));
         }
-        let member = Member::new(holder.clone(), entry.clone(), uri, cap);
-        let mut out = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
-        member
-            .open(None)?
-            .read_to_end(&mut out)
-            .map_err(|e| member.or_too_large(EngineError::Io(e)))?;
-        Ok(out)
+        let key = holder.key().map(|k| {
+            format!(
+                "{k}/{}@{}:{}:{:08x}",
+                entry.name, entry.start, entry.size, entry.crc
+            )
+        });
+        let inflate = || -> Result<(Vec<u8>, Option<usize>)> {
+            #[cfg(test)]
+            INFLATED.with(|n| n.set(n.get() + 1));
+            let member = Member::new(holder.clone(), entry.clone(), uri.clone(), cap);
+            let mut out = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
+            member
+                .open(None)?
+                .read_to_end(&mut out)
+                .map_err(|e| member.or_too_large(EngineError::Io(e)))?;
+            let weight = out.capacity();
+            Ok((out, Some(weight)))
+        };
+        let bytes = match &key {
+            Some(key) => NESTED.get_or_load(key, inflate)?,
+            None => Arc::new(inflate()?.0),
+        };
+        Ok(Holder::Bytes(bytes, key.map(Arc::from)))
     }
 
     /// One member of an archive, read as its inflated bytes — see the module docs.
@@ -620,7 +711,7 @@ mod imp {
         /// another, nor to the same name in a changed archive.
         pub(crate) fn open_in(archive: &Path, member: &str, cap: u64) -> Result<Member> {
             let shown = archive_name(archive);
-            let (holder, entry, _) = walk(Holder::File(archive.to_path_buf()), &shown, member)?;
+            let (holder, entry, _) = walk(Holder::File(archive.to_path_buf()), &shown, member, 0)?;
             let meta = std::fs::metadata(archive)?;
             let modified = meta
                 .modified()
@@ -649,7 +740,7 @@ mod imp {
                     file.seek(SeekFrom::Start(self.entry.start))?;
                     Box::new(file.take(self.entry.stored))
                 }
-                Holder::Bytes(bytes) => {
+                Holder::Bytes(bytes, _) => {
                     let start = usize::try_from(self.entry.start).unwrap_or(usize::MAX);
                     let end = start
                         .saturating_add(usize::try_from(self.entry.stored).unwrap_or(usize::MAX));
@@ -800,6 +891,99 @@ mod imp {
                 zip.write_all(bytes).unwrap();
             }
             zip.finish().unwrap().into_inner()
+        }
+
+        /// An archive with `n` archives one inside another before its table, `t.csv`.
+        fn nest(n: usize) -> Vec<u8> {
+            if n == 0 {
+                return zip_bytes(&[("t.csv", b"a,b\n1,2\n")]);
+            }
+            zip_bytes(&[(&format!("z{n}.zip"), &nest(n - 1))])
+        }
+
+        /// The path of `t.csv` in [`nest`]`(n)`.
+        fn nested_path(n: usize) -> String {
+            (1..=n)
+                .rev()
+                .map(|k| format!("z{k}.zip/"))
+                .chain(["t.csv".to_string()])
+                .collect()
+        }
+
+        /// ZIPs inside ZIPs are opened four deep and no deeper. A fifth is refused, by its path
+        /// or as the one table the archive leads to, and so is listing the folder it is.
+        #[test]
+        fn archives_are_opened_four_deep_and_no_deeper() {
+            let dir = tempfile::tempdir().unwrap();
+            let deepest = dir.path().join(format!("nest{MAX_NESTING}.zip"));
+            std::fs::write(&deepest, nest(MAX_NESTING)).unwrap();
+            let path = nested_path(MAX_NESTING);
+            let by_path = locate(&deepest.join(&path)).unwrap().unwrap();
+            assert_eq!(by_path, (deepest.clone(), path.clone()));
+            assert_eq!(locate(&deepest).unwrap().unwrap().1, path);
+            let member = Member::open_in(&deepest, &path, 1024).unwrap();
+            assert_eq!(read(&member), "a,b\n1,2\n");
+            let folder = path.trim_end_matches("/t.csv");
+            let listed = super::super::listing(&deepest.join(folder))
+                .unwrap()
+                .unwrap();
+            assert_eq!(listed.entries[0].name, "t.csv");
+
+            let deeper = dir.path().join(format!("nest{}.zip", MAX_NESTING + 1));
+            std::fs::write(&deeper, nest(MAX_NESTING + 1)).unwrap();
+            let path = nested_path(MAX_NESTING + 1);
+            for refused in [
+                locate(&deeper.join(&path)).map(|_| ()),
+                locate(&deeper).map(|_| ()),
+                Member::open_in(&deeper, &path, 1024).map(|_| ()),
+                super::super::listing(&deeper.join(path.trim_end_matches("/t.csv"))).map(|_| ()),
+            ] {
+                let err = refused.unwrap_err().to_string();
+                assert!(err.contains("nested 5 ZIPs deep"), "{err}");
+                assert!(err.contains("z1.zip"), "{err}");
+            }
+            // The folders above the fifth list as they did.
+            let above = path.trim_end_matches("/z1.zip/t.csv");
+            let listed = super::super::listing(&deeper.join(above)).unwrap().unwrap();
+            assert_eq!(listed.entries[0].name, "z1.zip");
+        }
+
+        /// An archive inside an archive is inflated once a version of the file. Opening a
+        /// member, finding the archive's one table and listing a folder in it again all use the
+        /// bytes inflated the first time, until the file changes.
+        #[test]
+        fn an_archive_inside_an_archive_is_inflated_once_a_version() {
+            let inflated = || INFLATED.with(std::cell::Cell::get);
+            let dir = tempfile::tempdir().unwrap();
+            let outer = dir.path().join("outer.zip");
+            std::fs::write(&outer, nest(2)).unwrap();
+            let path = nested_path(2);
+            let before = inflated();
+            assert_eq!(
+                read(&Member::open_in(&outer, &path, 1024).unwrap()),
+                "a,b\n1,2\n"
+            );
+            assert_eq!(inflated() - before, 2, "z2.zip, then z1.zip in it");
+            assert_eq!(
+                read(&Member::open_in(&outer, &path, 1024).unwrap()),
+                "a,b\n1,2\n"
+            );
+            assert_eq!(locate(&outer).unwrap().unwrap().1, path);
+            let listed = super::super::listing(&outer.join("z2.zip/z1.zip"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(listed.entries[0].name, "t.csv");
+            assert_eq!(inflated() - before, 2, "nothing inflated again");
+
+            // Another version of the file is inflated afresh, and read as it now is.
+            let changed = zip_bytes(&[(
+                "z2.zip",
+                &zip_bytes(&[("z1.zip", &zip_bytes(&[("t.csv", b"a,b\n3,4\n5,6\n")]))]),
+            )]);
+            std::fs::write(&outer, changed).unwrap();
+            let member = Member::open_in(&outer, &path, 1024).unwrap();
+            assert_eq!(read(&member), "a,b\n3,4\n5,6\n");
+            assert_eq!(inflated() - before, 4);
         }
 
         fn read(member: &Member) -> String {
