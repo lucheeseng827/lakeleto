@@ -447,3 +447,117 @@ mod sql {
         assert_eq!(count(&late), 1);
     }
 }
+
+/// An `.xlsx` of a header row and `rows` rows: `id`, and `name` with `tag` in it.
+#[cfg(feature = "excel")]
+fn workbook(rows: usize, tag: &str) -> Vec<u8> {
+    use std::io::Write;
+    let cell =
+        |r: usize, text: &str| format!(r#"<c r="B{r}" t="inlineStr"><is><t>{text}</t></is></c>"#);
+    let mut body = format!(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c>{}</row>"#,
+        cell(1, "name")
+    );
+    for i in 0..rows {
+        let r = i + 2;
+        body += &format!(
+            r#"<row r="{r}"><c r="A{r}"><v>{i}</v></c>{}</row>"#,
+            cell(r, &format!("{tag}{i}"))
+        );
+    }
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{body}</sheetData></worksheet>"#
+    );
+    let parts = [
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.as_str()),
+    ];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, part) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(part.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A workbook in an object store is fetched and parsed once a version, as a file is: each read
+/// after the first is a `HEAD` for its version and a `GET` of its first byte, not another
+/// download. Changed, it is fetched again; its `GET`s refused, it isn't read from what was kept.
+#[cfg(feature = "excel")]
+#[test]
+fn a_workbook_object_is_fetched_once_a_version() {
+    let s3 = FakeS3::start();
+    s3.put("book.xlsx", workbook(3, "a"));
+    let engine = LocalReaderEngine::default().with_store_options(s3.options());
+    let source = Source::resolve("s3://bucket/book.xlsx", None).unwrap();
+    let ctx = RequestContext::detached();
+    let schema = engine.schema(&ctx, &source).unwrap();
+    let columns: Vec<_> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(columns, ["id", "name"]);
+    s3.reset();
+    for _ in 0..3 {
+        assert_eq!(engine.preview(&ctx, &source, 10).unwrap().num_rows(), 3);
+    }
+    // Each read: a `HEAD` for its version, and its first byte to show it can still be fetched.
+    let read = ["HEAD book.xlsx", "GET book.xlsx bytes=0-0"];
+    assert_eq!(s3.requests(), read.repeat(3));
+    s3.put("book.xlsx", workbook(5, "b"));
+    s3.reset();
+    assert_eq!(engine.preview(&ctx, &source, 10).unwrap().num_rows(), 5);
+    assert!(
+        s3.requests().contains(&"GET book.xlsx".to_string()),
+        "{:?}",
+        s3.requests()
+    );
+    // The version unchanged, but its bytes no longer for this credential: the read is refused.
+    s3.refuse_gets("book.xlsx");
+    s3.reset();
+    let err = engine.preview(&ctx, &source, 10).err().unwrap();
+    assert!(err.to_string().contains("403"), "{err}");
+    assert_eq!(s3.requests(), read);
+}
+
+/// A workbook replaced between the `HEAD` a read asks for its version and the first byte it
+/// fetches isn't read from the sheet kept for the version before: that fetch names the version,
+/// and the store refuses it for the replacement. The next read finds the new version and reads it.
+#[cfg(feature = "excel")]
+#[test]
+fn a_workbook_replaced_mid_read_is_not_read_from_what_was_kept() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s3 = FakeS3::start();
+    s3.put("swap.xlsx", workbook(3, "a"));
+    let engine = LocalReaderEngine::default().with_store_options(s3.options());
+    let source = Source::resolve("s3://bucket/swap.xlsx", None).unwrap();
+    let ctx = RequestContext::detached();
+    assert_eq!(engine.preview(&ctx, &source, 10).unwrap().num_rows(), 3);
+    // Once: as the next read fetches the first byte of the version its `HEAD` found.
+    let store = s3.clone();
+    let swapped = AtomicBool::new(false);
+    s3.on_request(move |request| {
+        if request == "GET swap.xlsx bytes=0-0" && !swapped.swap(true, Ordering::SeqCst) {
+            store.put("swap.xlsx", workbook(5, "b"));
+        }
+    });
+    let err = engine.preview(&ctx, &source, 10).err().unwrap();
+    assert!(
+        err.to_string().contains("changed while it was being read"),
+        "{err}"
+    );
+    assert_eq!(engine.preview(&ctx, &source, 10).unwrap().num_rows(), 5);
+}

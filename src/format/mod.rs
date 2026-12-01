@@ -493,11 +493,11 @@ fn batch_size_for(opts: &ReadOptions<'_>, row_limit: Option<usize>) -> usize {
 pub(crate) mod testing {
     use std::io::{BufRead, Read};
     use std::ops::Range;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
 
     use super::RemoteObject;
-    use crate::error::Result;
+    use crate::error::{EngineError, Result};
 
     /// An object held in memory that keeps count of what is asked of it — the requests, with their
     /// ranges, and the bytes a reader took — and hands its bytes out a chunk at a time, as a
@@ -514,6 +514,9 @@ pub(crate) mod testing {
         claimed: Option<u64>,
         requests: Mutex<Vec<Option<Range<u64>>>>,
         taken: AtomicU64,
+        /// Whether a request for its bytes is refused, as a store that no longer lets the
+        /// credential fetch it refuses one.
+        refused: AtomicBool,
     }
 
     /// The most a response hands over at once.
@@ -531,6 +534,7 @@ pub(crate) mod testing {
                 claimed: None,
                 requests: Mutex::default(),
                 taken: AtomicU64::new(0),
+                refused: AtomicBool::new(false),
             }
         }
 
@@ -563,6 +567,12 @@ pub(crate) mod testing {
             self.taken.load(Ordering::SeqCst)
         }
 
+        /// From now on, refuse each request for its bytes; it is still looked up as before.
+        #[cfg_attr(not(feature = "excel"), allow(dead_code))] // the spreadsheet reader's tests
+        pub(crate) fn refuse(&self) {
+            self.refused.store(true, Ordering::SeqCst);
+        }
+
         /// Forget the requests and bytes counted so far.
         pub(crate) fn reset(&self) {
             self.requests.lock().unwrap().clear();
@@ -589,6 +599,12 @@ pub(crate) mod testing {
 
         fn open(&self, range: Option<Range<u64>>) -> Result<Box<dyn BufRead + Send + '_>> {
             self.requests.lock().unwrap().push(range.clone());
+            if self.refused.load(Ordering::SeqCst) {
+                return Err(EngineError::Other(format!(
+                    "get {}: 403 Forbidden",
+                    self.uri
+                )));
+            }
             let (start, end) = range.map_or((0, self.bytes.len()), |r| {
                 (r.start as usize, (r.end as usize).min(self.bytes.len()))
             });
@@ -792,7 +808,8 @@ mod tests {
                 Format::Json,
                 Format::Arrow,
                 Format::Arff,
-                Format::Text
+                Format::Text,
+                Format::Excel
             ]
         );
         assert_eq!(

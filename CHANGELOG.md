@@ -58,7 +58,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `.ods` run of spaces made from a count, is refused before it is copied (an `.xls`'s formulas,
     rendered by calamine at open, are not counted yet). A file is read as the format its bytes are, whatever its name. A
     file is parsed once a version, not for each window of rows, and kept when it fits in 256 MiB
-    of parsed sheets.
+    of parsed sheets; a workbook on an object store is kept by its version as a file is, and a
+    read of it fetches its first byte, so a credential that can no longer fetch it can't read it
+    from what was kept.
   - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`
     (`` `;`-separated, with a header ``, `sheet `Data`, header in row 2`), and `/v1/schema` and the
     UI carry it as `read_as`.

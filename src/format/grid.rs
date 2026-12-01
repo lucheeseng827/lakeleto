@@ -253,9 +253,8 @@ pub(crate) fn xls_sheets(
     text: &mut Text,
 ) -> std::result::Result<Vec<XlsSheet>, String> {
     let globals = xls_globals(stream)?;
-    // The records already credited, by where they are in the stream: a sheet listed twice is
-    // built twice, but what it writes is written once.
-    let mut credited = std::collections::HashSet::new();
+    // A sheet listed twice is built twice, but what it writes is written once.
+    let mut credited = Credited::new(stream);
     globals
         .starts
         .iter()
@@ -266,6 +265,37 @@ pub(crate) fn xls_sheets(
             xls_sheet(stream, records, &globals, text, &mut credited)
         })
         .collect()
+}
+
+/// The records of a workbook stream already credited as written, by where they are in it.
+///
+/// It is held to the stream's size, whatever the stream holds: one bit for every four bytes of it,
+/// a record's header being four bytes, so no two records one walk reads share a bit. A walk from a
+/// listing that starts out of step with another's can read a record less than four bytes from one
+/// that walk read; the two share a bit, and the later one goes uncredited. That only lowers what
+/// the workbook is credited as writing (its written cells, strings and text), which the budget is
+/// held to: the count is stricter for it, never looser.
+struct Credited(Vec<u64>);
+
+impl Credited {
+    fn new(stream: &[u8]) -> Self {
+        // A bit for every place a record's data can start, up to the stream's end (an empty
+        // record's last of all).
+        Credited(vec![0; stream.len() / 4 / 64 + 1])
+    }
+
+    /// Whether the record whose data starts `offset` bytes into the stream is credited now, for
+    /// the first time. A place past the stream's end is never credited.
+    fn first(&mut self, offset: usize) -> bool {
+        let slot = offset / 4;
+        let Some(word) = self.0.get_mut(slot / 64) else {
+            return false;
+        };
+        let bit = 1u64 << (slot % 64);
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        fresh
+    }
 }
 
 /// The workbook's records up to their end, as `calamine` reads them: its sheets' listings, the
@@ -316,7 +346,7 @@ fn xls_sheet(
     records: &[u8],
     globals: &XlsGlobals,
     text: &mut Text,
-    credited: &mut std::collections::HashSet<usize>,
+    credited: &mut Credited,
 ) -> std::result::Result<XlsSheet, String> {
     let mut sheet = XlsSheet::default();
     let at = |d: &[u8]| (u32::from(u16le(d)), u32::from(u16le(&d[2..])));
@@ -348,7 +378,7 @@ fn xls_sheet(
         if d.len() < least {
             break;
         }
-        let fresh = credited.insert(d.as_ptr() as usize - stream.as_ptr() as usize);
+        let fresh = credited.first(d.as_ptr() as usize - stream.as_ptr() as usize);
         let new = u64::from(fresh);
         match typ {
             0x0809 if seen_bof => inner += 1,
@@ -1118,6 +1148,14 @@ pub(crate) mod fixtures {
         rec(0x0203, &[at(row, col), v.to_le_bytes().to_vec()].concat())
     }
 
+    /// An RK record: the shortest record that writes a value, 14 bytes with its header.
+    pub(crate) fn rk(row: u16, col: u16) -> Vec<u8> {
+        rec(
+            0x027E,
+            &[at(row, col), 0u32.to_le_bytes().to_vec()].concat(),
+        )
+    }
+
     pub(crate) fn label(row: u16, col: u16, s: &str) -> Vec<u8> {
         let mut data = at(row, col);
         data.extend((s.len() as u16).to_le_bytes());
@@ -1214,6 +1252,23 @@ pub(crate) mod fixtures {
         listings: &[(&str, usize)],
         sheets: &[Vec<u8>],
     ) -> Vec<u8> {
+        let stream = xls_stream(records, listings, sheets);
+        let mut book = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        {
+            let mut s = book.create_stream("Workbook").unwrap();
+            s.write_all(&stream).unwrap();
+            s.flush().unwrap();
+        }
+        book.flush().unwrap();
+        book.into_inner().into_inner()
+    }
+
+    /// The workbook stream of [`xls_book_with`], as the compound file holds it.
+    pub(crate) fn xls_stream(
+        records: &[Vec<u8>],
+        listings: &[(&str, usize)],
+        sheets: &[Vec<u8>],
+    ) -> Vec<u8> {
         let listing = |start: u32, name: &str| {
             let mut data = start.to_le_bytes().to_vec();
             data.extend([0, 0, name.len() as u8, 0]);
@@ -1248,14 +1303,7 @@ pub(crate) mod fixtures {
         for body in bodies {
             stream.extend(body);
         }
-        let mut book = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        {
-            let mut s = book.create_stream("Workbook").unwrap();
-            s.write_all(&stream).unwrap();
-            s.flush().unwrap();
-        }
-        book.flush().unwrap();
-        book.into_inner().into_inner()
+        stream
     }
 
     /// An `.ods` workbook whose `content.xml` spreadsheet holds `tables`.
@@ -1539,6 +1587,38 @@ mod tests {
         assert_eq!(many.text, 50 * once.text);
         let err = many.check("w", "the workbook", budget).unwrap_err();
         assert!(matches!(err, EngineError::TooLarge(_)), "{err}");
+    }
+
+    /// What the count keeps to credit each record once is held to the stream's size, not its
+    /// records': a million records that write nothing, or a million that each write the same cell
+    /// again, are counted in a small part of the stream's own bytes more.
+    #[test]
+    fn crediting_records_takes_memory_by_the_streams_size_not_its_records() {
+        let nothing = rec(0x0000, &[]);
+        let quiet = nothing.repeat(1_000_000);
+        let same_cell = rk(0, 0).repeat(1_000_000);
+        for (what, sheet, credited) in [
+            ("records with nothing", quiet, [0, 0]),
+            ("values at A1", same_cell, [1_000_000, 0]),
+        ] {
+            // Two listings of the sheet, so its records are credited and then found credited.
+            let stream = xls_stream(&[], &[("A", 0), ("B", 0)], &[sheet]);
+            let (sheets, peak) = crate::alloc_watch::peak(|| {
+                let mut text = Text::default();
+                xls_sheets(&stream, &mut text).unwrap()
+            });
+            let written: Vec<u64> = sheets.iter().map(|s| s.written).collect();
+            assert_eq!(written, credited, "{what}");
+            // The bitset is a thirty-second of the stream, and all but a few hundred bytes of
+            // what is held (125,264 bytes for the 4 MB stream, 437,760 for the 14 MB one): the
+            // other thirty-second is room for the sheets' own small vectors, and for a `realloc`
+            // the allocator counts as the old block and the new held at once.
+            assert!(
+                peak <= stream.len() / 16,
+                "{what}: {peak} bytes held to count a {}-byte stream",
+                stream.len()
+            );
+        }
     }
 
     /// An `.ods` cell's string is built whole before `calamine` drops the copies past a row's last

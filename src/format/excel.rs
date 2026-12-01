@@ -50,6 +50,12 @@ impl FormatReader for Excel {
         &["xlsx", "xlsm", "xlsb", "xls", "ods"]
     }
 
+    /// A workbook in a store is handed over as the object, not its bytes: read whole all the
+    /// same, but by its version, so it is parsed once a version as a file is.
+    fn streams_objects(&self) -> bool {
+        true
+    }
+
     /// DataFusion has no spreadsheet reader: a pass through this one per query.
     fn sql(&self, _codec: Option<Codec>) -> SqlSupport {
         SqlSupport::Streamed(pass)
@@ -208,11 +214,18 @@ mod imp {
         /// The first sheet of the workbook `input` that holds cells, as a table: parsed once a
         /// version of the file, and kept within [`SHEET_BUDGET`] when it fits. Requests that
         /// miss together wait for one parse. Bytes have no version and are parsed each time.
+        ///
+        /// A sheet kept from an object is handed to a later read only once that read has fetched
+        /// the object's first byte, of the version kept. A store can answer the request for an
+        /// object's version and refuse its bytes (S3 asks for `kms:Decrypt` only of a `GET`), and
+        /// a credential that can no longer fetch an object doesn't read it from what is kept.
         pub(super) fn cached(input: Input<'_>) -> Result<Arc<Sheet>> {
             let Some(version) = Version::of(input) else {
                 return Ok(Arc::new(Sheet::read(input)?));
             };
-            SHEETS.get_or_load(&version, || {
+            let mut fetched = false;
+            let sheet = SHEETS.get_or_load::<EngineError>(&version, || {
+                fetched = true;
                 let sheet = Sheet::read(input)?;
                 // A file replaced while it was read is not kept under the version it had before:
                 // that version would come back only with the file restored as it was, and the
@@ -220,7 +233,13 @@ mod imp {
                 let unmoved = Version::of(input).as_ref() == Some(&version);
                 let weight = unmoved.then(|| sheet.weight());
                 Ok((sheet, weight))
-            })
+            })?;
+            if let (false, Input::Object(object)) = (fetched, input) {
+                // Of the version kept: the request asks for it, and fails for another.
+                let mut first = [0u8; 1];
+                object.open(Some(0..1))?.read_exact(&mut first)?;
+            }
+            Ok(sheet)
         }
 
         /// The bytes the sheet holds, about: its cells and their text.
@@ -370,6 +389,11 @@ mod imp {
                 out.extend_from_slice(bytes);
             }
             Input::Object(object) => {
+                // By the size its store reports, before a byte is fetched; and by the bytes, should
+                // that be wrong.
+                if object.size() > MAX_BYTES {
+                    return Err(too_large());
+                }
                 object
                     .open(None)?
                     .take(MAX_BYTES + 1)
@@ -1130,6 +1154,58 @@ mod imp {
             );
             let sheet = Sheet::read_within(Input::Bytes(&categorical), budget).unwrap();
             assert_eq!(sheet.range.get_size(), (20_000, 1));
+        }
+
+        /// A workbook in a store is read as the object, by its version: fetched and parsed once a
+        /// version, again when the store reports another, and refused unfetched when the store
+        /// reports it larger than the limit.
+        #[test]
+        fn a_remote_workbook_is_fetched_and_parsed_once_a_version() {
+            use crate::format::testing::MemObject;
+            let parsed = || PARSED.with(std::cell::Cell::get);
+            let bytes = workbook(&cells(20), zip::CompressionMethod::Deflated, |_, real| real);
+            let v1 = MemObject::new("s3://bucket/remote-once.xlsx", "v1", bytes.clone());
+            let before = parsed();
+            for _ in 0..3 {
+                let sheet = Sheet::cached(Input::Object(&v1)).unwrap();
+                assert_eq!(sheet.range.get_size(), (20, 2));
+            }
+            assert_eq!(parsed() - before, 1, "parsed once");
+            assert_eq!(
+                v1.requests(),
+                [None, Some(0..1), Some(0..1)],
+                "fetched whole once, then its first byte for each read of what was kept"
+            );
+            let v2 = MemObject::new("s3://bucket/remote-once.xlsx", "v2", bytes);
+            Sheet::cached(Input::Object(&v2)).unwrap();
+            assert_eq!(parsed() - before, 2, "another version, parsed again");
+            let huge =
+                MemObject::new("s3://bucket/huge.xlsx", "v1", Vec::new()).claiming(MAX_BYTES + 1);
+            let err = Sheet::cached(Input::Object(&huge)).err().unwrap();
+            assert!(matches!(err, EngineError::TooLarge(_)), "{err}");
+            assert!(
+                huge.requests().is_empty(),
+                "refused before a byte is fetched"
+            );
+        }
+
+        /// A sheet kept from an object is handed only to a read that can still fetch the object:
+        /// once its store refuses the object's bytes, a read is refused though the version is
+        /// unchanged, and the sheet isn't parsed again to find out.
+        #[test]
+        fn a_kept_sheet_is_read_only_by_a_read_that_can_still_fetch_its_object() {
+            use crate::format::testing::MemObject;
+            let parsed = || PARSED.with(std::cell::Cell::get);
+            let bytes = workbook(&cells(20), zip::CompressionMethod::Deflated, |_, real| real);
+            let object = MemObject::new("s3://bucket/revoked.xlsx", "v1", bytes);
+            Sheet::cached(Input::Object(&object)).unwrap();
+            Sheet::cached(Input::Object(&object)).unwrap();
+            let before = parsed();
+            object.refuse();
+            let err = Sheet::cached(Input::Object(&object)).err().unwrap();
+            assert!(err.to_string().contains("403 Forbidden"), "{err}");
+            assert_eq!(parsed(), before, "not parsed again");
+            assert_eq!(object.requests(), [None, Some(0..1), Some(0..1)]);
         }
 
         /// A workbook is parsed once a version of the file: its schema, each window of its rows and
