@@ -442,9 +442,11 @@ mod imp {
     fn first_sheet(bytes: &[u8], shown: &str, budget: u64) -> Result<(Vec<String>, Found)> {
         let open = || Cursor::new(bytes);
         if bytes.starts_with(&COMPOUND) {
-            grid::xls(bytes)
-                .map_err(|e| bad(shown, e))?
-                .check(shown, "the workbook", budget)?;
+            grid::xls(bytes, budget).map_err(|e| bad(shown, e))?.check(
+                shown,
+                "the workbook",
+                budget,
+            )?;
             return built(Xls::new(open()).map_err(|e| bad(shown, e))?, shown);
         }
         let not_xlsx = match Xlsx::new(open()) {
@@ -531,9 +533,13 @@ mod imp {
                 // A shared string is written once, and copied into each cell holding it: known
                 // by where the workbook keeps it.
                 DataRef::SharedString(s) => text.shared(true, s.as_ptr() as u64, s.len() as u64),
-                DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
-                    text.own(true, s.len() as u64)
-                }
+                DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => text.own(
+                    grid::Credit {
+                        cell: true,
+                        bytes: true,
+                    },
+                    s.len() as u64,
+                ),
                 _ => {}
             }
             span.add(cell.get_position());
@@ -542,11 +548,38 @@ mod imp {
         if cells.is_empty() {
             return Ok(None);
         }
-        let grids = text.in_grids(Grids {
+        let mut grids = text.in_grids(Grids {
             cells: span.cells(),
             written: cells.len() as u64,
             ..Grids::default()
         });
+        // Where what the sheet writes could decide the check, credited by place: a cell the sheet
+        // writes again (`<c r="A1">` twice) is built once. Past what `calamine` builds, it would
+        // refuse the range: refused by the check instead, as too large.
+        if grids.turns_on_credit(budget) {
+            if let (Some(mut values), Some(mut strings)) =
+                (grid::Places::of(&span), grid::Places::of(&span))
+            {
+                grids.written = 0;
+                grids.texts = 0;
+                for cell in &cells {
+                    let at = cell.get_position();
+                    grids.written += u64::from(values.first(at));
+                    let string = matches!(
+                        cell.get_value(),
+                        DataRef::SharedString(_)
+                            | DataRef::String(_)
+                            | DataRef::DateTimeIso(_)
+                            | DataRef::DurationIso(_)
+                    );
+                    if string {
+                        grids.texts += u64::from(strings.first(at));
+                    }
+                }
+            } else {
+                grids.beyond = span.cells();
+            }
+        }
         grids.check(shown, &format!("sheet `{name}`"), budget)?;
         let cells = cells
             .into_iter()
@@ -999,6 +1032,107 @@ mod imp {
             bytes
         }
 
+        /// A BIFF12 record of an `.xlsb` part: its type and its size, each seven bits a byte with
+        /// the high bit set when another byte follows, then its body.
+        fn biff12(typ: u16, body: &[u8]) -> Vec<u8> {
+            let mut out = if typ < 0x80 {
+                vec![typ as u8]
+            } else {
+                vec![(typ & 0x7F) as u8 | 0x80, (typ >> 7) as u8]
+            };
+            let mut len = body.len();
+            loop {
+                let byte = (len & 0x7F) as u8;
+                len >>= 7;
+                if len == 0 {
+                    out.push(byte);
+                    break;
+                }
+                out.push(byte | 0x80);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        /// An `.xlsb` row header (`BrtRowHdr`) for `row`, and a number cell (`BrtCellReal`) at
+        /// `col` of the row last headed.
+        fn xlsb_row(row: u32) -> Vec<u8> {
+            biff12(0x0000, &row.to_le_bytes())
+        }
+
+        fn xlsb_number(col: u32, v: f64) -> Vec<u8> {
+            biff12(
+                0x0005,
+                &[&col.to_le_bytes()[..], &[0; 4], &v.to_le_bytes()].concat(),
+            )
+        }
+
+        /// An `.xlsb` of one sheet, `Data`, holding the cell records `cells`, as `calamine` reads
+        /// one: its sheet listed in `xl/workbook.bin` by a relationship, its cells between the
+        /// sheet's dimension and the end of its data.
+        fn xlsb(cells: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let wide = |s: &str| {
+                let units: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                [&(units.len() as u32 / 2).to_le_bytes()[..], &units].concat()
+            };
+            // BrtBundleSh: visible, tab 1, the relationship and the name; then the end of the
+            // sheets and of the book.
+            let workbook = [
+                biff12(
+                    0x009C,
+                    &[
+                        &[0; 4][..],
+                        &1u32.to_le_bytes(),
+                        &wide("rId1"),
+                        &wide("Data"),
+                    ]
+                    .concat(),
+                ),
+                biff12(0x0090, &[]),
+                biff12(0x0084, &[]),
+            ]
+            .concat();
+            let sheet = [
+                biff12(0x0081, &[]),
+                biff12(0x0094, &[0u8; 16]),
+                biff12(0x0091, &[]),
+                cells.to_vec(),
+                biff12(0x0092, &[]),
+            ]
+            .concat();
+            let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/></Relationships>"#;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, part) in [
+                ("xl/_rels/workbook.bin.rels", rels.as_bytes()),
+                ("xl/workbook.bin", &workbook),
+                ("xl/worksheets/sheet1.bin", &sheet),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(part).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        }
+
+        /// The fixture is an `.xlsb` `calamine` reads, cell for cell.
+        #[test]
+        fn an_xlsb_fixture_reads_as_its_cells() {
+            let book = xlsb(
+                &[
+                    xlsb_row(0),
+                    xlsb_number(0, 1.0),
+                    xlsb_row(2),
+                    xlsb_number(3, 2.5),
+                ]
+                .concat(),
+            );
+            let read = Sheet::read_within(Input::Bytes(&book), GRID_BUDGET).unwrap();
+            assert_eq!(read.range.get_size(), (3, 4));
+            assert_eq!(read.range.get_value((0, 0)), Some(&Data::Float(1.0)));
+            assert_eq!(read.range.get_value((2, 3)), Some(&Data::Float(2.5)));
+        }
+
         /// The cells of `rows` rows of two numbers each, as a sheet's XML.
         fn cells(rows: usize) -> String {
             (1..=rows)
@@ -1044,6 +1178,101 @@ mod imp {
                 // size"). Matched because a sheet cut at its declared size would also fail, as XML
                 // cut short, for the wrong reason; a release that rewords it fails here, to be read.
                 assert!(err.to_string().contains("declared"), "{method:?}: {err}");
+            }
+        }
+
+        /// A value written to one cell again and again is built once, and credited once: a sparse
+        /// sheet padded with records or elements that all write one place is refused as the
+        /// sparse sheet it is. Each shape writes 25,000 values, enough by count for the 100,000
+        /// cells between A1 and T5000 at one in four, and two (or 21) places.
+        #[test]
+        fn a_value_written_to_one_cell_again_and_again_is_credited_once() {
+            use crate::format::grid::fixtures::*;
+            let budget = 1024 * 1024;
+            let far = number(4999, 19, 2.0);
+            let xls =
+                |padding: Vec<u8>| xls_book(&[("Data", 0)], &[[padding, far.clone()].concat()]);
+            let cases = [
+                // A formula's string record, again and again after one formula.
+                (
+                    "string records",
+                    xls([formula(0, 0, 1), rec(0x0207, &[0, 0, 0]).repeat(25_000)].concat()),
+                    2,
+                ),
+                ("one number", xls(number(0, 0, 1.0).repeat(25_000)), 2),
+                ("one run", xls(mul_rk(0, 0, &[1; 20]).repeat(1_250)), 21),
+                (
+                    "one xlsx cell",
+                    workbook(
+                        &format!(
+                            r#"<row r="1">{}</row><row r="5000"><c r="T5000"><v>2</v></c></row>"#,
+                            r#"<c r="A1"><v>1</v></c>"#.repeat(25_000)
+                        ),
+                        zip::CompressionMethod::Deflated,
+                        |_, real| real,
+                    ),
+                    2,
+                ),
+                // The same through the `.xlsb` reader: a `BrtCellReal` record again and again.
+                (
+                    "one xlsb cell",
+                    xlsb(
+                        &[
+                            xlsb_row(0),
+                            xlsb_number(0, 1.0).repeat(25_000),
+                            xlsb_row(4999),
+                            xlsb_number(19, 2.0),
+                        ]
+                        .concat(),
+                    ),
+                    2,
+                ),
+            ];
+            // Every case's outcome, so a failure names each format it holds for.
+            let failed: Vec<String> = cases
+                .into_iter()
+                .filter_map(|(what, bytes, places)| {
+                    let values = format!("for {places} values");
+                    match Sheet::read_within(Input::Bytes(&bytes), budget) {
+                        Ok(_) => Some(format!("{what}: a padded sparse sheet was read")),
+                        Err(e @ EngineError::TooLarge(_)) if e.to_string().contains(&values) => {
+                            None
+                        }
+                        Err(e) => Some(format!("{what}: {e}")),
+                    }
+                })
+                .collect();
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// Sheets past the budget whose cells hold values are still read when what they write is
+        /// credited by place: numbers in every cell, and string formulas, whose string record
+        /// lands on the formula's own cell and is credited once with it.
+        #[test]
+        fn a_dense_sheet_past_the_budget_is_read_when_credited_by_place() {
+            use crate::format::grid::fixtures::*;
+            let budget = 256 * 1024;
+            let numbers: Vec<u8> = (0..200u16)
+                .flat_map(|r| (0..100u16).flat_map(move |c| number(r, c, 1.0)))
+                .collect();
+            let formulas: Vec<u8> = (0..120u16)
+                .flat_map(|r| {
+                    (0..50u16)
+                        .flat_map(move |c| [string_formula(r, c), string_value("ab")].concat())
+                })
+                .collect();
+            for (what, sheet, size) in [
+                ("numbers", numbers, (200, 100)),
+                ("string formulas", formulas, (120, 50)),
+            ] {
+                let book = xls_book(&[("Data", 0)], &[sheet]);
+                let grids = grid::xls(&book, budget).unwrap();
+                assert!(grids.bytes() > budget, "{what}: past the budget");
+                // Each cell written once, the string formulas' strings with their formulas'.
+                assert_eq!(grids.written, (size.0 * size.1) as u64, "{what}");
+                let read = Sheet::read_within(Input::Bytes(&book), budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(read.range.get_size(), size, "{what}");
             }
         }
 

@@ -7,7 +7,8 @@
 //! past 100 million cells. [`Grids::check`] holds a sheet to a limit of Lakeleto's own: grids over
 //! [`GRID_BUDGET`] bytes are built only when at least one of their cells in [`DENSITY`] holds a value
 //! the file writes, so what they take grows with what the file holds, not with how far apart it
-//! puts it.
+//! puts it. Where that could decide the check, a cell counts once however often the file writes
+//! it ([`Places`]): `calamine` builds it once.
 //!
 //! The text in a grid's cells counts toward [`GRID_BUDGET`] too, and past it the cells may hold
 //! at most [`DENSITY`] times the sum of the text the file writes and [`TEXT_CELL`] bytes for each
@@ -51,14 +52,20 @@ pub(crate) struct Grids {
     pub(crate) cells: u64,
     /// Cells of formulas (`.xls`, `.ods`), each a `String`, empty ones among them.
     pub(crate) formulas: u64,
-    /// Values the file writes, each once however many cells it repeats into.
+    /// Values the file writes, each once however many cells it repeats into; and where that
+    /// could decide [`Self::check`], cells written, each once however often the file writes it.
     pub(crate) written: u64,
     /// Bytes of text the cells hold: a copy in every cell holding it.
     pub(crate) text: u64,
-    /// Strings the file writes into cells, each once however many cells it repeats into.
+    /// Strings the file writes into cells, each once however many cells it repeats into; and
+    /// where that could decide [`Self::check`], cells written a string, each once.
     pub(crate) texts: u64,
     /// Bytes of text the file writes: each string once, however many cells copy it.
     pub(crate) text_written: u64,
+    /// The cells of a sheet spanning more than the [`calamine::MAX_CELLS`] it builds, found where
+    /// its places would be counted ([`Self::turns_on_credit`]): `calamine` refuses that grid, so
+    /// [`Self::check`] does. Zero for none.
+    pub(crate) beyond: u64,
 }
 
 impl Grids {
@@ -81,6 +88,32 @@ impl Grids {
         self.text = self.text.saturating_add(other.text);
         self.texts = self.texts.saturating_add(other.texts);
         self.text_written = self.text_written.saturating_add(other.text_written);
+        // The widest sheet, not a sum: each sheet is built on its own.
+        self.beyond = self.beyond.max(other.beyond);
+    }
+
+    /// Cells of values and of formulas.
+    fn all_cells(&self) -> u64 {
+        self.cells.saturating_add(self.formulas)
+    }
+
+    /// Grids over `budget` bytes holding more than [`DENSITY`] cells for each value written.
+    fn too_sparse(&self, budget: u64) -> bool {
+        self.grid_bytes() > budget && self.all_cells() > DENSITY.saturating_mul(self.written)
+    }
+
+    /// The text the cells may hold past the budget: [`DENSITY`] times the sum of what the file
+    /// writes and [`TEXT_CELL`] bytes for each cell it writes a string into.
+    fn text_allowed(&self) -> u64 {
+        self.texts
+            .saturating_mul(TEXT_CELL)
+            .saturating_add(self.text_written)
+            .saturating_mul(DENSITY)
+    }
+
+    /// Grids and text over `budget` bytes together whose text is more than allowed.
+    fn too_wordy(&self, budget: u64) -> bool {
+        self.bytes() > budget && self.text > self.text_allowed()
     }
 
     /// Refuse grids over `budget` bytes that hold more than [`DENSITY`] cells for each value
@@ -89,23 +122,26 @@ impl Grids {
     /// `what` (a sheet, or a workbook) in `shown`. The cells are held to the budget by their own
     /// bytes, so text does not make a small grid's blank cells count against it.
     pub(crate) fn check(&self, shown: &str, what: &str, budget: u64) -> Result<()> {
-        let cells = self.cells.saturating_add(self.formulas);
-        if self.grid_bytes() > budget && cells > DENSITY.saturating_mul(self.written) {
+        if self.beyond > 0 {
             return Err(EngineError::TooLarge(format!(
-                "{shown}: {what} spans {cells} cells, {} MiB, for {} values: Lakeleto builds more \
+                "{shown}: {what} has a sheet spanning {} cells, more than the {} a sheet is built \
+                 with. Clear the cells far from the table, or save the sheet as CSV",
+                self.beyond,
+                calamine::MAX_CELLS,
+            )));
+        }
+        if self.too_sparse(budget) {
+            return Err(EngineError::TooLarge(format!(
+                "{shown}: {what} spans {} cells, {} MiB, for {} values: Lakeleto builds more \
                  than {} MiB of a spreadsheet's cells only when at least one cell in {DENSITY} \
                  holds a value. Clear the cells far from the table, or save the sheet as CSV",
+                self.all_cells(),
                 self.bytes() >> 20,
                 self.written,
                 budget >> 20,
             )));
         }
-        let allowed = self
-            .texts
-            .saturating_mul(TEXT_CELL)
-            .saturating_add(self.text_written)
-            .saturating_mul(DENSITY);
-        if self.bytes() > budget && self.text > allowed {
+        if self.too_wordy(budget) {
             return Err(EngineError::TooLarge(format!(
                 "{shown}: {what} holds {} MiB of text, copied from {} bytes the file writes into {} \
                  cells: Lakeleto builds more than {} MiB of a spreadsheet only when its cells hold \
@@ -119,6 +155,15 @@ impl Grids {
         }
         Ok(())
     }
+
+    /// Whether what the file is credited as writing could decide [`Self::check`]: the grids are
+    /// over `budget`, and pass held to the records the file writes. Places written to are never
+    /// more than the records writing them, so a refusal by records stands, and under the budget
+    /// nothing is refused: only here are the places counted ([`Places`]), and then within four of
+    /// them for each record.
+    pub(crate) fn turns_on_credit(&self, budget: u64) -> bool {
+        self.bytes() > budget && !self.too_sparse(budget) && !self.too_wordy(budget)
+    }
 }
 
 /// The text a sheet's cells will hold, counted as its cells are read.
@@ -131,22 +176,35 @@ pub(crate) struct Text {
     seen: std::collections::HashSet<u64>,
 }
 
+/// What a string a cell holds is credited as, named so the two cannot be swapped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Credit {
+    /// A cell holding a string: the first string written to its place.
+    pub(crate) cell: bool,
+    /// Its bytes as written: the first time its record is read.
+    pub(crate) bytes: bool,
+}
+
 impl Text {
-    /// A cell holding `len` bytes of text the file writes for it: credited only when `fresh`, the
+    /// A cell holding `len` bytes of text the file writes for it. It is credited as a cell holding
+    /// a string only when `credit.cell`, and its bytes as written only when `credit.bytes`, the
     /// first time its record is read (a sheet listed twice is built twice from the same records).
-    pub(crate) fn own(&mut self, fresh: bool, len: u64) {
+    /// Each copy is held: `calamine` gathers every cell a record writes before it builds the grid.
+    pub(crate) fn own(&mut self, credit: Credit, len: u64) {
         self.held = self.held.saturating_add(len);
-        if fresh {
+        if credit.cell {
             self.cells += 1;
+        }
+        if credit.bytes {
             self.written = self.written.saturating_add(len);
         }
     }
 
     /// A cell holding a copy of the string `key` names, `len` bytes, written once in the file:
-    /// the cell credited only when `fresh`, the string the first time any cell copies it.
-    pub(crate) fn shared(&mut self, fresh: bool, key: u64, len: u64) {
+    /// the cell credited only when `cell`, the string the first time any cell copies it.
+    pub(crate) fn shared(&mut self, cell: bool, key: u64, len: u64) {
         self.held = self.held.saturating_add(len);
-        if fresh {
+        if cell {
             self.cells += 1;
         }
         if self.seen.insert(key) {
@@ -193,11 +251,64 @@ impl Span {
     }
 }
 
+/// The cells of a span, each marked the first time something is written to it, so a cell written
+/// again and again is credited once: `calamine` builds it once, the last write in it. A bit a
+/// cell, so only for a span within the [`calamine::MAX_CELLS`] it builds.
+#[derive(Debug)]
+pub(crate) struct Places {
+    first: (u32, u32),
+    width: u64,
+    cells: u64,
+    bits: Vec<u64>,
+}
+
+impl Places {
+    /// For `span`'s cells: `None` past [`calamine::MAX_CELLS`], a grid `calamine` refuses to build.
+    pub(crate) fn of(span: &Span) -> Option<Places> {
+        let cells = span.cells();
+        if cells > calamine::MAX_CELLS as u64 {
+            return None;
+        }
+        let (first, width) = span.0.map_or(((0, 0), 0), |((r0, c0), (_, c1))| {
+            ((r0, c0), u64::from(c1 - c0) + 1)
+        });
+        Some(Places {
+            first,
+            width,
+            cells,
+            bits: vec![0; cells.div_ceil(64) as usize],
+        })
+    }
+
+    /// Whether `(row, col)` is written to now for the first time. A place outside the span never is.
+    pub(crate) fn first(&mut self, (row, col): (u32, u32)) -> bool {
+        let (r0, c0) = self.first;
+        if row < r0 || col < c0 || u64::from(col - c0) >= self.width {
+            return false;
+        }
+        let i = u64::from(row - r0) * self.width + u64::from(col - c0);
+        if i >= self.cells {
+            return false;
+        }
+        let bit = 1u64 << (i % 64);
+        let word = &mut self.bits[(i / 64) as usize];
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        fresh
+    }
+}
+
 /// The grids an `.xls` workbook will be built into: every sheet it lists, each grid of values and
 /// of formulas, and the text of its values, as `calamine` builds all of them at open. The text of
 /// its formulas, which `calamine` renders from their tokens, is not counted. An error means
 /// `calamine` will not open the file either.
-pub(crate) fn xls(bytes: &[u8]) -> std::result::Result<Grids, String> {
+///
+/// What the file writes is credited by the records writing it, and where that could decide the
+/// check against `budget` ([`Grids::turns_on_credit`]), by the places they write to: the sheets
+/// are walked again, a value credited only at a cell no value was written to before, and a string
+/// only at a cell no string was. A formula's string value lands on its formula's cell, and a run
+/// of records writing one cell again builds one cell.
+pub(crate) fn xls(bytes: &[u8], budget: u64) -> std::result::Result<Grids, String> {
     let mut book = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut stream = Vec::new();
     book.open_stream("Workbook")
@@ -205,14 +316,31 @@ pub(crate) fn xls(bytes: &[u8]) -> std::result::Result<Grids, String> {
         .map_err(|e| format!("no workbook stream: {e}"))?
         .read_to_end(&mut stream)
         .map_err(|e| e.to_string())?;
-    let mut text = Text::default();
-    let grids = xls_sheets(&stream, &mut text)?
-        .iter()
-        .fold(Grids::default(), |mut all, sheet| {
+    let total = |sheets: &[XlsSheet], text: &Text| {
+        text.in_grids(sheets.iter().fold(Grids::default(), |mut all, sheet| {
             all.add(sheet.grids());
             all
-        });
-    Ok(text.in_grids(grids))
+        }))
+    };
+    let mut text = Text::default();
+    let sheets = xls_sheets(&stream, &mut text, None)?;
+    let grids = total(&sheets, &text);
+    if !grids.turns_on_credit(budget) {
+        return Ok(grids);
+    }
+    // A listing past what `calamine` builds has no places to count: it refuses the workbook.
+    let span = |sheet: &XlsSheet| sheet.values.cells();
+    if let Some(beyond) = sheets
+        .iter()
+        .map(span)
+        .find(|&cells| cells > calamine::MAX_CELLS as u64)
+    {
+        return Ok(Grids { beyond, ..grids });
+    }
+    // The first walk's strings let go of before the second counts its own.
+    text = Text::default();
+    let by_place = xls_sheets(&stream, &mut text, Some(&sheets))?;
+    Ok(total(&by_place, &text))
 }
 
 /// One sheet of an `.xls` workbook, as one listing of it reads.
@@ -248,9 +376,14 @@ struct XlsGlobals {
 
 /// Each sheet the workbook stream lists (`BoundSheet8`), read from where the listing says it starts:
 /// a sheet listed twice is built twice. The text its values hold is counted into `text`.
+///
+/// What each writes is credited by record, or with `by_place` (the same listings, walked before)
+/// by place within the span the walk found: a listing spanning more than `calamine` builds is
+/// refused, as `calamine` refuses the workbook.
 pub(crate) fn xls_sheets(
     stream: &[u8],
     text: &mut Text,
+    by_place: Option<&[XlsSheet]>,
 ) -> std::result::Result<Vec<XlsSheet>, String> {
     let globals = xls_globals(stream)?;
     // A sheet listed twice is built twice, but what it writes is written once.
@@ -258,13 +391,50 @@ pub(crate) fn xls_sheets(
     globals
         .starts
         .iter()
-        .map(|&start| {
+        .enumerate()
+        .map(|(i, &start)| {
             let records = stream
                 .get(start..)
                 .ok_or("a sheet is listed past the end of the workbook")?;
-            xls_sheet(stream, records, &globals, text, &mut credited)
+            // One listing's places at a time.
+            let mut places = match by_place {
+                None => None,
+                Some(walked) => {
+                    let span = walked.get(i).map_or(Span::default(), |sheet| sheet.values);
+                    Some(XlsPlaces::of(&span).ok_or_else(|| {
+                        format!(
+                            "a sheet spans {} cells, more than the {} calamine builds",
+                            span.cells(),
+                            calamine::MAX_CELLS
+                        )
+                    })?)
+                }
+            };
+            xls_sheet(
+                stream,
+                records,
+                &globals,
+                text,
+                &mut credited,
+                places.as_mut(),
+            )
         })
         .collect()
+}
+
+/// The places of one listing's span written to so far: by a value, and by a string.
+struct XlsPlaces {
+    values: Places,
+    strings: Places,
+}
+
+impl XlsPlaces {
+    fn of(span: &Span) -> Option<XlsPlaces> {
+        Some(XlsPlaces {
+            values: Places::of(span)?,
+            strings: Places::of(span)?,
+        })
+    }
 }
 
 /// The records of a workbook stream already credited as written, by where they are in it.
@@ -340,15 +510,25 @@ fn xls_globals(stream: &[u8]) -> std::result::Result<XlsGlobals, String> {
 /// The cells one sheet's records place: those `calamine` reads, by its record types and the
 /// lengths it reads them at, and the text they hold. Records of a chart or other substream inside
 /// the sheet are skipped, as it skips them. A record is credited as written once, the first time
-/// any sheet reads it (`credited`, by its place in `stream`).
+/// any sheet reads it (`credited`, by its place in `stream`), and with `places` only where it
+/// writes a cell no record wrote before in this sheet.
 fn xls_sheet(
     stream: &[u8],
     records: &[u8],
     globals: &XlsGlobals,
     text: &mut Text,
     credited: &mut Credited,
+    mut places: Option<&mut XlsPlaces>,
 ) -> std::result::Result<XlsSheet, String> {
     let mut sheet = XlsSheet::default();
+    // Whether a value (or a string) written at a place is the first written there: always, counted
+    // by record. The place is marked whether or not the record is credited.
+    let new_value = |places: &mut Option<&mut XlsPlaces>, at| {
+        places.as_mut().is_none_or(|p| p.values.first(at))
+    };
+    let new_string = |places: &mut Option<&mut XlsPlaces>, at| {
+        places.as_mut().is_none_or(|p| p.strings.first(at))
+    };
     let at = |d: &[u8]| (u32::from(u16le(d)), u32::from(u16le(&d[2..])));
     // Where a formula's string value, in the record after it, is placed.
     let mut formula_at = (0, 0);
@@ -379,13 +559,13 @@ fn xls_sheet(
             break;
         }
         let fresh = credited.first(d.as_ptr() as usize - stream.as_ptr() as usize);
-        let new = u64::from(fresh);
         match typ {
             0x0809 if seen_bof => inner += 1,
             0x0809 => seen_bof = true,
             0x0203 | 0x0205 | 0x027E => {
                 sheet.values.add(at(d));
-                sheet.written += new;
+                let new = new_value(&mut places, at(d));
+                sheet.written += u64::from(fresh && new);
             }
             // Label, RString: a string of their own.
             0x0204 | 0x00D6 => {
@@ -393,29 +573,47 @@ fn xls_sheet(
                     break;
                 };
                 sheet.values.add(at(d));
-                sheet.written += new;
+                let new = new_value(&mut places, at(d));
+                sheet.written += u64::from(fresh && new);
                 sheet.text = sheet.text.saturating_add(len);
-                text.own(fresh, len);
+                let new = new_string(&mut places, at(d));
+                text.own(
+                    Credit {
+                        cell: fresh && new,
+                        bytes: fresh,
+                    },
+                    len,
+                );
             }
             // LabelSst: a copy of a shared string; none for a string the workbook does not have.
             0x00FD => {
                 let index = u32le(&d[6..]);
                 if let Some(&len) = globals.strings.get(index as usize) {
                     sheet.values.add(at(d));
-                    sheet.written += new;
+                    let new = new_value(&mut places, at(d));
+                    sheet.written += u64::from(fresh && new);
                     sheet.text = sheet.text.saturating_add(len);
-                    text.shared(fresh, u64::from(index), len);
+                    let new = new_string(&mut places, at(d));
+                    text.shared(fresh && new, u64::from(index), len);
                 }
             }
-            // A formula's string value.
+            // A formula's string value, in its formula's cell (or the first cell's, before any).
             0x0207 => {
                 let Some(len) = string_bytes(d, globals) else {
                     break;
                 };
                 sheet.values.add(formula_at);
-                sheet.written += new;
+                let new = new_value(&mut places, formula_at);
+                sheet.written += u64::from(fresh && new);
                 sheet.text = sheet.text.saturating_add(len);
-                text.own(fresh, len);
+                let new = new_string(&mut places, formula_at);
+                text.own(
+                    Credit {
+                        cell: fresh && new,
+                        bytes: fresh,
+                    },
+                    len,
+                );
             }
             0x00BD => {
                 // The length `calamine` expects, by its `u16` arithmetic as a release build does it
@@ -432,7 +630,13 @@ fn xls_sheet(
                     let (row, first) = at(d);
                     sheet.values.add((row, first));
                     sheet.values.add((row, first + cells as u32 - 1));
-                    sheet.written += new * cells as u64;
+                    let new = match &mut places {
+                        None => cells as u64,
+                        Some(places) => (0..cells as u32)
+                            .filter(|i| places.values.first((row, first + i)))
+                            .count() as u64,
+                    };
+                    sheet.written += if fresh { new } else { 0 };
                 }
             }
             0x0006 => {
@@ -440,7 +644,8 @@ fn xls_sheet(
                 // Its value, when it is not a string to follow, and the formula itself.
                 sheet.values.add(formula_at);
                 sheet.formulas.add(formula_at);
-                sheet.written += new;
+                let new = new_value(&mut places, formula_at);
+                sheet.written += u64::from(fresh && new);
             }
             0x000A => break,
             _ => {}
@@ -822,6 +1027,7 @@ impl OdsTable {
                 .saturating_add(self.built),
             texts: self.texts,
             text_written: self.text_written,
+            beyond: 0,
         }
     }
 
@@ -1354,6 +1560,29 @@ mod tests {
         range.used_cells().map(|(_, _, s)| s.len() as u64).sum()
     }
 
+    /// A sheet spanning more than `calamine` builds is refused as too large, as one past the
+    /// density rule is, rather than left for `calamine` to refuse as an unreadable workbook; a
+    /// workbook takes the widest of its sheets'.
+    #[test]
+    fn a_sheet_past_what_calamine_builds_is_refused_as_too_large() {
+        let past = calamine::MAX_CELLS as u64 + 1;
+        let mut book = Grids::default();
+        book.add(Grids {
+            beyond: past,
+            ..Grids::default()
+        });
+        book.add(Grids::default());
+        assert_eq!(book.beyond, past);
+        let refused = book
+            .check("f.xls", "the workbook", GRID_BUDGET)
+            .unwrap_err();
+        assert!(matches!(refused, EngineError::TooLarge(_)), "{refused}");
+        assert!(refused.to_string().contains(&past.to_string()), "{refused}");
+        assert!(Grids::default()
+            .check("f.xls", "the workbook", GRID_BUDGET)
+            .is_ok());
+    }
+
     /// Text over the budget is built when it is at most four times what the file writes and 32
     /// bytes a string written into a cell; more is refused.
     #[test]
@@ -1441,7 +1670,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut stream)
             .unwrap();
-        let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
+        let counted = xls_sheets(&stream, &mut Text::default(), None).unwrap();
         assert_eq!(counted.len(), 3, "each listing is a sheet built");
         for ((name, _), sheet) in listings.iter().zip(&counted) {
             let values = workbook.worksheet_range(name).unwrap();
@@ -1450,7 +1679,7 @@ mod tests {
             assert_eq!(sheet.formulas.size(), formulas.get_size(), "{name}");
         }
         assert_eq!(counted[0].values.size(), (41, 10));
-        let grids = super::xls(&book).unwrap();
+        let grids = super::xls(&book, GRID_BUDGET).unwrap();
         assert_eq!(grids.cells, 2 * 41 * 10);
         assert_eq!(grids.formulas, 2);
         // A number, a label, four in a run, a formula and the stray number; the chart's is not;
@@ -1501,7 +1730,7 @@ mod tests {
             .read_to_end(&mut stream)
             .unwrap();
         let mut text = Text::default();
-        let counted = xls_sheets(&stream, &mut text).unwrap();
+        let counted = xls_sheets(&stream, &mut text, None).unwrap();
         assert_eq!(counted[0].values.size(), values.get_size());
         assert_eq!(counted[0].text, text_of(&values));
         // alpha, héllo wörld, hello é world twice, ok, x and str.
@@ -1578,11 +1807,15 @@ mod tests {
             .flat_map(|r| label(r, 0, &"y".repeat(200)))
             .collect();
         let budget = 64 * 1024;
-        let once = super::xls(&xls_book(&[("A", 0)], std::slice::from_ref(&labels))).unwrap();
+        let once = super::xls(
+            &xls_book(&[("A", 0)], std::slice::from_ref(&labels)),
+            budget,
+        )
+        .unwrap();
         once.check("w", "the workbook", budget).unwrap();
         let names: Vec<String> = (0..50).map(|i| format!("S{i}")).collect();
         let listings: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 0)).collect();
-        let many = super::xls(&xls_book(&listings, &[labels])).unwrap();
+        let many = super::xls(&xls_book(&listings, &[labels]), budget).unwrap();
         assert_eq!((many.written, many.texts), (once.written, once.texts));
         assert_eq!(many.text, 50 * once.text);
         let err = many.check("w", "the workbook", budget).unwrap_err();
@@ -1605,7 +1838,7 @@ mod tests {
             let stream = xls_stream(&[], &[("A", 0), ("B", 0)], &[sheet]);
             let (sheets, peak) = crate::alloc_watch::peak(|| {
                 let mut text = Text::default();
-                xls_sheets(&stream, &mut text).unwrap()
+                xls_sheets(&stream, &mut text, None).unwrap()
             });
             let written: Vec<u64> = sheets.iter().map(|s| s.written).collect();
             assert_eq!(written, credited, "{what}");
@@ -1619,6 +1852,35 @@ mod tests {
                 stream.len()
             );
         }
+    }
+
+    /// Counted by place, a listing takes a bit for each cell of its span, for values and for
+    /// strings, and gives them back before the next listing is counted: two listings of a sheet
+    /// of a million values a cell in four apart (about four million cells) hold one listing's two
+    /// bitmaps at a time, beside the bitset crediting each record once.
+    #[test]
+    fn places_take_a_bit_a_cell_one_listing_at_a_time() {
+        let sheet: Vec<u8> = (0..1_000u16)
+            .flat_map(|r| (0..1_000u16).flat_map(move |k| rk(r, 4 * k)))
+            .collect();
+        let stream = xls_stream(&[], &[("A", 0), ("B", 0)], &[sheet]);
+        let walked = xls_sheets(&stream, &mut Text::default(), None).unwrap();
+        let span = walked[0].values.cells();
+        assert_eq!(span, 1_000 * 3_997);
+        let (by_place, peak) = crate::alloc_watch::peak(|| {
+            let mut text = Text::default();
+            xls_sheets(&stream, &mut text, Some(&walked)).unwrap()
+        });
+        let written: Vec<u64> = by_place.iter().map(|s| s.written).collect();
+        assert_eq!(written, [1_000_000, 0]);
+        let bitset = stream.len() as u64 / 32;
+        let bitmaps = 2 * span / 8;
+        assert!(
+            // A quarter of a listing's bitmaps for what else is held: two listings' at once is
+            // past it.
+            (peak as u64) <= bitset + bitmaps + bitmaps / 4,
+            "{peak} bytes held: the bitset {bitset} and one listing's bitmaps {bitmaps}"
+        );
     }
 
     /// An `.ods` cell's string is built whole before `calamine` drops the copies past a row's last
@@ -1693,14 +1955,46 @@ mod tests {
                 .unwrap()
                 .read_to_end(&mut stream)
                 .unwrap();
-            let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
-            for ((name, _), sheet) in listings.iter().zip(&counted) {
-                let values = workbook.worksheet_range(name).unwrap().get_size();
-                let formulas = workbook.worksheet_formula(name).unwrap().get_size();
-                assert_eq!(sheet.values.size(), values, "seed {seed}, {name}");
-                assert_eq!(sheet.formulas.size(), formulas, "seed {seed}, {name}");
+            let counted = xls_sheets(&stream, &mut Text::default(), None).unwrap();
+            let by_place = xls_sheets(&stream, &mut Text::default(), Some(&counted)).unwrap();
+            for (((name, _), sheet), placed) in listings.iter().zip(&counted).zip(&by_place) {
+                let values = workbook.worksheet_range(name).unwrap();
+                let formulas = workbook.worksheet_formula(name).unwrap();
+                assert_eq!(
+                    sheet.values.size(),
+                    values.get_size(),
+                    "seed {seed}, {name}"
+                );
+                assert_eq!(
+                    sheet.formulas.size(),
+                    formulas.get_size(),
+                    "seed {seed}, {name}"
+                );
+                // By place, what a listing writes is the cells `calamine` leaves holding a value
+                // or a formula; the sheet listed again writes nothing new.
+                let mut used = used_places(&values);
+                used.extend(used_places(&formulas));
+                used.sort_unstable();
+                used.dedup();
+                let expected = if *name == "One again" {
+                    0
+                } else {
+                    used.len() as u64
+                };
+                assert_eq!(placed.written, expected, "seed {seed}, {name}");
             }
         }
+    }
+
+    /// The places of a range holding something, as `calamine` builds it.
+    fn used_places<T: calamine::CellType>(range: &calamine::Range<T>) -> Vec<(u32, u32)> {
+        let Some((r0, c0)) = range.start() else {
+            return Vec::new();
+        };
+        range
+            .used_cells()
+            .map(|(r, c, _)| (r0 + r as u32, c0 + c as u32))
+            .collect()
     }
 
     /// Sixty-four workbooks of tables of rows and cells repeated at random, empty, covered, valued,
@@ -1798,7 +2092,7 @@ mod tests {
                 .unwrap()
                 .read_to_end(&mut stream)
                 .unwrap();
-            let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
+            let counted = xls_sheets(&stream, &mut Text::default(), None).unwrap();
             assert_eq!(counted[0].values.size(), values.get_size(), "seed {seed}");
             assert_eq!(counted[0].text, text_of(&values), "seed {seed}");
         }
