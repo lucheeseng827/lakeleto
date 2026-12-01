@@ -280,6 +280,17 @@ impl Places {
         })
     }
 
+    /// A set of the same span with nothing written yet: for a second count over the cells the
+    /// first was made for, with no second check of the span that could fail.
+    pub(crate) fn cleared(&self) -> Places {
+        Places {
+            first: self.first,
+            width: self.width,
+            cells: self.cells,
+            bits: vec![0; self.bits.len()],
+        }
+    }
+
     /// Whether `(row, col)` is written to now for the first time. A place outside the span never is.
     pub(crate) fn first(&mut self, (row, col): (u32, u32)) -> bool {
         let (r0, c0) = self.first;
@@ -396,7 +407,8 @@ pub(crate) fn xls_sheets(
             let records = stream
                 .get(start..)
                 .ok_or("a sheet is listed past the end of the workbook")?;
-            // One listing's places at a time.
+            // One listing's places at a time. Past what `calamine` builds, [`xls`] has returned
+            // before this walk, so the refusal below is a guard, not a path it takes.
             let mut places = match by_place {
                 None => None,
                 Some(walked) => {

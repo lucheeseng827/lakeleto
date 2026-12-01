@@ -557,11 +557,12 @@ mod imp {
         // writes again (`<c r="A1">` twice) is built once. Past what `calamine` builds, it would
         // refuse the range: refused by the check instead, as too large.
         if grids.turns_on_credit(budget) {
-            if let (Some(mut values), Some(mut strings)) =
-                (grid::Places::of(&span), grid::Places::of(&span))
-            {
+            if let Some(mut values) = grid::Places::of(&span) {
                 grids.written = 0;
                 grids.texts = 0;
+                // The strings' places are made at the first string, a cleared copy of the values':
+                // a sheet of numbers needs none, and a sheet of text cannot fail to count it.
+                let mut strings: Option<grid::Places> = None;
                 for cell in &cells {
                     let at = cell.get_position();
                     grids.written += u64::from(values.first(at));
@@ -573,6 +574,7 @@ mod imp {
                             | DataRef::DurationIso(_)
                     );
                     if string {
+                        let strings = strings.get_or_insert_with(|| values.cleared());
                         grids.texts += u64::from(strings.first(at));
                     }
                 }
@@ -1067,6 +1069,22 @@ mod imp {
             )
         }
 
+        /// A text cell (`BrtCellSt`) at `col` of the row last headed: its own string, in UTF-16.
+        fn xlsb_text(col: u32, s: &str) -> Vec<u8> {
+            let units: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let chars = (units.len() / 2) as u32;
+            biff12(
+                0x0006,
+                &[
+                    &col.to_le_bytes()[..],
+                    &[0; 4],
+                    &chars.to_le_bytes(),
+                    &units,
+                ]
+                .concat(),
+            )
+        }
+
         /// An `.xlsb` of one sheet, `Data`, holding the cell records `cells`, as `calamine` reads
         /// one: its sheet listed in `xl/workbook.bin` by a relationship, its cells between the
         /// sheet's dimension and the end of its data.
@@ -1274,6 +1292,127 @@ mod imp {
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(read.range.get_size(), size, "{what}");
             }
+        }
+
+        /// The same through the readers that gather cells, `.xlsx` and `.xlsb`: a sheet past the
+        /// budget, every cell holding a number, or text — an `.xlsx`'s one shared string, an
+        /// `.xlsb`'s own string in each — is read once what it writes is credited by place.
+        #[test]
+        fn a_dense_xlsx_or_xlsb_sheet_past_the_budget_is_read_when_credited_by_place() {
+            let budget = 256 * 1024;
+            let (rows, cols) = (200u32, 100u32);
+            let past = grid::Grids {
+                cells: u64::from(rows * cols),
+                ..grid::Grids::default()
+            };
+            assert!(past.bytes() > budget, "past the budget");
+            // A1-style names: A … Z, AA … CV.
+            let letters = |c: u32| {
+                let mut c = c + 1;
+                let mut name = String::new();
+                while c > 0 {
+                    name.insert(0, (b'A' + ((c - 1) % 26) as u8) as char);
+                    c = (c - 1) / 26;
+                }
+                name
+            };
+            let xlsx_sheet = |cell: &dyn Fn(&str) -> String| -> String {
+                (0..rows)
+                    .map(|r| {
+                        let cells: String = (0..cols)
+                            .map(|c| cell(&format!("{}{}", letters(c), r + 1)))
+                            .collect();
+                        format!(r#"<row r="{}">{cells}</row>"#, r + 1)
+                    })
+                    .collect()
+            };
+            let xlsb_sheet = |cell: &dyn Fn(u32) -> Vec<u8>| -> Vec<u8> {
+                (0..rows)
+                    .flat_map(|r| {
+                        [xlsb_row(r), (0..cols).flat_map(cell).collect::<Vec<u8>>()].concat()
+                    })
+                    .collect()
+            };
+            let cases = [
+                (
+                    "xlsx numbers",
+                    workbook(
+                        &xlsx_sheet(&|at| format!(r#"<c r="{at}"><v>1</v></c>"#)),
+                        zip::CompressionMethod::Deflated,
+                        |_, real| real,
+                    ),
+                ),
+                (
+                    "xlsx shared strings",
+                    workbook_with(
+                        &xlsx_sheet(&|at| format!(r#"<c r="{at}" t="s"><v>0</v></c>"#)),
+                        Some(&["ab"]),
+                        zip::CompressionMethod::Deflated,
+                        |_, real| real,
+                    ),
+                ),
+                ("xlsb numbers", xlsb(&xlsb_sheet(&|c| xlsb_number(c, 1.0)))),
+                ("xlsb text", xlsb(&xlsb_sheet(&|c| xlsb_text(c, "ab")))),
+            ];
+            let failed: Vec<String> = cases
+                .into_iter()
+                .filter_map(
+                    |(what, book)| match Sheet::read_within(Input::Bytes(&book), budget) {
+                        Ok(read) if read.range.get_size() == (rows as usize, cols as usize) => None,
+                        Ok(read) => Some(format!("{what}: read as {:?}", read.range.get_size())),
+                        Err(e) => Some(format!("{what}: {e}")),
+                    },
+                )
+                .collect();
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// A sheet that passes held to its records and is refused once credited by place: one long
+        /// shared string written to one cell again and again is a cell's string, not ten thousand,
+        /// so the text it would hold is far more than the text the file writes allows. The same
+        /// sheet is read under the real budget, as the one cell it is.
+        #[test]
+        fn text_written_to_one_cell_again_and_again_is_refused_once_credited_by_place() {
+            let budget = 256 * 1024;
+            let long = "x".repeat(100);
+            let book = workbook_with(
+                &format!(
+                    r#"<row r="1">{}</row>"#,
+                    r#"<c r="A1" t="s"><v>0</v></c>"#.repeat(10_000)
+                ),
+                Some(&[long.as_str()]),
+                zip::CompressionMethod::Deflated,
+                |_, real| real,
+            );
+            // Held to its records, it passes: 10,000 strings allow the text they copy.
+            let by_records = grid::Grids {
+                cells: 1,
+                written: 10_000,
+                text: 10_000 * 100,
+                texts: 10_000,
+                text_written: 100,
+                ..grid::Grids::default()
+            };
+            assert!(by_records.turns_on_credit(budget), "{by_records:?}");
+            let err = Sheet::read_within(Input::Bytes(&book), budget)
+                .err()
+                .expect("credited by place, its text is refused");
+            assert!(matches!(err, EngineError::TooLarge(_)), "{err}");
+            assert!(err.to_string().contains("of text"), "{err}");
+            let read = Sheet::read_within(Input::Bytes(&book), GRID_BUDGET).unwrap();
+            assert_eq!(read.range.get_size(), (1, 1));
+        }
+
+        /// CONFIG's spreadsheet row names the cells a sheet may span as calamine 0.39's: a version
+        /// that builds another count fails here until the doc says it.
+        #[test]
+        fn the_cell_count_config_names_is_calamines() {
+            assert_eq!(calamine::MAX_CELLS, 100_000_000);
+            let config = include_str!("../../docs/CONFIG.md");
+            assert!(
+                config.contains("(100,000,000 cells in calamine 0.39)"),
+                "CONFIG's spreadsheet row names the count"
+            );
         }
 
         /// A sheet whose few values lie far apart is refused before its grid is built, in every
