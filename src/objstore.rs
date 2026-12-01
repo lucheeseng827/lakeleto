@@ -1429,6 +1429,7 @@ fn build_listing(dir: &str, base: &str, res: ListResult) -> DirListing {
             });
         }
     }
+    crate::source::hide_notes(&mut entries);
     entries.sort_by(|a, b| {
         (a.kind == "file").cmp(&(b.kind == "file")).then_with(|| {
             a.name

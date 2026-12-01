@@ -14,7 +14,7 @@ no account or server.
 > built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), data contracts
 > (`contracts`, from 0.6) and the zstd, bzip2, xz and Brotli decoders (`compression`), so the commands below
 > are just `lakeleto …` — no `--features` flag needed. If you build from source, add
-> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts`.
+> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts,zip,excel`.
 
 ---
 
@@ -443,6 +443,53 @@ assertion, and the row count and null counts as metrics. No row or value is sent
 unless an endpoint is given, and an endpoint that is down costs a warning, never the command's
 result. [OpenLineage events](CONFIG.md#openlineage-events) has what each event holds and how
 tables are named.
+
+### Open data: ZIP downloads, `.data` files, ARFF and spreadsheets
+
+Datasets from the UCI Machine Learning Repository, and many from other portals, come as a ZIP
+holding a header-less `.data` file, a `;`-separated CSV, a Weka `.arff` or a spreadsheet
+(`ops/open_data_oracle.py` checks 28 files from 22 popular UCI datasets against pandas and
+scipy). Each opens as it is downloaded:
+
+```bash
+lakeleto open phishing+websites.zip                # its one table: Training Dataset.arff
+lakeleto schema iris.zip                           # iris.zip holds 2 tables: open one by its path …
+lakeleto head iris.zip/iris.data                   # header-less: columns column_1 … column_5
+lakeleto head bank+marketing.zip/bank.zip/bank-full.csv   # a ZIP inside a ZIP, `;`-separated
+lakeleto query 'SELECT "Result", count(*) FROM t GROUP BY 1' --table t=phishing+websites.zip
+lakeleto open "default of credit card clients.xls" # a spreadsheet's first sheet
+```
+
+- **A ZIP** opens as its one table. A `.txt`, `.dat` or `.test` in it counts only when nothing
+  else does, since a dataset often ships its notes as `.txt`. With more than one, Lakeleto lists
+  them with the path to open each by: the archive's path, then the table's inside it. The browser
+  shows an archive as a folder. Nothing is extracted to disk.
+- **Plain-text tables** (`.data`, `.test`, `.txt`, `.dat`) are sniffed:
+  - the separator, including runs of spaces;
+  - whether the first row is a header;
+  - lines before the table, such as `adult.test`'s `|1x3 Cross validator`;
+  - the spaces after each comma;
+  - `?`, which the UCI repository writes for a missing value.
+
+  `schema` says what it found, on its `read as:` line. A first row is a header when it is text
+  over columns of numbers, or names of another length than a column whose values all share one.
+  A file whose every column is text of varying length cannot show its header that way: it reads
+  as having none, its first row data, and `read as:` says `with no header`. Column names are in
+  the dataset's `.names` file, which is prose, so a table without a header is `column_1`,
+  `column_2`… (rename in SQL: `SELECT column_1 AS sepal_length …`). The browser and MCP's `list`
+  show a `.txt` or `.dat` only in a folder that holds no other table, since it is so often the
+  notes beside one; it opens by its path either way.
+- **A CSV split on `;`**, as Excel writes it in much of Europe, is read on its `;`. Text in
+  Windows-1252 rather than UTF-8 is read as such, told by its first 64 KiB.
+- **ARFF** reads as its header declares. Nominal values that look like numbers (`{-1,1}`) stay the
+  labels they are; `CAST` them in SQL to compute with them.
+- **Spreadsheets** read their first sheet with cells: `read as:` names it and the workbook's other
+  sheets. The header is the widest row of text above the data: a title above it is skipped, and a
+  row of text below it is data. A column of numbers, dates or booleans is typed so; a column that
+  mixes kinds is text.
+- A column the first rows read as whole numbers, which turns out to hold `77.5` further down, is
+  read as numbers with a fraction: the whole file's types are used once a value does not fit.
+- Reading a URL (`https://…zip`) is not supported yet: download the file first.
 
 ### Compressed files, and Arrow files from Python
 

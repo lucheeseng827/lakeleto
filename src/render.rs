@@ -847,6 +847,10 @@ pub fn schema(s: &TableSchema, output: Output) -> Result<String> {
     if let Some(path) = &s.records_path {
         out.push_str(&format!("records: {path}\n"));
     }
+    // Only when Lakeleto chose how to read it — a sniffed dialect, a workbook's sheet — say how.
+    if let Some(read_as) = &s.read_as {
+        out.push_str(&format!("read as: {read_as}\n"));
+    }
     out.push_str(&format!(
         "engine : {}\nrows   : {}\ncolumns: {}\n\n",
         s.engine,

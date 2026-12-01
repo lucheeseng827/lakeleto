@@ -388,6 +388,9 @@ impl Tools {
         if let Some(records) = &schema.records_path {
             out["records_path"] = json!(records);
         }
+        if let Some(read_as) = &schema.read_as {
+            out["read_as"] = json!(read_as);
+        }
         if let Some(credentials) = &schema.credentials {
             out["credentials"] = json!(credentials);
         }

@@ -143,6 +143,23 @@ mod sql {
     use lakeleto::engine::sql::DataFusionEngine;
     use lakeleto::{NamedSource, RowBatch};
 
+    /// How many of `requests` download an object: GETs of it whole. A GET of its first 64 KiB
+    /// alone is the dialect sniff that decides whether DataFusion reads it as Lakeleto does, made
+    /// once a version of the object; any other ranged GET fails the count.
+    fn downloads(requests: &[String]) -> usize {
+        let gets: Vec<&String> = requests.iter().filter(|r| r.starts_with("GET ")).collect();
+        let heads = gets.iter().filter(|r| r.contains(" bytes=")).count();
+        assert!(heads <= 1, "{requests:?}");
+        for head in gets.iter().filter(|r| r.contains(" bytes=")) {
+            let end: u64 = head
+                .rsplit_once("bytes=0-")
+                .and_then(|(_, end)| end.parse().ok())
+                .unwrap_or_else(|| panic!("not a read of the first bytes: {head}"));
+            assert!(end < 64 * 1024, "{head}");
+        }
+        gets.len() - heads
+    }
+
     /// The object at `key`, as table `t`.
     fn table(key: &str) -> [NamedSource; 1] {
         [NamedSource {
@@ -310,12 +327,12 @@ mod sql {
             assert_eq!(first_id(&res.batch), first, "sorted by {column}");
             // Registering the table infers its schema from the object's first rows, in a GET of
             // its own; the window's one pass is the other.
-            let gets = s3
-                .requests()
-                .iter()
-                .filter(|r| r.starts_with("GET "))
-                .count();
-            assert_eq!(gets, 2, "sorted by {column}: {:?}", s3.requests());
+            assert_eq!(
+                downloads(&s3.requests()),
+                2,
+                "sorted by {column}: {:?}",
+                s3.requests()
+            );
         }
     }
 
@@ -363,12 +380,7 @@ mod sql {
         assert_eq!(ids, want[offset..offset + 10]);
         // Registering the table infers its schema from the object's first rows, in a GET of its
         // own; the window's first pass is the other.
-        let gets = s3
-            .requests()
-            .iter()
-            .filter(|r| r.starts_with("GET "))
-            .count();
-        assert_eq!(gets, 2, "{:?}", s3.requests());
+        assert_eq!(downloads(&s3.requests()), 2, "{:?}", s3.requests());
     }
 
     /// A sorted window deep into a JSON object, past the 50,000 rows a one-pass read would keep,

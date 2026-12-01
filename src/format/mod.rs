@@ -8,9 +8,13 @@
 //! ([`crate::engine::readable_formats`], [`crate::engine::sql_registers`]) are read off the same
 //! registry, so they cannot drift from what is actually readable.
 
+pub(crate) mod archive;
+pub(crate) mod arff;
 pub(crate) mod arrow;
 pub(crate) mod codec;
 pub(crate) mod csv;
+pub(crate) mod dialect;
+pub(crate) mod excel;
 pub(crate) mod json;
 
 use std::collections::HashMap;
@@ -80,6 +84,9 @@ pub(crate) struct FileSchema {
     /// Where inside the file the rows come from, when the reader chose it rather than the caller:
     /// a JSON records member (`/data`). Reported so an unwrap is never silent.
     pub records_path: Option<String>,
+    /// How the file was read, when the reader chose: delimited text's sniffed dialect, when it is
+    /// not its format's own ([`crate::format::dialect::Dialect::describe`]), or a workbook's sheet.
+    pub read_as: Option<String>,
 }
 
 /// How the SQL engine reads a format. There is no "cannot": whatever a reader here opens, SQL can
@@ -141,6 +148,24 @@ pub(crate) trait FormatReader: Send + Sync {
     #[cfg_attr(not(feature = "sql"), allow(dead_code))]
     fn sql(&self, codec: Option<Codec>) -> SqlSupport;
 
+    /// Whether DataFusion's own reader, which [`SqlSupport::Native`] registers, reads `input` as
+    /// this reader does. Asked before a native registration: a delimited file in a dialect other
+    /// than its format's is read in passes instead.
+    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+    fn reads_natively(&self, _input: Input<'_>) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// How SQL reads this format from bytes it cannot name to DataFusion by a path — a table in
+    /// an archive: in passes through this reader. `None` for a format read only by seeking.
+    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+    fn passes(&self) -> Option<PassFn> {
+        match self.sql(None) {
+            SqlSupport::Streamed(pass) => Some(pass),
+            SqlSupport::Native => None,
+        }
+    }
+
     /// Whether this reader reads an object in a store itself ([`Input::Object`]): as its bytes
     /// arrive, or by the ranges a read needs. One that does not is handed the object's bytes,
     /// fetched whole for every read.
@@ -201,7 +226,15 @@ pub(crate) trait FormatReader: Send + Sync {
 }
 
 /// Every [`FormatReader`], in the order capability lists report them.
-static READERS: [&dyn FormatReader; 4] = [&csv::CSV, &csv::TSV, &json::JSON, &arrow::ARROW];
+static READERS: [&dyn FormatReader; 7] = [
+    &csv::CSV,
+    &csv::TSV,
+    &json::JSON,
+    &arrow::ARROW,
+    &arff::ARFF,
+    &csv::TEXT,
+    &excel::EXCEL,
+];
 
 /// The reader for `format`, if it is one of the registry's.
 pub(crate) fn reader(format: Format) -> Option<&'static dyn FormatReader> {
@@ -533,11 +566,24 @@ mod tests {
         };
         assert_eq!(
             formats(|r| r.streams_objects()),
-            [Format::Csv, Format::Tsv, Format::Json, Format::Arrow]
+            [
+                Format::Csv,
+                Format::Tsv,
+                Format::Json,
+                Format::Arrow,
+                Format::Arff,
+                Format::Text
+            ]
         );
         assert_eq!(
             formats(|r| r.compressible()),
-            [Format::Csv, Format::Tsv, Format::Json]
+            [
+                Format::Csv,
+                Format::Tsv,
+                Format::Json,
+                Format::Arff,
+                Format::Text
+            ]
         );
         assert!(formats(|r| r.compressible() && !r.streams_objects()).is_empty());
     }

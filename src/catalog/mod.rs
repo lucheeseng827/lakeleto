@@ -100,6 +100,9 @@ pub struct TableHandle {
     /// table's directory, which its files are under.
     #[cfg(feature = "catalog")]
     pub planner: Option<std::sync::Arc<dyn PlanTable>>,
+    /// The table's path inside the archive at `location`, for a table read from a ZIP. See
+    /// [`Source::member`].
+    pub member: Option<String>,
 }
 
 /// A table its catalog plans itself, from the catalog's own database: a DuckLake table, whose
@@ -170,7 +173,14 @@ impl TableHandle {
             storage: None,
             #[cfg(feature = "catalog")]
             planner: None,
+            member: None,
         }
+    }
+
+    /// This table, read from `member` of the archive at its location.
+    pub fn with_member(mut self, member: Option<String>) -> TableHandle {
+        self.member = member;
+        self
     }
 
     /// This table, compressed with `codec`.
@@ -214,6 +224,7 @@ impl TableHandle {
             codec: self.codec,
             json_path: None,
             flatten: None,
+            member: self.member,
         }
     }
 }

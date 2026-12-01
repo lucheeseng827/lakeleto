@@ -473,6 +473,14 @@ fn catalog_uri(uri: Option<&str>, metadata: Option<&str>) -> Option<String> {
     if percent_decoded(host).starts_with('/') {
         return None;
     }
+    // A `host` parameter is where the connection goes, whatever the authority says: a socket
+    // directory, or another server than the one the URL would name.
+    if url
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("host"))
+    {
+        return None;
+    }
     Some(bare_uri(metadata))
 }
 
@@ -868,7 +876,7 @@ mod tests {
     /// can name: not a SQLite file, a socket directory, or a scheme that names no server.
     #[cfg(feature = "catalog")]
     #[test]
-    fn a_ducklakes_sqlite_file_is_not_named_and_its_server_is() {
+    fn a_ducklakes_metadata_names_only_a_postgres_server() {
         for local in [
             "sqlite:///srv/lake/metadata.sqlite",
             "sqlite:/srv/lake/metadata.sqlite",
@@ -876,6 +884,8 @@ mod tests {
             "postgres://ana@%2Fvar%2Frun%2Fpostgresql/lake",
             "postgresql://%2ftmp/lake",
             "postgres:///lake?host=/var/run/postgresql",
+            "postgres://db.example.com/lake?host=/var/run/postgresql",
+            "postgres://db.example.com/lake?sslmode=require&HOST=other.example.com",
             "file:///srv/lake/metadata.duckdb",
             "duckdb:/srv/lake/metadata.duckdb",
             "/srv/lake/metadata.sqlite",

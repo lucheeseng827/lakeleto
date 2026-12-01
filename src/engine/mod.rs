@@ -73,6 +73,12 @@ pub struct TableSchema {
     /// Omitted otherwise, and defaulted when a peer that predates it omits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records_path: Option<String>,
+    /// How the file was read, when the reader chose what its format alone does not say: delimited
+    /// text's sniffed dialect (`;`-separated, with no header, a preamble skipped), or the sheet a
+    /// workbook was read from. So a reading Lakeleto chose is never silent. Omitted otherwise, and
+    /// defaulted when a peer that predates it omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_as: Option<String>,
     /// Whose credentials read the files, for a table a catalog serves from an object store:
     /// `vended` (by the catalog, for this table), `catalog` (the storage keys configured for it) or
     /// `ambient` (this machine's own). Omitted for every other source, and defaulted when a peer
@@ -776,6 +782,7 @@ pub fn build_table_schema(
         engine: engine.to_string(),
         row_count,
         records_path: None,
+        read_as: None,
         credentials: None,
         columns,
     }

@@ -23,7 +23,9 @@ publishes:
 - the `lakeleto` crate on crates.io;
 - a Homebrew formula (`brew install lucheeseng827/lakeleto/lakeleto`).
 
-It ships the lean, pure-Rust **local reader** engine (Parquet, CSV/TSV, JSON and Arrow IPC) behind a
+It ships the lean, pure-Rust **local reader** engine (Parquet, CSV/TSV, JSON, Arrow IPC, plain-text
+tables such as the UCI repository's `.data` files, and Weka ARFF; tables inside ZIP downloads with
+`--features zip`, spreadsheets with `--features excel`) behind a
 single [`Engine`](src/engine/mod.rs) trait, with `schema` / `head` / `profile` / `info`
 commands, table/JSON/NDJSON/CSV output, a virtualized-grid SPA (`--features serve`), an
 opt-in DataFusion **SQL** engine (`--features sql`, read-only), a self-contained **Iceberg**

@@ -861,31 +861,26 @@ fn format_tsv_override_selects_tab_for_any_filename() {
     let path = dir.path().join("data.csv");
     std::fs::write(&path, "id\tname\n1\tAda\n2\tGrace\n").unwrap();
 
-    // Detected as CSV → comma → the whole tab-delimited header collapses into one column.
+    // Detected as CSV → commas do not split it, so it is sniffed as tab-separated, and says so.
     let detected = Source::detect(&path).unwrap();
     assert_eq!(detected.format, Format::Csv);
+    let sniffed = LocalReaderEngine::default()
+        .schema(&RequestContext::detached(), &detected)
+        .unwrap();
+    assert_eq!(sniffed.columns.len(), 2, "as CSV, sniffed onto its tabs");
     assert_eq!(
-        LocalReaderEngine::default()
-            .schema(&RequestContext::detached(), &detected)
-            .unwrap()
-            .columns
-            .len(),
-        1,
-        "as CSV the tabbed header is a single column"
+        sniffed.read_as.as_deref(),
+        Some("tab-separated, with a header")
     );
 
-    // Explicit `--format tsv` override → tab → two columns.
+    // Explicit `--format tsv` override → tab → two columns, in the format's own dialect.
     let source = Source::resolve(&path, Some("tsv")).unwrap();
     assert_eq!(source.format, Format::Tsv);
-    assert_eq!(
-        LocalReaderEngine::default()
-            .schema(&RequestContext::detached(), &source)
-            .unwrap()
-            .columns
-            .len(),
-        2,
-        "override must split on tabs"
-    );
+    let schema = LocalReaderEngine::default()
+        .schema(&RequestContext::detached(), &source)
+        .unwrap();
+    assert_eq!(schema.columns.len(), 2, "override must split on tabs");
+    assert_eq!(schema.read_as, None);
 }
 
 #[test]

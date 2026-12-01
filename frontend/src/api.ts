@@ -122,7 +122,10 @@ export interface Listing { dir: string; parent?: string | null; entries: Entry[]
 export interface SchemaResp { source: string; format: string; engine: string; row_count?: number | null; columns: Column[];
   /** Where in a JSON document the rows come from (`/data`): the member the reader detected, or the
    *  path it was given. Absent when the rows are the file as it is. */
-  records_path?: string | null; }
+  records_path?: string | null;
+  /** How the file was read, when Lakeleto chose: a sniffed text dialect (`;`-separated, with no
+   *  header), or the sheet a workbook was read from. Absent otherwise. */
+  read_as?: string | null; }
 export interface InfoResp { path: string; format: string; engine: string; size_bytes?: number | null; row_count?: number | null; columns: number; }
 export interface RowsResp {
   columns: Column[]; offset: number; num_rows: number; matched_rows: number;

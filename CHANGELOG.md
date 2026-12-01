@@ -17,8 +17,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     in Mozilla's roots, such as a private CA or Amazon RDS's, until `sslrootcert` names that CA.
 - **OpenLineage events never carry a path from a DuckLake's `metadata`.** Only a Postgres server,
   named by its host and without the login, is sent as `metadataUri`. Anything else, a SQLite file
-  or a Postgres reached through a socket directory named as its host, is sent with none, and its
-  table's symlink is named in `catalog://<name>`.
+  or a Postgres reached through a socket directory named as its host (or a `host` parameter), is
+  sent with none, and its table's symlink is named in `catalog://<name>`.
 - **An `s3://` read under options that read no environment and name no credential source is
   refused**, instead of being signed with the host's role from instance metadata. This is the
   case for options built with `StoreOptions::empty()` that carry no keys, such as an embedding
@@ -28,6 +28,32 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Azure reads are not held to this yet.
 
 ### Added
+- **Open data opens as it is downloaded.** A UCI Machine Learning Repository download (its
+  phishing websites dataset among them), or another portal's file shaped like one: a ZIP holding a
+  header-less `.data`, a `;`-separated CSV, a Weka `.arff` or a spreadsheet. Checked against
+  pandas and scipy on 28 files from 22 popular UCI datasets — rows, columns, non-null counts and
+  numeric sums.
+  - **Tables in ZIP archives** (`--features zip`, in the release binaries): `data.zip/iris.data`,
+    through a ZIP inside one, or `data.zip` alone for its one table. Read as it inflates, under
+    `--max-decompressed` and checked against its checksum, nothing extracted to disk. The browser
+    lists an archive as a folder; `--root` confines the archive.
+  - **Plain-text tables** (`.data`, `.test`, `.txt`, `.dat`, format `text`): the separator (runs of
+    spaces among them), a header or none (`column_1`…), lines before the table, spaces after each
+    separator and `?` as missing, sniffed from the first 64 KiB. A row whose every field is empty or
+    `?` is skipped. A `.txt` or `.dat` is listed only
+    in a folder with no other table, as a dataset's notes so often are one.
+  - **A `.csv` split on `;`, a tab or `|`** when commas do not split it, and text in Windows-1252 (told by its first 64 KiB),
+    are read as they are. A comma CSV reads as before.
+  - **Weka ARFF** (`.arff`): typed by its header; dense and sparse rows.
+  - **Spreadsheets** (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`; `--features excel`, in the release
+    binaries): the first sheet with cells, its header the widest row of text above the data, each
+    column typed by its cells.
+  - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`
+    (`` `;`-separated, with a header ``, `sheet `Data`, header in row 2`), and `/v1/schema` and the
+    UI carry it as `read_as`.
+  - **A value past the sampled rows that their types do not fit** (`77.5` in a column of whole
+    numbers) widens the file's schema in the grid and in SQL, as JSON's already did, for a sniffed
+    text file, a non-comma CSV and a compressed one. A comma CSV read by DataFusion is not.
 - **DuckLake catalogs, read only.** A catalog with `type = "ducklake"` and `metadata` naming its
   SQLite or Postgres database (`sqlite:///path/metadata.sqlite`, `postgres://…`) serves its tables
   as `catalog://<name>/<schema>/<table>`, everywhere a `catalog://` reference goes, the SQL engine

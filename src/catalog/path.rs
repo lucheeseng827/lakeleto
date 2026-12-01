@@ -1,6 +1,6 @@
 //! [`PathCatalog`]: the catalog of names that are locations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "catalog")]
 use super::CatalogRef;
@@ -85,10 +85,22 @@ impl PathCatalog {
                 Some(_) => Ok(source),
             };
         }
+        let fmt = Format::parse(format).ok_or_else(|| unknown_format(format))?;
+        // A table in an archive is read as the format named, from the archive.
+        if let Some((archive, member)) = crate::format::archive::locate(path)? {
+            if !crate::format::archive::readable_in_archive(fmt) {
+                return Err(EngineError::UnsupportedFormat {
+                    detail: format!(
+                        "{} is in a ZIP archive, and {fmt} is read by seeking in the file: \
+                         extract it first",
+                        path.display()
+                    ),
+                });
+            }
+            return Ok(Source::with_format(archive, fmt).with_member(Some(member)));
+        }
         // The name still says how the bytes are compressed, whatever format they hold.
-        Format::parse(format)
-            .map(|fmt| Source::with_format(path, fmt).with_codec(codec_of(path)))
-            .ok_or_else(|| unknown_format(format))
+        Ok(Source::with_format(path, fmt).with_codec(codec_of(path)))
     }
 
     /// List an object-store prefix as the call's identity, else as this catalog's posture allows.
@@ -131,6 +143,10 @@ impl Catalog for PathCatalog {
         if let Some(uri) = namespace.to_str().filter(|s| is_object_uri(s)) {
             return self.list_prefix(ctx, uri);
         }
+        // An archive, or a folder in one, lists its tables at the paths they are read by.
+        if let Some(listing) = crate::format::archive::listing(namespace)? {
+            return Ok(listing);
+        }
         let base = namespace;
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(base)? {
@@ -163,6 +179,15 @@ impl Catalog for PathCatalog {
                     format,
                     size: None,
                 });
+            } else if cfg!(feature = "zip") && crate::format::archive::is_archive_name(&path) {
+                // An archive is browsed into, as a folder of its tables.
+                entries.push(DirEntry {
+                    name,
+                    path: path.display().to_string(),
+                    kind: "dir",
+                    format: None,
+                    size: meta.map(|m| m.len()),
+                });
             } else if let Some((fmt, _)) = format_from_name(&path) {
                 // By the whole name, so a compressed file (`t.csv.gz`) is listed as what it holds.
                 entries.push(DirEntry {
@@ -174,6 +199,7 @@ impl Catalog for PathCatalog {
                 });
             }
         }
+        crate::source::hide_notes(&mut entries);
         // Dirs first, then files; alphabetical within each group.
         entries.sort_by(|a, b| {
             (a.kind == "file").cmp(&(b.kind == "file")).then_with(|| {
@@ -309,6 +335,12 @@ impl Catalog for PathCatalog {
             });
         }
 
+        // A table inside a ZIP archive (`data.zip/iris.csv`), or an archive's one table: read from
+        // the archive, whose path the source keeps.
+        if let Some((archive, member)) = crate::format::archive::locate(path)? {
+            return archive_table(archive, member);
+        }
+
         if path.is_dir() {
             // A Delta Lake table has a `_delta_log/` transaction log. Check this BEFORE the plain
             // parquet-dir fallback — a Delta table's data files are Parquet, so without this it
@@ -346,6 +378,22 @@ impl Catalog for PathCatalog {
         // No/unknown extension: sniff the magic bytes.
         let format = sniff_magic(path)?;
         Ok(TableHandle::new(path, format))
+    }
+}
+
+/// The table `member` of the archive at `archive`, by its name's format: [`archive::locate`]
+/// resolved it to a table, so its name gives a format a member is read as.
+///
+/// [`archive::locate`]: crate::format::archive::locate
+fn archive_table(archive: PathBuf, member: String) -> Result<TableHandle> {
+    match format_from_name(Path::new(&member)) {
+        Some((format, None)) => Ok(TableHandle::new(archive, format).with_member(Some(member))),
+        _ => Err(EngineError::UnsupportedFormat {
+            detail: format!(
+                "cannot infer the format of {member} in {}: pass `--format`",
+                archive.display()
+            ),
+        }),
     }
 }
 

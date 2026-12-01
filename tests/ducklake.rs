@@ -855,7 +855,10 @@ fn a_postgres_catalog_off_this_machine_is_reached_over_tls_only() {
         .to_string();
     read_done.store(true, Ordering::SeqCst);
     let Some((request, rest)) = server.join().unwrap() else {
-        panic!("the read never reached the server (is `PGSSLMODE` or `PGHOSTADDR` set?): {err}");
+        panic!(
+            "the read never reached the server, or it timed out (is `PGSSLMODE` or `PGHOSTADDR` \
+             set?): {err}"
+        );
     };
     // An SSLRequest: length 8, code 80877103.
     assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);

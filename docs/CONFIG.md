@@ -132,13 +132,22 @@ method is a JSON-RPC error instead (`-32602`, `-32601`).
 Format detection order (`src/source.rs`): **object-store URI → directory shape →
 extension → magic bytes**. Override with `--format` / `?format=` (accepts
 `parquet`/`pq`, `csv`, `tsv`, `json`/`ndjson`/`jsonl`/`geojson`, `arrow`/`arrows`/`feather`/`ipc`,
-`iceberg`).
+`text`/`txt`/`data`/`dat`, `arff`, `excel`/`xlsx`/`xls`/`ods`, `iceberg`).
+
+When Lakeleto chooses how to read a file — a separator it sniffed, a header it found or did not,
+lines it skipped, the sheet it read — `schema` says so on a `read as:` line, and `/v1/schema`
+(and MCP's `describe`) carries it as `read_as`. A file read in its format's own dialect (a comma CSV with a
+header) has none.
 
 | Input | How it's recognized | Read by |
 |---|---|---|
 | `.parquet` / `.pq` file | extension, or `PAR1` magic bytes when the extension is unknown | local (default): pages compressed with Snappy, gzip or LZ4 in every build, zstd (Polars' default) and Brotli with `--features compression`, and zstd with `iceberg` too; a codec the build lacks is refused, naming the feature. `schema`, `info` and `profile --fast` read only the footer, so they read any codec. |
-| `.csv` file | extension | local (default) |
+| `.csv` file | extension. Comma-separated under a header; when commas do not split its lines and `;`, a tab or `|` does, that is the separator (Europe's CSV, `winequality-red.csv`), and a row whose every field is empty is skipped (a comma CSV keeps it, as nulls). Text whose first 64 KiB is not UTF-8 is read as Windows-1252; a byte past them that is not UTF-8, in a file whose first 64 KiB are, fails the read. | local (default); `sql` natively for a comma CSV, through the local reader otherwise |
 | `.tsv` file | extension (read tab-delimited); `--format tsv` forces tab for any name | local (default) |
+| Plain-text table: `.data`, `.test`, `.txt`, `.dat` | extension; the separator (`,` `;` tab `\|`, or runs of spaces and tabs), the header (text over columns of numbers; `column_1`… when there is none), lines before the table, spaces after each separator and `?` as missing are sniffed from the first 64 KiB, as the UCI repository writes its files. Text that splits into no table is refused. A row whose every field is empty or `?` is skipped, as the UCI files' trailing `;;;;` rows are. A listing (the browser, `/v1/list`, MCP's `list`) shows a `.txt` or `.dat` only in a folder that holds no other table. | local (default); `sql` through the local reader |
+| Weka ARFF: `.arff` | extension; the header declares each column: `numeric`/`real` → Float64, `integer` → Int64, nominal (`{a,b}`) and `string` → text, `date` in ARFF's default form → Timestamp. Dense and sparse rows, `?` missing. | local (default); `sql` through the local reader |
+| Spreadsheet: `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | extension; the first sheet with cells, its header the widest row of text above the typed rows (a title above it is skipped; a row of text below it is data; of two as wide, the first), or the first row when text runs past ten rows or makes up the sheet, each column typed by its cells (whole numbers Int64, numbers Float64, dates Timestamp, booleans, mixed → text). Read whole: a file over 512 MiB is refused, and so is a `.xlsx`, `.xlsm`, `.xlsb` or `.ods` whose ZIP directory declares more than 512 MiB inflated. That limit trusts the sizes the file declares, so a file that understates them is inflated past it. | `--features excel` (the release binaries have it); `sql` through the local reader |
+| A table in a ZIP: `data.zip/iris.data`, or `data.zip` alone | a path whose nearest existing ancestor is a `.zip` file names a member, through ZIPs inside it too (`outer.zip/inner.zip/t.csv`). The archive alone opens its one table — a `.txt`, `.dat` or `.test` only when it holds no other — and otherwise lists them with the paths to open. Hidden files and `__MACOSX` are skipped. The browser lists an archive as a folder. | `--features zip` (the release binaries have it). A member is inflated as it is read, each read stopping at `--max-decompressed`, and checked against its checksum; a ZIP inside one is opened in memory, under 512 MiB. Stored and deflated members are read; an encrypted one, another method, and Parquet or Arrow inside an archive (read by seeking) are refused, naming why. `--root` confines the archive. |
 | `.json` / `.ndjson` / `.jsonl` / `.geojson` | extension; the layout comes from the bytes — see [JSON layouts](#json-layouts) | local (default); `sql` through the local reader, streamed — from an object store too |
 | Arrow IPC: `.arrow` / `.feather` / `.ipc` file, `.arrows` stream | extension, or `ARROW1` magic bytes when the extension is unknown; which framing a file has, its first bytes say, whatever it is called | local (default): a file by its footer, so its row count is exact and a window reads only the record batches it covers, from an object store by ranged requests; a stream front to back. Buffers compressed with LZ4 (pyarrow's Feather default) read in every build, zstd with `--features compression`. Feather v1 is not read. `sql` natively. |
 | Directory of `.parquet` files | a dir with `.parquet` files (recursive; `foo.parquet/part-*` splits and Hive `key=value` partition subdirs); `_`/`.` sidecars skipped, columns unioned, partition keys become columns | local (default) |
@@ -496,7 +505,7 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 
 | Feature | Turns on | Adds |
 |---|---|---|
-| *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
+| *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, plain-text tables (`.data`, `.txt`…), Weka ARFF, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
 | `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg, Delta and Parquet directories through the local reader, loaded into memory for the query. |
 | `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), schema evolution, statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
 | `catalog` | Iceberg REST catalogs and DuckLakes (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. A DuckLake's catalog database needs `sqlite` or `postgres` too, as the release binaries have. |
@@ -506,12 +515,14 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 | `mcp` | `lakeleto mcp` (no new crate) | The MCP server for agents: [`mcp` tools](#mcp-tools) over stdio, read-only. Its tools read what the build's other features read. |
 | `parquet-out` | Parquet output from the CLI (no new crate) | `-o parquet`, and `--out` to a `.parquet` file. Every build writes the Arrow formats (`-o arrow`, `-o arrows`); Parquet is a feature because its writer is about 530 KB of the default build. |
 | `compression` | zstd, bzip2, xz and Brotli (zstd, bzip2, liblzma, brotli; zstd and xz are C) | `.zst`, `.bz2` and `.xz` text, zstd-compressed buffers in Arrow files, and Parquet pages compressed with zstd (Polars' default) or Brotli. gzip text, and Snappy, gzip and LZ4 Parquet, read in every build. With `sql` it adds no crate, as DataFusion links the same four. |
+| `zip` | tables inside ZIP archives (zip, crc32fast; members are inflated by flate2, which every build links) | `data.zip/iris.data`, through a ZIP inside one, or `data.zip` alone for its one table; a `.zip` listed as a folder by the browser, `/v1/list` and MCP. See [Supported inputs](#supported-inputs). |
+| `excel` | spreadsheets (calamine, which brings zip) | `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`: the first sheet with cells, its header found and its columns typed by their cells. |
 | `flight` | `lakeleto flight` (arrow-flight, tonic; brings `sql`) | The read-only [Flight SQL server](#flight-sql-server) for ADBC and JDBC clients. arrow-flight is held to the Arrow version in the lock. |
 | `openlineage` | OpenLineage events (reqwest) | `--openlineage` and `OPENLINEAGE_URL`: `check`, `diff` and exports sent as runs. Off unless an endpoint is given. See [OpenLineage events](#openlineage-events). |
 | `duckdb` | *(inert — no code)* | Nothing, and nothing is planned: the `sql` (DataFusion) engine covers what a DuckDB backend would. A no-op feature. |
 
 The release binaries and the published image are built with
-`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts`
+`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel`
 (`contracts` from 0.6), and the Windows and macOS installers add `desktop`. The container image the
 [`Dockerfile`](../Dockerfile) builds from source has
 `--features serve,sql,iceberg,object-store,catalog,mcp,compression`.
@@ -730,7 +741,7 @@ delivered, so its stream keeps its place among the four until then, as any other
 |---|---|---|
 | `GET` | `/healthz` | Liveness (`ok`); always open, even with a token. |
 | `GET` | `/v1/engines` | The protocol version, what each engine does, the server's limits, and the endpoints it answers (see [below](#the-protocol-version-and-v1engines)). |
-| `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count. |
+| `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count, and `read_as` when Lakeleto chose how to read the file (a sniffed separator or header, the sheet it read). `path` may name a table inside a ZIP: `d.zip/data/t.csv`. |
 | `GET` | `/v1/info?path=&format=` | Format (`ducklake` for a DuckLake table), engine, size, rows, columns. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
 | `GET` | `/v1/profile?path=&scan=&format=&distributions=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution; `distributions=false` leaves them out). |
@@ -739,7 +750,7 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
 | `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
-| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. |
+| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat` is listed only in a folder with no other table. |
 | `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
 

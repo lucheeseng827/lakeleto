@@ -111,6 +111,8 @@ pub(crate) fn validate(config: &CatalogConfig) -> std::result::Result<(), String
     // refused here, at load, as it is at a read.
     #[cfg(feature = "postgres")]
     if metadata.to_ascii_lowercase().starts_with("postgres") {
+        // `metadata_pg_options` only validates the URL and the TLS it asks for, so either error
+        // here is a configuration error.
         crate::engine::database::metadata_pg_options(metadata).map_err(|e| match e {
             // The caller names the catalog; the kind of error is a read's business.
             EngineError::Forbidden(why) | EngineError::Query(why) => why,

@@ -4420,3 +4420,53 @@ fn a_saved_query_export_refuses_a_remote_engine() {
         "{body}"
     );
 }
+
+/// A table inside a ZIP under `--root` reads, and lists, by the path through the archive: the
+/// archive is what is confined. One outside the root is refused like any other file there.
+#[cfg(feature = "zip")]
+#[tokio::test]
+async fn a_table_in_an_archive_is_confined_by_the_archive() {
+    use std::io::Write;
+    let write_zip = |path: &std::path::Path| {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file("data/t.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"a,b\n1,2\n").unwrap();
+        zip.finish().unwrap();
+    };
+    let root = tempfile::tempdir().unwrap();
+    let inside = std::fs::canonicalize(root.path()).unwrap().join("d.zip");
+    write_zip(&inside);
+    let other = tempfile::tempdir().unwrap();
+    let outside = other.path().join("d.zip");
+    write_zip(&outside);
+
+    let (status, body) = get_json_on(
+        app_root(root.path().to_path_buf()),
+        &format!("/v1/schema?path={}/data/t.csv", inside.display()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["format"], "csv");
+    assert_eq!(body["columns"].as_array().unwrap().len(), 2);
+
+    let (status, body) = get_json_on(
+        app_root(root.path().to_path_buf()),
+        &format!("/v1/list?dir={}", inside.display()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"][0]["name"], "data");
+
+    for path in [
+        format!("{}/data/t.csv", outside.display()),
+        outside.display().to_string(),
+    ] {
+        let (status, _) = get_json_on(
+            app_root(root.path().to_path_buf()),
+            &format!("/v1/schema?path={path}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+}

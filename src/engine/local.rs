@@ -510,6 +510,10 @@ impl LocalReaderEngine {
         f: impl FnOnce(Input<'_>) -> Result<T>,
     ) -> Result<T> {
         source.require_decodable()?;
+        // A table in a ZIP archive: the member's bytes, inflated as they are read.
+        if let Some(member) = &source.member {
+            return crate::format::archive::with_member(&source.path, member, f);
+        }
         if let Some(codec) = source.codec {
             let stored = if source.is_remote() {
                 Stored::Object(Arc::from(self.remote_object(ctx, source)?))
@@ -2017,6 +2021,7 @@ impl Engine for LocalReaderEngine {
             let row_count = self.row_count(ctx, source)?;
             let mut ts = build_table_schema(source, self.name(), row_count, &schema);
             ts.records_path = file.records_path;
+            ts.read_as = file.read_as;
             return Ok(ts);
         }
         #[cfg(feature = "catalog")]

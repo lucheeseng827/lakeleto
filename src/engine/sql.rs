@@ -39,7 +39,7 @@ use super::{
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::format::codec::{Decompressed, Stored};
-use crate::format::{RemoteObject, SqlSupport};
+use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
 mod deep;
@@ -290,6 +290,25 @@ impl DataFusionEngine {
         Ok(Arc::new(crate::objstore::object_with(&uri, opts)?))
     }
 
+    /// Whether DataFusion's own reader reads `source` as `reader` does: asked of the file, or of
+    /// the object (its first bytes, in one request). A directory is a dataset DataFusion lists
+    /// itself.
+    fn reads_natively(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        reader: &dyn FormatReader,
+    ) -> Result<bool> {
+        if source.is_remote() {
+            let object = self.remote_object(ctx, source)?;
+            return reader.reads_natively(Input::Object(object.as_ref()));
+        }
+        if !source.path.is_file() {
+            return Ok(true);
+        }
+        reader.reads_natively(Input::File(&source.path))
+    }
+
     /// Without the `object-store` feature there is no store to look an object up in.
     #[cfg(not(feature = "object-store"))]
     fn remote_object(
@@ -338,8 +357,29 @@ impl DataFusionEngine {
         }
         // What this build cannot decompress, SQL refuses as the grid does.
         table.source.require_decodable()?;
-        let support =
-            crate::format::reader(table.source.format).map(|reader| reader.sql(table.source.codec));
+        // A table in an archive is read in passes, as its member's inflated bytes: DataFusion
+        // reads files by path.
+        if let Some(member) = &table.source.member {
+            let pass = crate::format::reader(table.source.format)
+                .and_then(|reader| reader.passes())
+                .ok_or_else(|| EngineError::unsupported_format(table.source.format, "sql"))?;
+            let at = member_at(&table.source.path, member)?;
+            streamed::register(session, table, pass, at, streams)?;
+            return match table.source.flatten {
+                Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
+                None => Ok(()),
+            };
+        }
+        let reader = crate::format::reader(table.source.format);
+        let mut support = reader.map(|reader| reader.sql(table.source.codec));
+        // A delimited file in another dialect than its format's — `;`-separated, say — is read in
+        // passes through the grid's reader, which reads it as it is: DataFusion's would split it
+        // on the format's own delimiter.
+        if let (Some(SqlSupport::Native), Some(reader)) = (support, reader) {
+            if !self.reads_natively(ctx, &table.source, reader)? {
+                support = reader.passes().map(SqlSupport::Streamed);
+            }
+        }
         if let Some(SqlSupport::Streamed(pass)) = support {
             let at = match table.source.codec {
                 // Decompressed as each pass reads it, under the same cap as the grid's reads: a
@@ -1255,13 +1295,31 @@ fn rows_into_topk(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     }
 }
 
+/// Where SQL reads the table `member` of the archive at `archive` from.
+#[cfg(feature = "zip")]
+fn member_at(archive: &std::path::Path, member: &str) -> Result<At> {
+    Ok(At::Member(Arc::new(
+        crate::format::archive::Member::open_in(
+            archive,
+            member,
+            crate::source::max_decompressed(),
+        )?,
+    )))
+}
+
+/// A build without `zip` has no table in an archive to read.
+#[cfg(not(feature = "zip"))]
+fn member_at(archive: &std::path::Path, _member: &str) -> Result<At> {
+    Err(crate::format::archive::needs_zip(archive))
+}
+
 /// Whether a sorted window over `source` is read in file order: in one pass, by key and then by
 /// each row's place in the file ([`Positioned`]). Numbering its rows keeps a TopK's threshold from
 /// the scan, which a CSV or TSV scan has no use for anyway; a Parquet scan skips row groups by it,
 /// so numbering would cost it that on every sort to save the pass only a tie needs. (A deep window
 /// numbers a Parquet file's rows all the same: its two passes have no TopK — [`Numbering`].)
 fn sorts_in_file_order(source: &Source) -> bool {
-    matches!(source.format, Format::Csv | Format::Tsv)
+    matches!(source.format, Format::Csv | Format::Tsv | Format::Text)
 }
 
 /// `sql` planned on `session` as far as a physical plan — at most `cap` rows of it, if given — with

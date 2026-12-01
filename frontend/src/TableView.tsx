@@ -242,6 +242,7 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
         <div style={pane}>
           <div style={{ color: "var(--muted)", fontSize: "var(--text-12)", marginBottom: 8 }}>
             source: {cleanPath(schema.source)} · format: {schema.format} · engine: {schema.engine} · rows: {fmtInt(schema.row_count)}
+            {schema.read_as ? <> · read as: {schema.read_as}</> : null}
           </div>
           <StatTable columns={[{ key: "name", label: "column" }, { key: "data_type", label: "type", type: true }, { key: "nullable", label: "null?" }]}
             rows={schema.columns.map((c) => ({ name: c.name, data_type: c.data_type, nullable: c.nullable ? "yes" : "no" }))} />
