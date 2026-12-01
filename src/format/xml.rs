@@ -21,8 +21,11 @@
 //! **What is refused.** quick-xml resolves no entity a document declares, so neither an external
 //! one (XXE) nor an expanding one (a "billion laughs") is read: a reference to one fails the read.
 //! A document nested deeper than [`MAX_DEPTH`], with more than [`MAX_PATHS`] distinct element
-//! paths, more than [`MAX_COLUMNS`] columns, or a row holding more than [`MAX_ROW`] bytes of values
-//! is refused, so what the survey keeps is bounded by those, not by the file. Text is read as
+//! paths or more than [`MAX_COLUMNS`] columns, or whose element names or columns' paths take more
+//! than [`MAX_ROW`] bytes in all, is refused. So is a row holding more than [`MAX_COLUMNS`] values
+//! or more than [`MAX_ROW`] bytes by an estimate of what is held of it, counted as it is read: its
+//! text and attribute values, and each element's and attribute's path and [`ENTRY_COST`] bytes
+//! besides. What the survey keeps is bounded by those, not by the file. Text is read as
 //! UTF-8, or as Windows-1252 where the declaration names ISO-8859-1 or Windows-1252; UTF-16 and
 //! other encodings are refused by name.
 
@@ -44,8 +47,12 @@ pub(crate) const MAX_PATHS: usize = 100_000;
 /// The most columns a document's rows may make: Excel's own.
 pub(crate) const MAX_COLUMNS: usize = 16_384;
 
-/// The most bytes of values one row may hold.
+/// The most bytes one row may hold: its values, and its elements' and attributes' paths.
 pub(crate) const MAX_ROW: usize = 64 * 1024 * 1024;
+
+/// What an element or attribute of a row is counted as holding besides its path's names: the
+/// key, the value's string and their places.
+pub(crate) const ENTRY_COST: usize = 64;
 
 /// The most bytes of surveys kept, the least recently used dropped first.
 const LAYOUT_BUDGET: usize = 64 * 1024 * 1024;
@@ -222,12 +229,23 @@ fn survey<'a>(
     let mut keys: Vec<Key> = Vec::new();
     let mut index: HashMap<Key, usize> = HashMap::new();
     let mut values = Vec::new();
+    // The bytes the columns' keys take, held twice (in order and by key).
+    let mut held = 0usize;
     while walker.next_row(&mut values).map_err(bad)? {
         for (key, _) in values.drain(..) {
             if !index.contains_key(&key) {
                 if keys.len() == MAX_COLUMNS {
                     return Err(bad(format!(
                         "its rows make more than {MAX_COLUMNS} columns"
+                    )));
+                }
+                held = held.saturating_add(
+                    2 * (ENTRY_COST + path_bytes(&key) + key.attr.as_ref().map_or(0, String::len)),
+                );
+                if held > MAX_ROW {
+                    return Err(bad(format!(
+                        "its columns' paths take more than {} MiB",
+                        MAX_ROW >> 20
                     )));
                 }
                 index.insert(key.clone(), keys.len());
@@ -308,6 +326,8 @@ fn rows_of(text: impl BufRead) -> std::result::Result<Vec<String>, String> {
     // The open elements' paths, and how many elements each holds so far.
     let mut open: Vec<(usize, u64)> = vec![(0, 0)];
     let mut buf = Vec::new();
+    // The bytes the paths' names take.
+    let mut names = 0usize;
     loop {
         buf.clear();
         let (start, end) = match xml.read_event_into(&mut buf).map_err(|e| e.to_string())? {
@@ -325,6 +345,13 @@ fn rows_of(text: impl BufRead) -> std::result::Result<Vec<String>, String> {
                 None => {
                     if paths.len() > MAX_PATHS {
                         return Err(format!("it holds more than {MAX_PATHS} element paths"));
+                    }
+                    names = names.saturating_add(key.1.len());
+                    if names > MAX_ROW {
+                        return Err(format!(
+                            "its element names take more than {} MiB",
+                            MAX_ROW >> 20
+                        ));
                     }
                     let id = paths.len();
                     paths.push(PathStats {
@@ -528,6 +555,9 @@ impl<R: BufRead> Walker<R> {
                         attr: None,
                         nth: *nth,
                     };
+                    // Its key is held while it is open and kept with its value: counted now, as
+                    // the `seen` path it may add is.
+                    charge(&mut size, &key, 2 * path_bytes(&key))?;
                     let at = out.len();
                     let attributed = attributes(&e, &key, out, &mut size)?;
                     let element = Open {
@@ -566,6 +596,31 @@ impl<R: BufRead> Walker<R> {
     }
 }
 
+/// The bytes `key`'s path names take, as held.
+fn path_bytes(key: &Key) -> usize {
+    key.path.iter().map(|name| name.len() + 24).sum()
+}
+
+/// `key`'s entry and `len` bytes more counted toward [`MAX_ROW`] for the row.
+fn charge(size: &mut usize, key: &Key, len: usize) -> std::result::Result<(), String> {
+    *size = size
+        .saturating_add(ENTRY_COST)
+        .saturating_add(key.attr.as_ref().map_or(0, String::len))
+        .saturating_add(len);
+    if *size > MAX_ROW {
+        return Err(format!("a row holds more than {} MiB", MAX_ROW >> 20));
+    }
+    Ok(())
+}
+
+/// One more value in the row `out` holds: a row holds no more than a document's columns.
+fn room(out: &[(Key, String)]) -> std::result::Result<(), String> {
+    if out.len() >= MAX_COLUMNS {
+        return Err(format!("a row holds more than {MAX_COLUMNS} values"));
+    }
+    Ok(())
+}
+
 /// `s` added to the open element's text, held to [`MAX_ROW`] for the row.
 fn text(open: &mut [Open], s: &str, size: &mut usize) -> std::result::Result<(), String> {
     *size = size.saturating_add(s.len());
@@ -587,6 +642,7 @@ fn close(element: Option<Open>, out: &mut Vec<(Key, String)>) -> std::result::Re
     let element = element.ok_or("an element closes that was not opened")?;
     let text = element.text.trim();
     if !text.is_empty() || !(element.parent || element.attributed) {
+        room(out)?;
         out.insert(element.at, (element.key, text.to_string()));
     }
     Ok(())
@@ -611,21 +667,14 @@ fn attributes(
             quick_xml::escape::EscapeError::UnrecognizedEntity(_, name) => refused(&name),
             e => e.to_string(),
         })?;
-        *size = size.saturating_add(value.len());
-        if *size > MAX_ROW {
-            return Err(format!(
-                "a row holds more than {} MiB of values",
-                MAX_ROW >> 20
-            ));
-        }
-        out.push((
-            Key {
-                path: key.path.clone(),
-                attr: Some(local(name).to_string()),
-                nth: key.nth,
-            },
-            value.trim().to_string(),
-        ));
+        let attr = Key {
+            path: key.path.clone(),
+            attr: Some(local(name).to_string()),
+            nth: key.nth,
+        };
+        charge(size, &attr, path_bytes(&attr) + value.len())?;
+        room(out)?;
+        out.push((attr, value.trim().to_string()));
         any = true;
     }
     Ok(any)
@@ -993,6 +1042,37 @@ mod tests {
         );
     }
 
+    /// What a row holds is counted as it is read, its elements' and attributes' paths with its
+    /// values: a row of many empty elements is refused at [`MAX_COLUMNS`] values, and a row of
+    /// deep elements by the bytes their paths take, before either is held whole.
+    #[test]
+    fn what_a_row_holds_is_counted_as_it_is_read() {
+        let empties = format!(
+            "<r><row>{}</row><row><a/></row></r>",
+            "<a/>".repeat(MAX_COLUMNS * 16)
+        );
+        let (err, peak) = crate::alloc_watch::peak(|| read(&empties).unwrap_err().to_string());
+        assert!(
+            err.contains(&format!("more than {MAX_COLUMNS} values")),
+            "{err}"
+        );
+        assert!(
+            peak < 8 * 1024 * 1024,
+            "{peak} bytes held for a row of empty elements"
+        );
+        let chain: String = (0..100)
+            .map(|i| format!("<e{i}>"))
+            .chain((0..100).rev().map(|i| format!("</e{i}>")))
+            .collect();
+        let deep = format!("<r><row>{}</row><row><x/></row></r>", chain.repeat(8000));
+        let (err, peak) = crate::alloc_watch::peak(|| read(&deep).unwrap_err().to_string());
+        assert!(err.contains("a row holds more than 64 MiB"), "{err}");
+        assert!(
+            peak < 8 * 1024 * 1024,
+            "{peak} bytes held for a row of deep elements"
+        );
+    }
+
     /// Requests that miss a document's survey together wait for the one survey and share it,
     /// rather than each walking the document twice alongside it.
     #[test]
@@ -1034,12 +1114,16 @@ mod tests {
         );
         let err = read(&deep).unwrap_err().to_string();
         assert!(err.contains("nested deeper"), "{err}");
-        let wide: String = (0..=MAX_COLUMNS)
-            .map(|i| format!("<c{i}>1</c{i}>"))
-            .collect();
-        let err = read(&format!("<r><row>{wide}</row><row/></r>"))
-            .unwrap_err()
-            .to_string();
+        // Columns past the cap over two rows, each within a row's.
+        let half = |from: usize, to: usize| -> String {
+            (from..to).map(|i| format!("<c{i}>1</c{i}>")).collect()
+        };
+        let wide = format!(
+            "<r><row>{}</row><row>{}</row></r>",
+            half(0, MAX_COLUMNS / 2 + 1),
+            half(MAX_COLUMNS / 2 + 1, MAX_COLUMNS + 1)
+        );
+        let err = read(&wide).unwrap_err().to_string();
         assert!(err.contains("columns"), "{err}");
         let paths: String = (0..=MAX_PATHS).map(|i| format!("<p{i}/>")).collect();
         let err = read(&format!("<r>{paths}</r>")).unwrap_err().to_string();
