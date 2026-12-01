@@ -50,8 +50,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Spreadsheets** (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`; `--features excel`, in the release
     binaries): the first sheet with cells, its header the widest row of text above the data, each
     column typed by its cells. Held to 512 MiB stored and inflated, a member that inflates past
-    the size it declares refused. A file is parsed once a version, not for each window of rows,
-    and kept when it fits in 256 MiB of parsed sheets.
+    the size it declares refused. A sheet's grid (every cell from its first value to its last;
+    in an `.xls` or `.ods`, with its formulas and every other sheet, all built at open) is held to
+    256 MiB unless at least one cell in four holds a value, so a few values far apart are refused
+    before the grid is built. A file is read as the format its bytes are, whatever its name. A
+    file is parsed once a version, not for each window of rows, and kept when it fits in 256 MiB
+    of parsed sheets.
   - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`
     (`` `;`-separated, with a header ``, `sheet `Data`, header in row 2`), and `/v1/schema` and the
     UI carry it as `read_as`.

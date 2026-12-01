@@ -121,8 +121,15 @@ liblzma = { version = "0.4", optional = true }
 # streams. Behind `zip`. Its version is the one `calamine` (`excel`) links, so the two share it.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"], optional = true }
 crc32fast = { version = "1", optional = true }      # a zip member's checksum, already linked by `flate2`
-# Excel and OpenDocument spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`), behind `excel`.
-calamine = { version = "0.39", optional = true }
+# Excel and OpenDocument spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`), behind `excel`. Held to
+# one release: `format::grid` counts an `.xls` or `.ods` sheet's grid the way this one builds it,
+# and a newer one is taken by bumping this with that count checked against it.
+calamine = { version = "=0.39.0", optional = true }
+# How large an `.xls` or `.ods` sheet's grid will be, counted from the file before `calamine`
+# builds every sheet of it at open: the compound file and XML readers `calamine` itself links, at
+# its versions, so the two add no crate.
+cfb = { version = "0.16", optional = true }
+quick-xml = { version = "0.42", optional = true }
 # Sniffed delimited text (`.data`, `;`-separated CSV): records read by the parser arrow-csv is
 # built on, so it adds no crate.
 csv = "1"
@@ -293,7 +300,7 @@ openlineage = ["dep:reqwest"]
 # `zip` reads a table inside a `.zip` (`data.zip/iris.data`), and `excel` spreadsheets (`.xlsx`,
 # `.xls`, `.xlsb`, `.ods`): the way open data ships. Both in the release set.
 zip = ["dep:zip", "dep:crc32fast"]
-excel = ["dep:calamine", "dep:zip"]
+excel = ["dep:calamine", "dep:zip", "dep:cfb", "dep:quick-xml"]
 # `flight` serves the tables named on its command line to Flight SQL clients — ADBC (Python, R, Go,
 # Java), JDBC tools, notebooks — read-only, through the SQL engine. Not in the release set yet.
 flight = ["sql", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:getrandom", "dep:base64", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]

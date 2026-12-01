@@ -15,6 +15,8 @@ pub(crate) mod codec;
 pub(crate) mod csv;
 pub(crate) mod dialect;
 pub(crate) mod excel;
+#[cfg(feature = "excel")]
+pub(crate) mod grid;
 pub(crate) mod json;
 
 use std::collections::HashMap;

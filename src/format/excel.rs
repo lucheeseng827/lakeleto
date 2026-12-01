@@ -15,6 +15,13 @@
 //! A workbook is read whole into memory, so it is held to [`MAX_BYTES`] as stored, and a zipped
 //! workbook (all but `.xls`) to the same inflated: by the sizes its directory declares, before
 //! `calamine` opens it, which the `zip` crate holds each member to as it inflates.
+//!
+//! `calamine` then holds a sheet as a dense grid from its first value to its last, so two values
+//! far apart would make a file of a few hundred bytes gigabytes of cells. A workbook is read by
+//! the reader its bytes are for, and a sheet's grids are held to 256 MiB unless they are dense
+//! enough (`grid::Grids::check`): an `.xlsx` or `.xlsb` sheet as its cells are read,
+//! and an `.xls` or `.ods` workbook, all of whose sheets `calamine` builds at open, counted from
+//! the file before it is opened.
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -144,10 +151,11 @@ mod imp {
     };
     use arrow_array::ArrayRef;
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use calamine::{Data, Range, Reader};
+    use calamine::{Cell, Data, DataRef, Ods, Range, Reader, Xls, Xlsb, Xlsx};
 
     use super::*;
     use crate::error::EngineError;
+    use crate::format::grid::{self, Grids, GRID_BUDGET};
     use crate::format::{Version, Weighed};
 
     /// The most bytes of parsed sheets kept between reads: a workbook is parsed once a version,
@@ -234,6 +242,11 @@ mod imp {
 
         /// The first sheet of the workbook `input` that holds cells, as a table.
         pub(super) fn read(input: Input<'_>) -> Result<Sheet> {
+            Sheet::read_within(input, GRID_BUDGET)
+        }
+
+        /// [`Sheet::read`], its grids held to `budget` bytes ([`Grids::check`]).
+        fn read_within(input: Input<'_>, budget: u64) -> Result<Sheet> {
             #[cfg(test)]
             PARSED.with(|n| n.set(n.get() + 1));
             let shown = match input {
@@ -243,17 +256,7 @@ mod imp {
             };
             let bytes = load(input, &shown)?;
             check_inflated(&bytes, &shown, MAX_BYTES)?;
-            let mut book = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
-                .map_err(|e| bad(&shown, e))?;
-            let names = book.sheet_names();
-            let mut found = None;
-            for name in &names {
-                let range = book.worksheet_range(name).map_err(|e| bad(&shown, e))?;
-                if range.used_cells().next().is_some() {
-                    found = Some((name.clone(), range));
-                    break;
-                }
-            }
+            let (names, found) = first_sheet(&bytes, &shown, budget)?;
             let Some((name, range)) = found else {
                 return Err(EngineError::UnsupportedFormat {
                     detail: format!("{shown} has no sheet with any cells"),
@@ -401,6 +404,123 @@ mod imp {
             )));
         }
         Ok(())
+    }
+
+    /// A compound file's first bytes: an `.xls`.
+    const COMPOUND: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+    /// A workbook's sheet names, and its first sheet holding cells. Read by the reader its bytes
+    /// are for — not by trying each in turn, as `calamine` picks one, which opens anything in a
+    /// compound file as an `.xls` whatever it is named — and each sheet's grids held to `budget`
+    /// before they are built: an `.xlsx` or `.xlsb` sheet as its cells are read, an `.xls` or
+    /// `.ods` workbook, all of whose sheets `calamine` builds at open, counted from the file first.
+    fn first_sheet(bytes: &[u8], shown: &str, budget: u64) -> Result<(Vec<String>, Found)> {
+        let open = || Cursor::new(bytes);
+        if bytes.starts_with(&COMPOUND) {
+            grid::xls(bytes)
+                .map_err(|e| bad(shown, e))?
+                .check(shown, "the workbook", budget)?;
+            return built(Xls::new(open()).map_err(|e| bad(shown, e))?, shown);
+        }
+        let not_xlsx = match Xlsx::new(open()) {
+            Ok(mut book) => {
+                let names = book.sheet_names();
+                for name in &names {
+                    let range = match book.worksheet_cells_reader(name) {
+                        Ok(mut cells) => streamed(shown, name, budget, || cells.next_cell())?,
+                        // A chart sheet: no cells, as `calamine` reads it.
+                        Err(calamine::XlsxError::NotAWorksheet(_)) => None,
+                        Err(e) => return Err(bad(shown, e)),
+                    };
+                    if let Some(range) = range {
+                        return Ok((names.clone(), Some((name.clone(), range))));
+                    }
+                }
+                return Ok((names, None));
+            }
+            Err(e) => e,
+        };
+        let not_xlsb = match Xlsb::new(open()) {
+            Ok(mut book) => {
+                let names = book.sheet_names();
+                for name in &names {
+                    let mut cells = book
+                        .worksheet_cells_reader(name)
+                        .map_err(|e| bad(shown, e))?;
+                    if let Some(range) = streamed(shown, name, budget, || cells.next_cell())? {
+                        return Ok((names.clone(), Some((name.clone(), range))));
+                    }
+                }
+                return Ok((names, None));
+            }
+            Err(e) => e,
+        };
+        let ods =
+            zip::ZipArchive::new(open()).is_ok_and(|z| z.index_for_name("mimetype").is_some());
+        if !ods {
+            return Err(bad(
+                shown,
+                format!("it reads as no .xls, .ods, .xlsx ({not_xlsx}) or .xlsb ({not_xlsb})"),
+            ));
+        }
+        grid::ods(bytes)
+            .map_err(|e| bad(shown, e))?
+            .check(shown, "the workbook", budget)?;
+        built(Ods::new(open()).map_err(|e| bad(shown, e))?, shown)
+    }
+
+    /// The first sheet holding cells, and its range.
+    type Found = Option<(String, Range<Data>)>;
+
+    /// The first sheet holding cells of a workbook `calamine` has built every sheet of.
+    fn built<'a, R>(mut book: R, shown: &str) -> Result<(Vec<String>, Found)>
+    where
+        R: Reader<Cursor<&'a [u8]>>,
+        R::Error: std::fmt::Display,
+    {
+        let names = book.sheet_names();
+        for name in &names {
+            let range = book.worksheet_range(name).map_err(|e| bad(shown, e))?;
+            if range.used_cells().next().is_some() {
+                return Ok((names.clone(), Some((name.clone(), range))));
+            }
+        }
+        Ok((names, None))
+    }
+
+    /// A sheet read cell by cell (`.xlsx`, `.xlsb`): its values gathered as `calamine` gathers
+    /// them, and built into a range only once the grid they span is within `budget`. `None` for a
+    /// sheet with no values.
+    fn streamed<'a, E: std::fmt::Display>(
+        shown: &str,
+        name: &str,
+        budget: u64,
+        mut next: impl FnMut() -> std::result::Result<Option<Cell<DataRef<'a>>>, E>,
+    ) -> Result<Option<Range<Data>>> {
+        let mut cells = Vec::new();
+        let mut span = grid::Span::default();
+        while let Some(cell) = next().map_err(|e| bad(shown, e))? {
+            if matches!(cell.get_value(), DataRef::Empty) {
+                continue;
+            }
+            span.add(cell.get_position());
+            cells.push(Cell::new(
+                cell.get_position(),
+                Data::from(cell.get_value().clone()),
+            ));
+        }
+        if cells.is_empty() {
+            return Ok(None);
+        }
+        let grids = Grids {
+            cells: span.cells(),
+            formulas: 0,
+            written: cells.len() as u64,
+        };
+        grids.check(shown, &format!("sheet `{name}`"), budget)?;
+        Range::from_sparse(cells)
+            .map(Some)
+            .map_err(|e| bad(shown, e))
     }
 
     fn bad(shown: &str, e: impl std::fmt::Display) -> EngineError {
@@ -873,6 +993,59 @@ mod imp {
                 // cut short, for the wrong reason; a release that rewords it fails here, to be read.
                 assert!(err.to_string().contains("declared"), "{method:?}: {err}");
             }
+        }
+
+        /// A sheet whose few values lie far apart is refused before its grid is built, in every
+        /// format and whatever the file is named; a sheet as large whose cells hold values, and the
+        /// same sparse sheet under the real budget, are read. The budget is lowered so that the
+        /// grids built when this fails stay small.
+        #[test]
+        fn a_sheet_far_larger_than_its_values_is_refused() {
+            use crate::format::grid::fixtures::*;
+            let budget = 1024 * 1024;
+            // A value at A1 and one at T5000: 100,000 cells for two values.
+            let xlsx = workbook(
+                r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="5000"><c r="T5000"><v>2</v></c></row>"#,
+                zip::CompressionMethod::Deflated,
+                |_, real| real,
+            );
+            let xls = xls_book(
+                &[("Data", 0)],
+                &[[number(0, 0, 1.0), number(4999, 19, 2.0)].concat()],
+            );
+            let ods = ods_book(concat!(
+                r#"<table:table table:name="Data">"#,
+                r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#,
+                r#"<table:table-row table:number-rows-repeated="4998"><table:table-cell/></table:table-row>"#,
+                r#"<table:table-row><table:table-cell table:number-columns-repeated="19"/><table:table-cell office:value-type="float" office:value="2"/></table:table-row>"#,
+                r#"</table:table>"#,
+            ));
+            let dir = tempfile::tempdir().unwrap();
+            for (kind, bytes) in [("xlsx", &xlsx), ("xls", &xls), ("ods", &ods)] {
+                let err = Sheet::read_within(Input::Bytes(bytes), budget)
+                    .err()
+                    .unwrap_or_else(|| panic!("{kind}: a sparse sheet was read"));
+                assert!(matches!(err, EngineError::TooLarge(_)), "{kind}: {err}");
+                assert!(err.to_string().contains("for 2 values"), "{kind}: {err}");
+                // Named as another format: read by what it is.
+                let path = dir.path().join(format!("{kind}-as.xlsx"));
+                std::fs::write(&path, bytes).unwrap();
+                let err = Sheet::read_within(Input::File(&path), budget).err();
+                assert!(
+                    matches!(err, Some(EngineError::TooLarge(_))),
+                    "{kind}: {err:?}"
+                );
+                let sheet = Sheet::read_within(Input::Bytes(bytes), GRID_BUDGET).unwrap();
+                assert_eq!(sheet.range.get_size(), (5000, 20), "{kind}");
+            }
+            // 40,000 cells, each a value: over the budget, and read.
+            let dense = workbook(
+                &cells(20_000),
+                zip::CompressionMethod::Deflated,
+                |_, real| real,
+            );
+            let sheet = Sheet::read_within(Input::Bytes(&dense), budget).unwrap();
+            assert_eq!(sheet.range.get_size(), (20_000, 2));
         }
 
         /// A workbook is parsed once a version of the file: its schema, each window of its rows and
