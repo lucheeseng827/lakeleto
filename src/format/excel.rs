@@ -18,8 +18,9 @@
 //!
 //! `calamine` then holds a sheet as a dense grid from its first value to its last, so two values
 //! far apart would make a file of a few hundred bytes gigabytes of cells. A workbook is read by
-//! the reader its bytes are for, and a sheet's grids are held to 256 MiB unless they are dense
-//! enough (`grid::Grids::check`): an `.xlsx` or `.xlsb` sheet as its cells are read,
+//! the reader its bytes are for, and a sheet's grids, and the text it copies into them, are held
+//! to 256 MiB unless they are dense enough and the text is what the file writes, near enough
+//! (`grid::Grids::check`): an `.xlsx` or `.xlsb` sheet as its cells are read,
 //! and an `.xls` or `.ods` workbook, all of whose sheets `calamine` builds at open, counted from
 //! the file before it is opened.
 
@@ -489,8 +490,8 @@ mod imp {
     }
 
     /// A sheet read cell by cell (`.xlsx`, `.xlsb`): its values gathered as `calamine` gathers
-    /// them, and built into a range only once the grid they span is within `budget`. `None` for a
-    /// sheet with no values.
+    /// them, a shared string still the workbook's own, and built into a range only once the grid
+    /// they span and the text they hold are within `budget`. `None` for a sheet with no values.
     fn streamed<'a, E: std::fmt::Display>(
         shown: &str,
         name: &str,
@@ -499,25 +500,34 @@ mod imp {
     ) -> Result<Option<Range<Data>>> {
         let mut cells = Vec::new();
         let mut span = grid::Span::default();
+        let mut text = grid::Text::default();
         while let Some(cell) = next().map_err(|e| bad(shown, e))? {
-            if matches!(cell.get_value(), DataRef::Empty) {
-                continue;
+            match cell.get_value() {
+                DataRef::Empty => continue,
+                // A shared string is written once, and copied into each cell holding it: known
+                // by where the workbook keeps it.
+                DataRef::SharedString(s) => text.shared(true, s.as_ptr() as u64, s.len() as u64),
+                DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+                    text.own(true, s.len() as u64)
+                }
+                _ => {}
             }
             span.add(cell.get_position());
-            cells.push(Cell::new(
-                cell.get_position(),
-                Data::from(cell.get_value().clone()),
-            ));
+            cells.push(cell);
         }
         if cells.is_empty() {
             return Ok(None);
         }
-        let grids = Grids {
+        let grids = text.in_grids(Grids {
             cells: span.cells(),
-            formulas: 0,
             written: cells.len() as u64,
-        };
+            ..Grids::default()
+        });
         grids.check(shown, &format!("sheet `{name}`"), budget)?;
+        let cells = cells
+            .into_iter()
+            .map(|cell| Cell::new(cell.get_position(), Data::from(cell.get_value().clone())))
+            .collect();
         Range::from_sparse(cells)
             .map(Some)
             .map_err(|e| bad(shown, e))
@@ -892,7 +902,24 @@ mod imp {
             method: zip::CompressionMethod,
             declared: impl Fn(&str, u32) -> u32,
         ) -> Vec<u8> {
+            workbook_with(body, None, method, declared)
+        }
+
+        /// [`workbook`], with a table of shared `strings` when there are some.
+        fn workbook_with(
+            body: &str,
+            strings: Option<&[&str]>,
+            method: zip::CompressionMethod,
+            declared: impl Fn(&str, u32) -> u32,
+        ) -> Vec<u8> {
             use std::io::Write;
+            let shared = strings.map(|strings| {
+                let items: String = strings.iter().map(|s| format!("<si><t>{s}</t></si>")).collect();
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{n}\" uniqueCount=\"{n}\">{items}</sst>",
+                    n = strings.len()
+                )
+            });
             let sheet = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{body}</sheetData></worksheet>"
             );
@@ -915,8 +942,9 @@ mod imp {
                 ),
                 ("xl/worksheets/sheet1.xml", &sheet),
             ];
+            let shared = shared.as_deref().map(|part| ("xl/sharedStrings.xml", part));
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            for (name, part) in parts {
+            for (name, part) in parts.into_iter().chain(shared) {
                 zip.start_file(
                     name,
                     zip::write::SimpleFileOptions::default().compression_method(method),
@@ -1046,6 +1074,62 @@ mod imp {
             );
             let sheet = Sheet::read_within(Input::Bytes(&dense), budget).unwrap();
             assert_eq!(sheet.range.get_size(), (20_000, 2));
+        }
+
+        /// A sheet whose text is copied far past what the file writes is refused before a copy is
+        /// made, in every format: a long shared string in many cells (`.xlsx`, `.xls`), and a run
+        /// of spaces made from a count (`.ods`). The same sheets are read under the real budget,
+        /// and a large sheet of short labels in many cells is read under the lowered one.
+        #[test]
+        fn a_sheet_holding_far_more_text_than_its_file_writes_is_refused() {
+            use crate::format::grid::fixtures::*;
+            let budget = 64 * 1024;
+            let long = "x".repeat(10_000);
+            let refs: String = (1..=200)
+                .map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#))
+                .collect();
+            let xlsx = workbook_with(
+                &refs,
+                Some(&[long.as_str()]),
+                zip::CompressionMethod::Deflated,
+                |_, real| real,
+            );
+            let labels: Vec<u8> = (0..200).flat_map(|r| label_sst(r, 0, 0)).collect();
+            let xls = xls_book_with(
+                &[sst(&[sst_string(&long, false)])],
+                &[("Data", 0)],
+                &[labels],
+            );
+            let ods = ods_book(concat!(
+                r#"<table:table table:name="Data"><table:table-row>"#,
+                r#"<table:table-cell office:value-type="string"><text:p>a<text:s text:c="200000"/>b</text:p></table:table-cell>"#,
+                r#"</table:table-row></table:table>"#,
+            ));
+            for (kind, bytes) in [("xlsx", &xlsx), ("xls", &xls), ("ods", &ods)] {
+                let err = Sheet::read_within(Input::Bytes(bytes), budget)
+                    .err()
+                    .unwrap_or_else(|| panic!("{kind}: a sheet of copied text was read"));
+                assert!(matches!(err, EngineError::TooLarge(_)), "{kind}: {err}");
+                assert!(err.to_string().contains("of text"), "{kind}: {err}");
+                Sheet::read_within(Input::Bytes(bytes), GRID_BUDGET).unwrap();
+            }
+            // 20,000 cells of three short labels: over the lowered budget, and read.
+            let labels: String = (1..=20_000)
+                .map(|r| {
+                    format!(
+                        r#"<row r="{r}"><c r="A{r}" t="s"><v>{}</v></c></row>"#,
+                        r % 3
+                    )
+                })
+                .collect();
+            let categorical = workbook_with(
+                &labels,
+                Some(&["north", "south", "east"]),
+                zip::CompressionMethod::Deflated,
+                |_, real| real,
+            );
+            let sheet = Sheet::read_within(Input::Bytes(&categorical), budget).unwrap();
+            assert_eq!(sheet.range.get_size(), (20_000, 1));
         }
 
         /// A workbook is parsed once a version of the file: its schema, each window of its rows and

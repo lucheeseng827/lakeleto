@@ -53,7 +53,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the size it declares refused. A sheet's grid (every cell from its first value to its last;
     in an `.xls` or `.ods`, with its formulas and every other sheet, all built at open) is held to
     256 MiB unless at least one cell in four holds a value, so a few values far apart are refused
-    before the grid is built. A file is read as the format its bytes are, whatever its name. A
+    before the grid is built; and the text the cells hold, past that, to four times the sum of the
+    text the file writes and 32 bytes (on 64-bit) for each string it writes into a cell, so a long shared string copied into many cells, or an
+    `.ods` run of spaces made from a count, is refused before it is copied (an `.xls`'s formulas,
+    rendered by calamine at open, are not counted yet). A file is read as the format its bytes are, whatever its name. A
     file is parsed once a version, not for each window of rows, and kept when it fits in 256 MiB
     of parsed sheets.
   - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`

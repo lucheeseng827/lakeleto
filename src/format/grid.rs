@@ -9,10 +9,19 @@
 //! the file writes, so what they take grows with what the file holds, not with how far apart it
 //! puts it.
 //!
-//! An `.xlsx` or `.xlsb` sheet is read cell by cell, and its grid is counted as it is read
-//! ([`Span`]). An `.xls` or `.ods` workbook has every sheet built when `calamine` opens it, so
-//! [`xls`] and [`ods`] count them from the file first, record by record and element by element the
-//! way `calamine` 0.39 reads them, never fewer.
+//! The text in a grid's cells counts toward [`GRID_BUDGET`] too, and past it the cells may hold
+//! at most [`DENSITY`] times the sum of the text the file writes and [`TEXT_CELL`] bytes for each
+//! string it writes into a cell ([`Text`]): `calamine` copies a shared string into every cell that names it,
+//! and an `.ods` makes a run of spaces from a count, so a short file could otherwise make
+//! gigabytes of text.
+//!
+//! An `.xlsx` or `.xlsb` sheet is read cell by cell, and its grid and text are counted as it is
+//! read ([`Span`], [`Text`]), its shared strings still the workbook's own. An `.xls` or `.ods`
+//! workbook has every sheet built when `calamine` opens it, so [`xls`] and [`ods`] count them from
+//! the file first, record by record and element by element the way `calamine` 0.39 reads them,
+//! never fewer — an `.xls`'s shared strings as it decodes them. The text of an `.xls`'s formulas,
+//! which `calamine` renders from their tokens (names and sheet names among them, a shared formula
+//! once for each cell it covers), is not counted.
 
 use std::io::{BufReader, Cursor, Read};
 
@@ -31,7 +40,11 @@ pub(crate) const GRID_BUDGET: u64 = 256 * 1024 * 1024;
 /// value the file writes.
 pub(crate) const DENSITY: u64 = 4;
 
-/// The grids a sheet, or a workbook, will be built into.
+/// Past the budget, the bytes of text each cell holding text may hold beyond the text the file
+/// writes, before [`DENSITY`]: a cell's own size, as each value written stands for a cell.
+pub(crate) const TEXT_CELL: u64 = std::mem::size_of::<Data>() as u64;
+
+/// The grids a sheet, or a workbook, will be built into, and the text in them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Grids {
     /// Cells of values, empty ones among them.
@@ -40,37 +53,115 @@ pub(crate) struct Grids {
     pub(crate) formulas: u64,
     /// Values the file writes, each once however many cells it repeats into.
     pub(crate) written: u64,
+    /// Bytes of text the cells hold: a copy in every cell holding it.
+    pub(crate) text: u64,
+    /// Strings the file writes into cells, each once however many cells it repeats into.
+    pub(crate) texts: u64,
+    /// Bytes of text the file writes: each string once, however many cells copy it.
+    pub(crate) text_written: u64,
 }
 
 impl Grids {
-    /// The bytes the grids take.
-    pub(crate) fn bytes(&self) -> u64 {
+    /// The bytes the grids take, without their text.
+    fn grid_bytes(&self) -> u64 {
         let size = |n: u64, each: usize| n.saturating_mul(each as u64);
         size(self.cells, std::mem::size_of::<Data>())
             .saturating_add(size(self.formulas, std::mem::size_of::<String>()))
+    }
+
+    /// The bytes the grids and their text take.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.grid_bytes().saturating_add(self.text)
     }
 
     fn add(&mut self, other: Grids) {
         self.cells = self.cells.saturating_add(other.cells);
         self.formulas = self.formulas.saturating_add(other.formulas);
         self.written = self.written.saturating_add(other.written);
+        self.text = self.text.saturating_add(other.text);
+        self.texts = self.texts.saturating_add(other.texts);
+        self.text_written = self.text_written.saturating_add(other.text_written);
     }
 
     /// Refuse grids over `budget` bytes that hold more than [`DENSITY`] cells for each value
-    /// written: `what` (a sheet, or a workbook) in `shown`.
+    /// written, and grids and text over it together whose text is more than [`DENSITY`] times the
+    /// sum of what the file writes and [`TEXT_CELL`] bytes for each string it writes into a cell:
+    /// `what` (a sheet, or a workbook) in `shown`. The cells are held to the budget by their own
+    /// bytes, so text does not make a small grid's blank cells count against it.
     pub(crate) fn check(&self, shown: &str, what: &str, budget: u64) -> Result<()> {
         let cells = self.cells.saturating_add(self.formulas);
-        if self.bytes() <= budget || cells <= DENSITY.saturating_mul(self.written) {
-            return Ok(());
+        if self.grid_bytes() > budget && cells > DENSITY.saturating_mul(self.written) {
+            return Err(EngineError::TooLarge(format!(
+                "{shown}: {what} spans {cells} cells, {} MiB, for {} values: Lakeleto builds more \
+                 than {} MiB of a spreadsheet's cells only when at least one cell in {DENSITY} \
+                 holds a value. Clear the cells far from the table, or save the sheet as CSV",
+                self.bytes() >> 20,
+                self.written,
+                budget >> 20,
+            )));
         }
-        Err(EngineError::TooLarge(format!(
-            "{shown}: {what} spans {cells} cells, {} MiB, for {} values: Lakeleto builds more than \
-             {} MiB of a spreadsheet's cells only when at least one cell in {DENSITY} holds a value. \
-             Clear the cells far from the table, or save the sheet as CSV",
-            self.bytes() >> 20,
-            self.written,
-            budget >> 20,
-        )))
+        let allowed = self
+            .texts
+            .saturating_mul(TEXT_CELL)
+            .saturating_add(self.text_written)
+            .saturating_mul(DENSITY);
+        if self.bytes() > budget && self.text > allowed {
+            return Err(EngineError::TooLarge(format!(
+                "{shown}: {what} holds {} MiB of text, copied from {} bytes the file writes into {} \
+                 cells: Lakeleto builds more than {} MiB of a spreadsheet only when its cells hold \
+                 at most {DENSITY} times the sum of the text the file writes and {TEXT_CELL} bytes \
+                 for each string it writes into a cell. Save the sheet as CSV",
+                self.text >> 20,
+                self.text_written,
+                self.texts,
+                budget >> 20,
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The text a sheet's cells will hold, counted as its cells are read.
+#[derive(Debug, Default)]
+pub(crate) struct Text {
+    held: u64,
+    cells: u64,
+    written: u64,
+    /// The strings written once and copied into cells already counted, by what names them.
+    seen: std::collections::HashSet<u64>,
+}
+
+impl Text {
+    /// A cell holding `len` bytes of text the file writes for it: credited only when `fresh`, the
+    /// first time its record is read (a sheet listed twice is built twice from the same records).
+    pub(crate) fn own(&mut self, fresh: bool, len: u64) {
+        self.held = self.held.saturating_add(len);
+        if fresh {
+            self.cells += 1;
+            self.written = self.written.saturating_add(len);
+        }
+    }
+
+    /// A cell holding a copy of the string `key` names, `len` bytes, written once in the file:
+    /// the cell credited only when `fresh`, the string the first time any cell copies it.
+    pub(crate) fn shared(&mut self, fresh: bool, key: u64, len: u64) {
+        self.held = self.held.saturating_add(len);
+        if fresh {
+            self.cells += 1;
+        }
+        if self.seen.insert(key) {
+            self.written = self.written.saturating_add(len);
+        }
+    }
+
+    /// `grids` with this text in them.
+    pub(crate) fn in_grids(&self, grids: Grids) -> Grids {
+        Grids {
+            text: self.held,
+            texts: self.cells,
+            text_written: self.written,
+            ..grids
+        }
     }
 }
 
@@ -103,8 +194,9 @@ impl Span {
 }
 
 /// The grids an `.xls` workbook will be built into: every sheet it lists, each grid of values and
-/// of formulas, as `calamine` builds all of them at open. An error means `calamine` will not open
-/// the file either.
+/// of formulas, and the text of its values, as `calamine` builds all of them at open. The text of
+/// its formulas, which `calamine` renders from their tokens, is not counted. An error means
+/// `calamine` will not open the file either.
 pub(crate) fn xls(bytes: &[u8]) -> std::result::Result<Grids, String> {
     let mut book = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut stream = Vec::new();
@@ -113,12 +205,14 @@ pub(crate) fn xls(bytes: &[u8]) -> std::result::Result<Grids, String> {
         .map_err(|e| format!("no workbook stream: {e}"))?
         .read_to_end(&mut stream)
         .map_err(|e| e.to_string())?;
-    Ok(xls_sheets(&stream)?
+    let mut text = Text::default();
+    let grids = xls_sheets(&stream, &mut text)?
         .iter()
         .fold(Grids::default(), |mut all, sheet| {
             all.add(sheet.grids());
             all
-        }))
+        });
+    Ok(text.in_grids(grids))
 }
 
 /// One sheet of an `.xls` workbook, as one listing of it reads.
@@ -127,6 +221,8 @@ pub(crate) struct XlsSheet {
     pub(crate) values: Span,
     pub(crate) formulas: Span,
     pub(crate) written: u64,
+    /// Bytes of text its values hold.
+    pub(crate) text: u64,
 }
 
 impl XlsSheet {
@@ -135,38 +231,93 @@ impl XlsSheet {
             cells: self.values.cells(),
             formulas: self.formulas.cells(),
             written: self.written,
+            ..Grids::default()
         }
     }
 }
 
+/// What the workbook's own records, before its sheets', say its sheets are read by.
+struct XlsGlobals {
+    /// Where each listed sheet starts.
+    starts: Vec<usize>,
+    biff8: bool,
+    encoding: Encoding,
+    /// The bytes of each shared string, as `calamine` decodes them (at most, see [`Encoding`]).
+    strings: Vec<u64>,
+}
+
 /// Each sheet the workbook stream lists (`BoundSheet8`), read from where the listing says it starts:
-/// a sheet listed twice is built twice.
-pub(crate) fn xls_sheets(stream: &[u8]) -> std::result::Result<Vec<XlsSheet>, String> {
-    let mut starts = Vec::new();
-    for record in Records(stream) {
-        let (typ, data) = record?;
-        match typ {
-            0x0085 if data.len() >= 6 => starts.push(u32le(data) as usize),
-            0x0085 => return Err("a sheet's listing is cut short".into()),
-            0x000A => break,
-            _ => {}
-        }
-    }
-    starts
-        .into_iter()
-        .map(|start| {
+/// a sheet listed twice is built twice. The text its values hold is counted into `text`.
+pub(crate) fn xls_sheets(
+    stream: &[u8],
+    text: &mut Text,
+) -> std::result::Result<Vec<XlsSheet>, String> {
+    let globals = xls_globals(stream)?;
+    // The records already credited, by where they are in the stream: a sheet listed twice is
+    // built twice, but what it writes is written once.
+    let mut credited = std::collections::HashSet::new();
+    globals
+        .starts
+        .iter()
+        .map(|&start| {
             let records = stream
                 .get(start..)
                 .ok_or("a sheet is listed past the end of the workbook")?;
-            xls_sheet(records)
+            xls_sheet(stream, records, &globals, text, &mut credited)
         })
         .collect()
 }
 
+/// The workbook's records up to their end, as `calamine` reads them: its sheets' listings, the
+/// BIFF version and code page its strings are read by, and its shared strings.
+fn xls_globals(stream: &[u8]) -> std::result::Result<XlsGlobals, String> {
+    let mut globals = XlsGlobals {
+        starts: Vec::new(),
+        biff8: true,
+        encoding: Encoding::Utf16Le,
+        strings: Vec::new(),
+    };
+    for record in ContinuedRecords(stream) {
+        let (typ, data, continued) = record?;
+        match typ {
+            0x0085 if data.len() >= 6 => globals.starts.push(u32le(data) as usize),
+            0x0085 => return Err("a sheet's listing is cut short".into()),
+            // CodePage.
+            0x0042 if data.len() >= 2 => globals.encoding = Encoding::of(u16le(data)),
+            0x0042 => return Err("a code page is cut short".into()),
+            // BOF: the version strings are read by.
+            0x0809 if data.len() >= 2 => {
+                let version = u16le(data);
+                let kind = if data.len() >= 4 {
+                    u16le(&data[2..])
+                } else {
+                    0
+                };
+                globals.biff8 =
+                    !matches!(version, 0x0002 | 0x0007 | 0x0200 | 0x0300 | 0x0400 | 0x0500)
+                        && !(version == 0 && kind == 0x1000);
+            }
+            0x0809 => return Err("a BOF is cut short".into()),
+            // SST: the last one is the one read.
+            0x00FC => globals.strings = shared_strings(data, &continued, globals.encoding)?,
+            0x000A => break,
+            _ => {}
+        }
+    }
+    Ok(globals)
+}
+
 /// The cells one sheet's records place: those `calamine` reads, by its record types and the
-/// lengths it reads them at. Records of a chart or other substream inside the sheet are skipped,
-/// as it skips them.
-fn xls_sheet(records: &[u8]) -> std::result::Result<XlsSheet, String> {
+/// lengths it reads them at, and the text they hold. Records of a chart or other substream inside
+/// the sheet are skipped, as it skips them. A record is credited as written once, the first time
+/// any sheet reads it (`credited`, by its place in `stream`).
+fn xls_sheet(
+    stream: &[u8],
+    records: &[u8],
+    globals: &XlsGlobals,
+    text: &mut Text,
+    credited: &mut std::collections::HashSet<usize>,
+) -> std::result::Result<XlsSheet, String> {
     let mut sheet = XlsSheet::default();
     let at = |d: &[u8]| (u32::from(u16le(d)), u32::from(u16le(&d[2..])));
     // Where a formula's string value, in the record after it, is placed.
@@ -197,17 +348,44 @@ fn xls_sheet(records: &[u8]) -> std::result::Result<XlsSheet, String> {
         if d.len() < least {
             break;
         }
+        let fresh = credited.insert(d.as_ptr() as usize - stream.as_ptr() as usize);
+        let new = u64::from(fresh);
         match typ {
             0x0809 if seen_bof => inner += 1,
             0x0809 => seen_bof = true,
-            0x0203 | 0x0204 | 0x00D6 | 0x0205 | 0x027E | 0x00FD => {
+            0x0203 | 0x0205 | 0x027E => {
                 sheet.values.add(at(d));
-                sheet.written += 1;
+                sheet.written += new;
+            }
+            // Label, RString: a string of their own.
+            0x0204 | 0x00D6 => {
+                let Some(len) = string_bytes(&d[6..], globals) else {
+                    break;
+                };
+                sheet.values.add(at(d));
+                sheet.written += new;
+                sheet.text = sheet.text.saturating_add(len);
+                text.own(fresh, len);
+            }
+            // LabelSst: a copy of a shared string; none for a string the workbook does not have.
+            0x00FD => {
+                let index = u32le(&d[6..]);
+                if let Some(&len) = globals.strings.get(index as usize) {
+                    sheet.values.add(at(d));
+                    sheet.written += new;
+                    sheet.text = sheet.text.saturating_add(len);
+                    text.shared(fresh, u64::from(index), len);
+                }
             }
             // A formula's string value.
             0x0207 => {
+                let Some(len) = string_bytes(d, globals) else {
+                    break;
+                };
                 sheet.values.add(formula_at);
-                sheet.written += 1;
+                sheet.written += new;
+                sheet.text = sheet.text.saturating_add(len);
+                text.own(fresh, len);
             }
             0x00BD => {
                 // The length `calamine` expects, by its `u16` arithmetic as a release build does it
@@ -224,7 +402,7 @@ fn xls_sheet(records: &[u8]) -> std::result::Result<XlsSheet, String> {
                     let (row, first) = at(d);
                     sheet.values.add((row, first));
                     sheet.values.add((row, first + cells as u32 - 1));
-                    sheet.written += cells as u64;
+                    sheet.written += new * cells as u64;
                 }
             }
             0x0006 => {
@@ -232,13 +410,230 @@ fn xls_sheet(records: &[u8]) -> std::result::Result<XlsSheet, String> {
                 // Its value, when it is not a string to follow, and the formula itself.
                 sheet.values.add(formula_at);
                 sheet.formulas.add(formula_at);
-                sheet.written += 1;
+                sheet.written += new;
             }
             0x000A => break,
             _ => {}
         }
     }
     Ok(sheet)
+}
+
+/// The bytes of the string `calamine`'s `parse_string` reads from `r` (a Label's or a formula's
+/// string value): `None` where it fails.
+fn string_bytes(r: &[u8], globals: &XlsGlobals) -> Option<u64> {
+    let start = if globals.biff8 { 3 } else { 2 };
+    if r.len() < start {
+        return (r.len() == 2 && u16le(r) == 0).then_some(0);
+    }
+    let high_byte = globals.biff8.then(|| r[2] & 1 != 0);
+    let chars = usize::from(u16le(r));
+    Some(globals.encoding.decoded(&r[start..], chars, high_byte).2)
+}
+
+/// The bytes of each string of a shared string table (`SST`), read as `calamine`'s `parse_sst`
+/// reads them: across the records continuing it, each continuation of a string's characters
+/// starting with a byte that says how wide they are.
+fn shared_strings(
+    data: &[u8],
+    continued: &[&[u8]],
+    encoding: Encoding,
+) -> std::result::Result<Vec<u64>, String> {
+    if data.len() < 8 {
+        return Err("a shared string table is cut short".into());
+    }
+    let mut r = Continued {
+        data: &data[8..],
+        rest: continued,
+    };
+    let mut strings = Vec::new();
+    while !r.data.is_empty() || r.next() {
+        strings.push(rich_string_bytes(&mut r, encoding)?);
+    }
+    Ok(strings)
+}
+
+/// One string of a shared string table: `calamine`'s `read_rich_extended_string`.
+fn rich_string_bytes(
+    r: &mut Continued<'_, '_>,
+    encoding: Encoding,
+) -> std::result::Result<u64, String> {
+    let short = || "a shared string is cut short".to_string();
+    if r.data.is_empty() {
+        return Ok(0);
+    }
+    if r.data.len() < 3 {
+        return Err(short());
+    }
+    let mut chars = usize::from(u16le(r.data));
+    let flags = r.data[2];
+    r.data = &r.data[3..];
+    let mut high_byte = flags & 1 != 0;
+    let mut runs = 0usize;
+    let mut extra = 0usize;
+    if flags & 8 != 0 {
+        if r.data.len() < 2 {
+            return Err(short());
+        }
+        runs = usize::from(u16le(r.data));
+        r.data = &r.data[2..];
+    }
+    if flags & 4 != 0 {
+        if r.data.len() < 4 {
+            return Err(short());
+        }
+        // As `calamine` reads it: a negative size is a size it cannot skip.
+        extra = i32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]) as usize;
+        r.data = &r.data[4..];
+    }
+    let mut bytes = 0u64;
+    while chars > 0 {
+        let (read, consumed, made) = encoding.decoded(r.data, chars, Some(high_byte));
+        r.data = &r.data[consumed..];
+        chars -= read;
+        bytes = bytes.saturating_add(made);
+        if chars > 0 {
+            if !r.next() || r.data.is_empty() {
+                return Err(short());
+            }
+            high_byte = r.data[0] & 1 != 0;
+            r.data = &r.data[1..];
+        }
+    }
+    r.skip(runs * 4).ok_or_else(short)?;
+    r.skip(extra).ok_or_else(short)?;
+    Ok(bytes)
+}
+
+/// A record's data and the records continuing it, read on as `calamine`'s `Record` reads them.
+struct Continued<'a, 'b> {
+    data: &'a [u8],
+    rest: &'b [&'a [u8]],
+}
+
+impl Continued<'_, '_> {
+    /// On to the next continuing record: `false` when there is none.
+    fn next(&mut self) -> bool {
+        match self.rest.split_first() {
+            Some((first, rest)) => {
+                self.data = first;
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Past `n` bytes, across continuing records: `None` when they run out.
+    fn skip(&mut self, mut n: usize) -> Option<()> {
+        while n > 0 {
+            if self.data.is_empty() && !self.next() {
+                return None;
+            }
+            let step = n.min(self.data.len());
+            self.data = &self.data[step..];
+            n -= step;
+        }
+        Some(())
+    }
+}
+
+/// How a workbook's code page decodes its strings, as far as their length goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf16Le,
+    Utf16Be,
+    /// Any other code page: its strings are counted at the most they can decode to.
+    Other,
+}
+
+impl Encoding {
+    fn of(code_page: u16) -> Encoding {
+        match code_page {
+            1200 => Encoding::Utf16Le,
+            1201 => Encoding::Utf16Be,
+            _ => Encoding::Other,
+        }
+    }
+
+    /// What `calamine`'s `XlsEncoding::decode_to` does with `stream` for up to `chars`
+    /// characters: the characters read, the bytes they took, and the bytes of text they make —
+    /// exactly for UTF-16 text it decodes itself, and at the most it can be otherwise (another
+    /// code page, or a byte-order mark the decoder takes as another encoding).
+    fn decoded(self, stream: &[u8], chars: usize, high_byte: Option<bool>) -> (usize, usize, u64) {
+        let utf16 = matches!(self, Encoding::Utf16Le | Encoding::Utf16Be);
+        match high_byte.or(utf16.then_some(false)) {
+            None => {
+                let n = stream.len().min(chars);
+                (n, n, 3 * n as u64)
+            }
+            Some(false) => {
+                let n = stream.len().min(chars);
+                let made = match self {
+                    Encoding::Utf16Le => stream[..n]
+                        .iter()
+                        .map(|&b| char::from(b).len_utf8() as u64)
+                        .sum(),
+                    Encoding::Utf16Be => 3 * n as u64,
+                    Encoding::Other => 6 * n as u64,
+                };
+                (n, n, made)
+            }
+            Some(true) => {
+                let n = (stream.len() / 2).min(chars);
+                let bytes = &stream[..2 * n];
+                let bom = [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]]
+                    .iter()
+                    .any(|mark| bytes.starts_with(mark));
+                let made = match self {
+                    Encoding::Other => 6 * n as u64,
+                    _ if bom => 6 * n as u64,
+                    Encoding::Utf16Le => utf16_bytes(bytes, u16::from_le_bytes),
+                    Encoding::Utf16Be => utf16_bytes(bytes, u16::from_be_bytes),
+                };
+                (n, 2 * n, made)
+            }
+        }
+    }
+}
+
+/// The UTF-8 bytes UTF-16 `bytes` decode to, a lone surrogate as the replacement character.
+fn utf16_bytes(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> u64 {
+    char::decode_utf16(bytes.chunks_exact(2).map(|c| unit([c[0], c[1]])))
+        .map(|c| c.map_or(3, |c| c.len_utf8() as u64))
+        .sum()
+}
+
+/// The records of a BIFF stream, each with the `CONTINUE` records after it, as `calamine`'s
+/// `RecordIter` reads them.
+struct ContinuedRecords<'a>(&'a [u8]);
+
+impl<'a> Iterator for ContinuedRecords<'a> {
+    type Item = std::result::Result<(u16, &'a [u8], Vec<&'a [u8]>), String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (typ, data) = match Records(self.0).next()? {
+            Ok(record) => record,
+            Err(e) => {
+                self.0 = &[];
+                return Some(Err(e));
+            }
+        };
+        self.0 = &self.0[4 + data.len()..];
+        let mut continued = Vec::new();
+        while self.0.len() > 4 && u16le(self.0) == 0x003C {
+            let len = usize::from(u16le(&self.0[2..]));
+            let Some(more) = self.0.get(4..4 + len) else {
+                self.0 = &[];
+                return Some(Err(
+                    "a continued record runs past the end of the workbook".into()
+                ));
+            };
+            continued.push(more);
+            self.0 = &self.0[4 + len..];
+        }
+        Some(Ok((typ, data, continued)))
+    }
 }
 
 /// The records of a BIFF stream: type and data. A `CONTINUE` is a record of its own here.
@@ -299,15 +694,28 @@ pub(crate) struct OdsTable {
     values: Rebuilt,
     formulas: Rebuilt,
     written: u64,
+    /// Bytes of text in the cells gathered, values' and formulas'.
+    gathered_text: u64,
+    /// Bytes of text in the grids rebuilt from them, of values and of formulas.
+    values_text: u64,
+    formulas_text: u64,
+    /// Strings the file writes into cells, and their bytes, each once however often repeated.
+    texts: u64,
+    text_written: u64,
+    /// The longest string a cell is built with: held while it is copied into the cell's repeats,
+    /// and built whole even when the row is past its last column and no copy is kept.
+    built: u64,
 }
 
-/// A row as `calamine` gathers it: the cells it gathers for it, and where among them the first
-/// and last value, and formula, are.
+/// A row as `calamine` gathers it: the cells it gathers for it, where among them the first and
+/// last value, and formula, are, and the bytes of text its values and formulas hold.
 #[derive(Debug, Default, Clone, Copy)]
 struct OdsRow {
     gathered: u64,
     values: Option<(u64, u64)>,
     formulas: Option<(u64, u64)>,
+    values_text: u64,
+    formulas_text: u64,
 }
 
 /// The grid `calamine` rebuilds a table's gathered cells into, for values or formulas: from the
@@ -357,6 +765,18 @@ impl OdsTable {
         self.gathered = self.gathered.saturating_add(row.gathered);
         self.values.row(repeats, row.values);
         self.formulas.row(repeats, row.formulas);
+        // The rebuilt grids copy each row's text as often as it repeats: a row holding text holds
+        // a value or a formula, so it is among the rows rebuilt.
+        self.gathered_text = self
+            .gathered_text
+            .saturating_add(row.values_text)
+            .saturating_add(row.formulas_text);
+        self.values_text = self
+            .values_text
+            .saturating_add(row.values_text.saturating_mul(repeats));
+        self.formulas_text = self
+            .formulas_text
+            .saturating_add(row.formulas_text.saturating_mul(repeats));
     }
 
     fn grids(&self) -> Grids {
@@ -365,7 +785,20 @@ impl OdsTable {
             cells: self.gathered.saturating_add(self.values.cells()),
             formulas: self.gathered.saturating_add(self.formulas.cells()),
             written: self.written,
+            text: self
+                .gathered_text
+                .saturating_add(self.values_text)
+                .saturating_add(self.formulas_text)
+                .saturating_add(self.built),
+            texts: self.texts,
+            text_written: self.text_written,
         }
+    }
+
+    /// Bytes of text in the rebuilt grids of values and of formulas.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> (u64, u64) {
+        (self.values_text, self.formulas_text)
     }
 
     #[cfg(test)]
@@ -428,7 +861,7 @@ fn ods_table(xml: &mut Xml<'_>) -> std::result::Result<OdsTable, String> {
                 };
                 let repeats = repeats.min(ODS_ROWS.saturating_sub(rows));
                 rows += repeats;
-                let row = ods_row(xml, &mut table.written)?;
+                let row = ods_row(xml, &mut table)?;
                 table.row(repeats, row);
             }
             Event::End(e) if e.name() == QName("table:table") => return Ok(table),
@@ -438,7 +871,7 @@ fn ods_table(xml: &mut Xml<'_>) -> std::result::Result<OdsTable, String> {
     }
 }
 
-fn ods_row(xml: &mut Xml<'_>, written: &mut u64) -> std::result::Result<OdsRow, String> {
+fn ods_row(xml: &mut Xml<'_>, table: &mut OdsTable) -> std::result::Result<OdsRow, String> {
     let mut row = OdsRow::default();
     // Empty cells are gathered only when a cell follows them.
     let mut empty = 0u64;
@@ -455,9 +888,30 @@ fn ods_row(xml: &mut Xml<'_>, written: &mut u64) -> std::result::Result<OdsRow, 
                     Some(v) => v.parse::<usize>().map_err(|e| e.to_string())? as u64,
                     None => 1,
                 };
-                let cell = OdsCell::of(&e)?;
+                let mut cell = OdsCell::of(&e)?;
+                if cell.text {
+                    // Its text runs to the first cell's end, as `calamine` reads it.
+                    (cell.value_text, cell.value_written) = text(xml)?;
+                } else {
+                    let mut skip = Vec::new();
+                    xml.read_to_end_into(QName(&name), &mut skip)
+                        .map_err(|e| e.to_string())?;
+                }
                 row.gathered += empty.min(ODS_COLUMNS.saturating_sub(row.gathered));
                 let repeats = repeats.min(ODS_COLUMNS.saturating_sub(row.gathered));
+                // Its strings, written once, copied into each cell it repeats into.
+                table.texts += u64::from(cell.value_string) + u64::from(cell.formula);
+                table.built = table.built.max(cell.value_text).max(cell.formula_text);
+                table.text_written = table
+                    .text_written
+                    .saturating_add(cell.value_written)
+                    .saturating_add(cell.formula_text);
+                row.values_text = row
+                    .values_text
+                    .saturating_add(cell.value_text.saturating_mul(repeats));
+                row.formulas_text = row
+                    .formulas_text
+                    .saturating_add(cell.formula_text.saturating_mul(repeats));
                 if cell.value || cell.formula {
                     if repeats > 0 {
                         let run = (row.gathered, row.gathered + repeats - 1);
@@ -470,17 +924,9 @@ fn ods_row(xml: &mut Xml<'_>, written: &mut u64) -> std::result::Result<OdsRow, 
                     }
                     row.gathered += repeats;
                     empty = 0;
-                    *written += 1;
+                    table.written += 1;
                 } else {
                     empty = repeats;
-                }
-                if cell.text {
-                    // Its text runs to the first cell's end, as `calamine` reads it.
-                    skip_text(xml)?;
-                } else {
-                    let mut skip = Vec::new();
-                    xml.read_to_end_into(QName(&name), &mut skip)
-                        .map_err(|e| e.to_string())?;
                 }
             }
             Event::Text(t) if t.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) => {}
@@ -501,6 +947,13 @@ struct OdsCell {
     formula: bool,
     /// Its value is its text, read up to the end of the cell.
     text: bool,
+    /// Its value is a string (text, a string, a date or a duration): its bytes, and those the
+    /// file writes of it.
+    value_string: bool,
+    value_text: u64,
+    value_written: u64,
+    /// Its formula's bytes.
+    formula_text: u64,
 }
 
 impl OdsCell {
@@ -510,6 +963,15 @@ impl OdsCell {
         let mut error = false;
         let mut empty_string = false;
         let mut formula = false;
+        let mut value_string = false;
+        let mut value_text = 0;
+        let mut formula_text = 0;
+        // An attribute's value as `calamine` decodes it.
+        let decoded = |v: &str| {
+            quick_xml::escape::unescape(v)
+                .map(|v| v.len() as u64)
+                .map_err(|e| e.to_string())
+        };
         for a in e.attributes().with_checks(false) {
             let a = a.map_err(|e| e.to_string())?;
             match a.key.into_inner() {
@@ -518,11 +980,17 @@ impl OdsCell {
                     if !set =>
                 {
                     set = true;
-                    empty_string = key == "office:string-value" && a.value.is_empty();
+                    value_string = true;
+                    value_text = decoded(&a.value)?;
+                    empty_string = key == "office:string-value" && value_text == 0;
                 }
                 "office:value-type" if !set => string = a.value == "string",
                 "calcext:value-type" => error = a.value == "error",
-                "table:formula" => formula = !a.value.is_empty(),
+                // The last of them, as `calamine` reads them.
+                "table:formula" => {
+                    formula_text = decoded(&a.value)?;
+                    formula = formula_text > 0;
+                }
                 _ => {}
             }
         }
@@ -531,21 +999,41 @@ impl OdsCell {
             value: set || text,
             formula,
             text,
+            value_string: value_string || text,
+            value_written: value_text,
+            value_text,
+            formula_text,
         })
     }
 }
 
-/// A cell's text, up to the first end of a cell, with its annotations skipped.
-fn skip_text(xml: &mut Xml<'_>) -> std::result::Result<(), String> {
+/// A cell's text, up to the first end of a cell, with its annotations skipped, as `calamine`'s
+/// `get_datatype` builds it: its bytes, and the bytes of them the file writes (a run of spaces
+/// `text:s` makes from its count is written as one).
+fn text(xml: &mut Xml<'_>) -> std::result::Result<(u64, u64), String> {
+    let mut bytes = 0u64;
+    let mut made = 0u64;
+    let mut first_paragraph = true;
     let mut buf = Vec::new();
     loop {
         buf.clear();
         match xml.read_event_into(&mut buf).map_err(|e| e.to_string())? {
+            Event::Text(t) => bytes = bytes.saturating_add(t.xml10_content().len() as u64),
+            Event::GeneralRef(r) => {
+                let len = match quick_xml::escape::resolve_xml_entity(&r) {
+                    Some(s) => s.len(),
+                    None => match r.resolve_char_ref().map_err(|e| e.to_string())? {
+                        Some(c) => c.len_utf8(),
+                        None => return Err(format!("an unknown entity &{};", &*r)),
+                    },
+                };
+                bytes = bytes.saturating_add(len as u64);
+            }
             Event::End(e)
                 if e.name() == QName("table:table-cell")
                     || e.name() == QName("table:covered-table-cell") =>
             {
-                return Ok(())
+                return Ok((bytes, bytes.saturating_sub(made)));
             }
             Event::Start(e) if e.name() == QName("office:annotation") => loop {
                 buf.clear();
@@ -555,6 +1043,31 @@ fn skip_text(xml: &mut Xml<'_>) -> std::result::Result<(), String> {
                     _ => {}
                 }
             },
+            Event::Start(e) if e.name() == QName("text:p") => {
+                if first_paragraph {
+                    first_paragraph = false;
+                } else {
+                    bytes = bytes.saturating_add(1);
+                }
+            }
+            Event::Start(e) if e.name() == QName("text:s") => {
+                // An `i32`, as `calamine` parses it: a negative count makes no spaces.
+                let count = match attr(&e, "text:c")? {
+                    Some(v) => quick_xml::escape::unescape(&v)
+                        .map_err(|e| e.to_string())?
+                        .parse::<i32>()
+                        .map_err(|e| e.to_string())?
+                        .max(0) as u64,
+                    None => 1,
+                };
+                bytes = bytes.saturating_add(count);
+                made = made.saturating_add(count.saturating_sub(1));
+            }
+            Event::Start(e)
+                if e.name() == QName("text:tab") || e.name() == QName("text:line-break") =>
+            {
+                bytes = bytes.saturating_add(1);
+            }
             Event::Eof => return Err("a cell is not closed".into()),
             _ => {}
         }
@@ -635,9 +1148,72 @@ pub(crate) mod fixtures {
         rec(0x0006, &data)
     }
 
+    /// A label: a copy of the shared string at `index`.
+    pub(crate) fn label_sst(row: u16, col: u16, index: u32) -> Vec<u8> {
+        rec(
+            0x00FD,
+            &[at(row, col), index.to_le_bytes().to_vec()].concat(),
+        )
+    }
+
+    /// A formula whose value is a string, in the record after it.
+    pub(crate) fn string_formula(row: u16, col: u16) -> Vec<u8> {
+        let mut data = at(row, col);
+        data.extend([0, 0, 0, 0, 0, 0, 0xFF, 0xFF]);
+        data.extend([0u8; 6]);
+        data.extend(3u16.to_le_bytes());
+        data.push(0x1E);
+        data.extend(1u16.to_le_bytes());
+        rec(0x0006, &data)
+    }
+
+    /// A formula's string value.
+    pub(crate) fn string_value(s: &str) -> Vec<u8> {
+        let mut data = (s.len() as u16).to_le_bytes().to_vec();
+        data.push(0);
+        data.extend(s.as_bytes());
+        rec(0x0207, &data)
+    }
+
+    /// A string of a shared string table: one byte a character (Latin-1), or two (UTF-16) when
+    /// `wide` or a character needs them.
+    pub(crate) fn sst_string(s: &str, wide: bool) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let wide = wide || s.chars().any(|c| u32::from(c) > 0xFF);
+        let mut out = (units.len() as u16).to_le_bytes().to_vec();
+        out.push(u8::from(wide));
+        if wide {
+            out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        } else {
+            out.extend(s.chars().map(|c| u32::from(c) as u8));
+        }
+        out
+    }
+
+    /// A shared string table of `strings`' bytes (`sst_string`s, or parts of them).
+    pub(crate) fn sst(strings: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = [0u8; 8].to_vec();
+        data.extend(strings.concat());
+        rec(0x00FC, &data)
+    }
+
+    /// A record continuing the one before.
+    pub(crate) fn continued(data: &[u8]) -> Vec<u8> {
+        rec(0x003C, data)
+    }
+
     /// An `.xls` workbook whose sheets are `sheets`' records, each listed by the names `listings`
     /// give it (a sheet may be listed twice, or not at all).
     pub(crate) fn xls_book(listings: &[(&str, usize)], sheets: &[Vec<u8>]) -> Vec<u8> {
+        xls_book_with(&[], listings, sheets)
+    }
+
+    /// [`xls_book`], with the workbook's own `records` (a shared string table) after its listings.
+    pub(crate) fn xls_book_with(
+        records: &[Vec<u8>],
+        listings: &[(&str, usize)],
+        sheets: &[Vec<u8>],
+    ) -> Vec<u8> {
         let listing = |start: u32, name: &str| {
             let mut data = start.to_le_bytes().to_vec();
             data.extend([0, 0, name.len() as u8, 0]);
@@ -649,6 +1225,7 @@ pub(crate) mod fixtures {
                 .iter()
                 .map(|(n, _)| listing(0, n).len())
                 .sum::<usize>()
+            + records.iter().map(Vec::len).sum::<usize>()
             + eof().len();
         let bodies: Vec<Vec<u8>> = sheets
             .iter()
@@ -663,6 +1240,9 @@ pub(crate) mod fixtures {
         let mut stream = bof(5);
         for (name, sheet) in listings {
             stream.extend(listing(starts[*sheet], name));
+        }
+        for record in records {
+            stream.extend(record);
         }
         stream.extend(eof());
         for body in bodies {
@@ -711,14 +1291,63 @@ mod tests {
     use super::*;
     use calamine::Reader;
 
+    /// The bytes of text `calamine` holds in a range's cells, and in a range of formulas.
+    fn text_of(range: &calamine::Range<Data>) -> u64 {
+        range
+            .used_cells()
+            .map(|(_, _, c)| match c {
+                Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn formulas_text_of(range: &calamine::Range<String>) -> u64 {
+        range.used_cells().map(|(_, _, s)| s.len() as u64).sum()
+    }
+
+    /// Text over the budget is built when it is at most four times what the file writes and 32
+    /// bytes a string written into a cell; more is refused.
+    #[test]
+    fn text_over_the_budget_is_held_to_what_the_file_writes() {
+        let text = |text, texts, text_written| Grids {
+            cells: 1,
+            written: 1,
+            text,
+            texts,
+            text_written,
+            ..Grids::default()
+        };
+        text(10_000, 1, 0).check("w", "it", 20_000).unwrap();
+        let err = text(10_000, 2, 0).check("w", "it", 100).unwrap_err();
+        assert!(matches!(err, EngineError::TooLarge(_)), "{err}");
+        assert!(err.to_string().contains("holds 0 MiB of text"), "{err}");
+        // Strings enough: a short label in many cells.
+        text(10_000, 100, 0).check("w", "it", 100).unwrap();
+        // Text the file writes, held once.
+        text(10_000, 1, 2_500).check("w", "it", 100).unwrap();
+        text(10_000, 1, 2_467).check("w", "it", 100).unwrap_err();
+        // A small grid, one cell in ten a value, of text the file writes: over the budget only by
+        // its text, and read.
+        let wordy = Grids {
+            cells: 100,
+            written: 10,
+            text: 100_000,
+            texts: 10,
+            text_written: 100_000,
+            ..Grids::default()
+        };
+        wordy.check("w", "it", 10_000).unwrap();
+    }
+
     /// Grids within the budget, or dense enough, are built; a sparse grid over the budget is not.
     #[test]
     fn a_sparse_grid_over_the_budget_is_refused() {
         let per = std::mem::size_of::<Data>() as u64;
         let grids = |cells, written| Grids {
             cells,
-            formulas: 0,
             written,
+            ..Grids::default()
         };
         grids(1000, 2).check("w", "sheet `a`", 1000 * per).unwrap();
         grids(1000, 250).check("w", "sheet `a`", per).unwrap();
@@ -733,6 +1362,7 @@ mod tests {
             cells: 10,
             formulas: 1000,
             written: 2,
+            ..Grids::default()
         };
         assert!(both.check("w", "it", 500).is_err());
     }
@@ -763,7 +1393,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut stream)
             .unwrap();
-        let counted = xls_sheets(&stream).unwrap();
+        let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
         assert_eq!(counted.len(), 3, "each listing is a sheet built");
         for ((name, _), sheet) in listings.iter().zip(&counted) {
             let values = workbook.worksheet_range(name).unwrap();
@@ -775,8 +1405,165 @@ mod tests {
         let grids = super::xls(&book).unwrap();
         assert_eq!(grids.cells, 2 * 41 * 10);
         assert_eq!(grids.formulas, 2);
-        // A number, a label, four in a run, a formula and the stray number; the chart's is not.
-        assert_eq!(grids.written, 2 * 8);
+        // A number, a label, four in a run, a formula and the stray number; the chart's is not;
+        // and the sheet listed twice is written once.
+        assert_eq!(grids.written, 8);
+    }
+
+    /// The text counted for each `.xls` sheet is the text `calamine` holds in it: labels, strings
+    /// of formulas, and copies of shared strings, one of them wide and one carried on into the
+    /// record continuing the table, read with a byte that makes its rest wide. A label of a string
+    /// the table lacks makes no cell.
+    #[test]
+    fn an_xls_sheets_text_is_counted_as_calamine_holds_it() {
+        let wide: Vec<u8> = "\u{e9} world"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let table = [
+            sst(&[
+                sst_string("alpha", false),
+                sst_string("h\u{e9}llo w\u{f6}rld", true),
+                // "hello é world" begun narrow, its rest carried on wide.
+                [vec![13, 0, 0], b"hello ".to_vec()].concat(),
+            ]),
+            continued(&[vec![1], wide, sst_string("ok", false)].concat()),
+        ];
+        let sheet = [
+            label_sst(0, 0, 0),
+            label_sst(1, 0, 1),
+            label_sst(2, 0, 2),
+            label_sst(3, 0, 2),
+            label_sst(4, 0, 3),
+            label_sst(5, 0, 9),
+            label(6, 1, "x"),
+            string_formula(7, 2),
+            string_value("str"),
+            number(8, 3, 1.0),
+        ]
+        .concat();
+        let book = xls_book_with(&table, &[("A", 0)], &[sheet]);
+        let mut workbook = calamine::Xls::new(Cursor::new(book.as_slice())).unwrap();
+        let values = workbook.worksheet_range("A").unwrap();
+        let mut stream = Vec::new();
+        cfb::CompoundFile::open(Cursor::new(book.as_slice()))
+            .unwrap()
+            .open_stream("Workbook")
+            .unwrap()
+            .read_to_end(&mut stream)
+            .unwrap();
+        let mut text = Text::default();
+        let counted = xls_sheets(&stream, &mut text).unwrap();
+        assert_eq!(counted[0].values.size(), values.get_size());
+        assert_eq!(counted[0].text, text_of(&values));
+        // alpha, héllo wörld, hello é world twice, ok, x and str.
+        assert_eq!(counted[0].text, 5 + 13 + 2 * 14 + 2 + 1 + 3);
+        let grids = text.in_grids(Grids::default());
+        assert_eq!(grids.texts, 7);
+        assert_eq!(
+            grids.text_written,
+            5 + 13 + 14 + 2 + 1 + 3,
+            "each string once"
+        );
+    }
+
+    /// The text counted for an `.ods` table is the text `calamine` holds in its grids of values and
+    /// of formulas: paragraphs, runs of spaces, tabs, breaks and entities, an annotation skipped,
+    /// strings, dates and formulas from attributes, all repeated across columns and rows.
+    #[test]
+    fn an_ods_tables_text_is_counted_as_calamine_holds_it() {
+        let book = ods_book(concat!(
+            r#"<table:table table:name="T">"#,
+            r#"<table:table-row table:number-rows-repeated="3">"#,
+            r#"<table:table-cell office:value-type="string" table:number-columns-repeated="2"><text:p>a<text:s text:c="4"/>b&amp;c</text:p><text:p>d<text:tab/>e<text:line-break/>f</text:p></table:table-cell>"#,
+            r#"<table:table-cell office:value-type="string" office:string-value="x&lt;y"/>"#,
+            r#"</table:table-row>"#,
+            r#"<table:table-row>"#,
+            r#"<table:table-cell office:value-type="date" office:date-value="2024-01-02"/>"#,
+            r#"<table:table-cell office:value-type="float" office:value="2" table:formula="of:=1&amp;2" table:number-columns-repeated="3"/>"#,
+            r#"<table:table-cell office:value-type="string"><office:annotation><text:p>note</text:p></office:annotation><text:p>v</text:p></table:table-cell>"#,
+            r#"</table:table-row>"#,
+            r#"</table:table>"#,
+        ));
+        let mut workbook = calamine::Ods::new(Cursor::new(book.as_slice())).unwrap();
+        let tables = ods_tables(&book).unwrap();
+        let values = workbook.worksheet_range("T").unwrap();
+        let formulas = workbook.worksheet_formula("T").unwrap();
+        assert_eq!(
+            tables[0].text(),
+            (text_of(&values), formulas_text_of(&formulas))
+        );
+        // "a    b&c", a paragraph's break, "d\te\nf": 14 bytes, twice a row, three rows; "x<y"
+        // three rows; the date, "v", and "of:=1&2" thrice.
+        assert_eq!(tables[0].text(), (3 * (2 * 14 + 3) + 10 + 1, 3 * 7));
+    }
+
+    /// `content.xml` written over many lines, as some writers indent it: the whitespace around a
+    /// text cell's paragraphs is its text to `calamine`, and counted so.
+    #[test]
+    fn an_indented_ods_tables_text_is_counted_as_calamine_holds_it() {
+        let book = ods_book(
+            r#"
+<table:table table:name="P">
+  <table:table-row>
+    <table:table-cell office:value-type="string">
+      <text:p>one</text:p>
+      <text:p>two <text:s text:c="3"/></text:p>
+    </table:table-cell>
+    <table:table-cell office:value-type="float" office:value="1"/>
+  </table:table-row>
+</table:table>
+"#,
+        );
+        let mut workbook = calamine::Ods::new(Cursor::new(book.as_slice())).unwrap();
+        let values = workbook.worksheet_range("P").unwrap();
+        let tables = ods_tables(&book).unwrap();
+        assert_eq!(tables[0].text(), (text_of(&values), 0));
+        assert!(text_of(&values) > "one\ntwo    ".len() as u64);
+    }
+
+    /// A sheet listed under many names is built once for each, but what it writes is written once:
+    /// fifty listings of one sheet of labels are refused where one is built.
+    #[test]
+    fn a_sheet_listed_many_times_is_credited_once() {
+        let labels: Vec<u8> = (0..50)
+            .flat_map(|r| label(r, 0, &"y".repeat(200)))
+            .collect();
+        let budget = 64 * 1024;
+        let once = super::xls(&xls_book(&[("A", 0)], std::slice::from_ref(&labels))).unwrap();
+        once.check("w", "the workbook", budget).unwrap();
+        let names: Vec<String> = (0..50).map(|i| format!("S{i}")).collect();
+        let listings: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 0)).collect();
+        let many = super::xls(&xls_book(&listings, &[labels])).unwrap();
+        assert_eq!((many.written, many.texts), (once.written, once.texts));
+        assert_eq!(many.text, 50 * once.text);
+        let err = many.check("w", "the workbook", budget).unwrap_err();
+        assert!(matches!(err, EngineError::TooLarge(_)), "{err}");
+    }
+
+    /// An `.ods` cell's string is built whole before `calamine` drops the copies past a row's last
+    /// column, and is counted though none is kept; a negative run of spaces makes none, as it
+    /// reads it.
+    #[test]
+    fn an_ods_string_built_past_the_last_column_is_counted() {
+        let book = ods_book(concat!(
+            r#"<table:table table:name="T"><table:table-row>"#,
+            r#"<table:table-cell office:value-type="float" office:value="1" table:number-columns-repeated="16384"/>"#,
+            r#"<table:table-cell office:value-type="string"><text:p>a<text:s text:c="200000"/></text:p></table:table-cell>"#,
+            r#"</table:table-row><table:table-row>"#,
+            r#"<table:table-cell office:value-type="string"><text:p>b<text:s text:c="-5"/></text:p></table:table-cell>"#,
+            r#"</table:table-row></table:table>"#,
+        ));
+        let mut workbook = calamine::Ods::new(Cursor::new(book.as_slice())).unwrap();
+        let values = workbook.worksheet_range("T").unwrap();
+        let tables = ods_tables(&book).unwrap();
+        assert_eq!(tables[0].text(), (text_of(&values), 0));
+        assert_eq!(
+            text_of(&values),
+            1,
+            "the long string kept in no cell, and \"b\""
+        );
+        assert!(super::ods(&book).unwrap().text >= 200_001);
     }
 
     /// A small, seeded generator for the differential tests below.
@@ -826,7 +1613,7 @@ mod tests {
                 .unwrap()
                 .read_to_end(&mut stream)
                 .unwrap();
-            let counted = xls_sheets(&stream).unwrap();
+            let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
             for ((name, _), sheet) in listings.iter().zip(&counted) {
                 let values = workbook.worksheet_range(name).unwrap().get_size();
                 let formulas = workbook.worksheet_formula(name).unwrap().get_size();
@@ -889,6 +1676,103 @@ mod tests {
                 assert_eq!(size(table.values_size()), values, "seed {seed}, {name}");
                 assert_eq!(size(table.formulas_size()), formulas, "seed {seed}, {name}");
             }
+        }
+    }
+
+    /// Sixty-four workbooks of labels, copies of shared strings (some wide, some past the table's
+    /// end) and formulas' strings at distinct places: each sheet's text is counted as the text
+    /// `calamine` holds in it.
+    #[test]
+    fn random_xls_text_is_counted_as_calamine_holds_it() {
+        let words = ["a", "bc", "d\u{e9}f", "", "ghij\u{2603}"];
+        for seed in 0..64 {
+            let mut rng = Lcg(seed);
+            let strings: Vec<Vec<u8>> = (0..3)
+                .map(|_| {
+                    let word = words[rng.below(words.len() as u64) as usize];
+                    sst_string(word, rng.below(2) == 1)
+                })
+                .collect();
+            let mut used = std::collections::HashSet::new();
+            let mut sheet = Vec::new();
+            for _ in 0..rng.below(16) {
+                let (row, col) = (rng.below(40) as u16, rng.below(10) as u16);
+                if !used.insert((row, col)) {
+                    continue;
+                }
+                let word = words[rng.below(words.len() as u64) as usize];
+                sheet.extend(match rng.below(4) {
+                    0 => label(row, col, word),
+                    1 => label_sst(row, col, rng.below(4) as u32),
+                    2 => [string_formula(row, col), string_value(word)].concat(),
+                    _ => number(row, col, 1.0),
+                });
+            }
+            let book = xls_book_with(&[sst(&strings)], &[("S", 0)], &[sheet]);
+            let mut workbook = calamine::Xls::new(Cursor::new(book.as_slice())).unwrap();
+            let values = workbook.worksheet_range("S").unwrap();
+            let mut stream = Vec::new();
+            cfb::CompoundFile::open(Cursor::new(book.as_slice()))
+                .unwrap()
+                .open_stream("Workbook")
+                .unwrap()
+                .read_to_end(&mut stream)
+                .unwrap();
+            let counted = xls_sheets(&stream, &mut Text::default()).unwrap();
+            assert_eq!(counted[0].values.size(), values.get_size(), "seed {seed}");
+            assert_eq!(counted[0].text, text_of(&values), "seed {seed}");
+        }
+    }
+
+    /// Sixty-four workbooks of text cells — paragraphs, runs of spaces, tabs, entities, strings and
+    /// dates from attributes, formulas — repeated at random across columns and rows: each table's
+    /// text is counted as the text `calamine` holds in its grids.
+    #[test]
+    fn random_ods_text_is_counted_as_calamine_holds_it() {
+        for seed in 0..64 {
+            let mut rng = Lcg(seed);
+            let mut tables = String::from(r#"<table:table table:name="T">"#);
+            for _ in 0..1 + rng.below(6) {
+                let rows = 1 + rng.below(3) * rng.below(3);
+                tables += &format!(r#"<table:table-row table:number-rows-repeated="{rows}">"#);
+                for _ in 0..1 + rng.below(4) {
+                    let cols = 1 + rng.below(3);
+                    let spaces = rng.below(5);
+                    tables += &match rng.below(6) {
+                        0 => format!(
+                            r#"<table:table-cell table:number-columns-repeated="{cols}" office:value-type="string"><text:p>x<text:s text:c="{spaces}"/>y&amp;z</text:p><text:p>w<text:tab/></text:p></table:table-cell>"#
+                        ),
+                        1 => format!(
+                            r#"<table:table-cell table:number-columns-repeated="{cols}" office:value-type="string" office:string-value="s&lt;{spaces}"/>"#
+                        ),
+                        2 => format!(
+                            r#"<table:table-cell table:number-columns-repeated="{cols}" office:value-type="date" office:date-value="2024-0{}-01"/>"#,
+                            1 + spaces
+                        ),
+                        3 => format!(
+                            r#"<table:table-cell table:number-columns-repeated="{cols}" office:value-type="float" office:value="1" table:formula="of:=[.A{spaces}]&amp;1"/>"#
+                        ),
+                        4 => {
+                            format!(r#"<table:table-cell table:number-columns-repeated="{cols}"/>"#)
+                        }
+                        _ => format!(
+                            r#"<table:table-cell table:number-columns-repeated="{cols}" office:value-type="string"><text:p>caf&#233;<text:line-break/>{spaces}</text:p></table:table-cell>"#
+                        ),
+                    };
+                }
+                tables += "</table:table-row>";
+            }
+            tables += "</table:table>";
+            let book = ods_book(&tables);
+            let mut workbook = calamine::Ods::new(Cursor::new(book.as_slice())).unwrap();
+            let counted = ods_tables(&book).unwrap();
+            let values = workbook.worksheet_range("T").unwrap();
+            let formulas = workbook.worksheet_formula("T").unwrap();
+            assert_eq!(
+                counted[0].text(),
+                (text_of(&values), formulas_text_of(&formulas)),
+                "seed {seed}"
+            );
         }
     }
 
