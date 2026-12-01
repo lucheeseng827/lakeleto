@@ -79,6 +79,93 @@ const ARFF: &str = "% UCI phishing websites, three of its 31 attributes\n@relati
     @attribute having_IP_Address  { -1,1 }\n@attribute URL_Length   { 1,0,-1 }\n\
     @attribute Result  { -1,1 }\n\n@data\n-1,1,-1\n1,1,-1\n1,0,-1\n";
 
+/// The World Bank API's XML, namespaced, its rows one element below another of the same name.
+#[cfg(feature = "xml")]
+const WORLD_BANK: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<wb:data page="1" pages="1" xmlns:wb="http://www.worldbank.org">
+  <wb:data>
+    <wb:indicator id="SP.POP.TOTL">Population, total</wb:indicator>
+    <wb:country id="FR">France</wb:country>
+    <wb:date>2020</wb:date>
+    <wb:value>67571107</wb:value>
+    <wb:unit />
+  </wb:data>
+  <wb:data>
+    <wb:indicator id="SP.POP.TOTL">Population, total</wb:indicator>
+    <wb:country id="DE">Germany</wb:country>
+    <wb:date>2020</wb:date>
+    <wb:value>83160871</wb:value>
+    <wb:unit />
+  </wb:data>
+</wb:data>"#;
+
+/// An XML document reads as a table: its repeated element the rows, attributes and the text of
+/// what they hold the columns, typed as CSV is, and how it was read said.
+#[cfg(feature = "xml")]
+#[test]
+fn xml_reads_its_repeated_element_as_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("population.xml");
+    std::fs::write(&path, WORLD_BANK).unwrap();
+    let (columns, read_as, data) = grid(&path);
+    assert_eq!(
+        columns,
+        [
+            ("indicator", "Utf8"),
+            ("indicator.id", "Utf8"),
+            ("country", "Utf8"),
+            ("country.id", "Utf8"),
+            ("date", "Int64"),
+            ("value", "Int64"),
+            // Always empty: a column of nulls, as an empty CSV column is.
+            ("unit", "Null"),
+        ]
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+    );
+    assert_eq!(
+        read_as.as_deref(),
+        Some("XML rows <wb:data> at /wb:data/wb:data, 7 columns")
+    );
+    assert_eq!(
+        data,
+        [
+            [
+                "Population, total",
+                "SP.POP.TOTL",
+                "France",
+                "FR",
+                "2020",
+                "67571107",
+                "∅"
+            ],
+            [
+                "Population, total",
+                "SP.POP.TOTL",
+                "Germany",
+                "DE",
+                "2020",
+                "83160871",
+                "∅"
+            ],
+        ]
+    );
+}
+
+/// A build without `xml` reads no XML document, and says which feature does.
+#[cfg(not(feature = "xml"))]
+#[test]
+fn xml_needs_its_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("population.xml");
+    std::fs::write(&path, "<rows><row><a>1</a></row><row><a>2</a></row></rows>").unwrap();
+    let source = Source::detect(&path).unwrap();
+    let err = LocalReaderEngine::default()
+        .schema(&ctx(), &source)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs the `xml` feature"), "{err}");
+}
+
 /// The UCI repository's text shapes, each read as it is written: the separator, the header or its
 /// absence, the line before the table, `?` and the spaces after each comma.
 #[test]
@@ -172,14 +259,18 @@ fn arff_reads_as_its_header_declares() {
 #[test]
 fn sql_reads_open_data_as_the_grid_does() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, body) in [
+    #[allow(unused_mut)]
+    let mut files = vec![
         ("iris.data", IRIS),
         ("adult.test", ADULT_TEST),
         ("seeds_dataset.txt", SEEDS),
         ("auto-mpg.data", AUTO_MPG),
         ("winequality-red.csv", WINE),
         ("phishing.arff", ARFF),
-    ] {
+    ];
+    #[cfg(feature = "xml")]
+    files.push(("population.xml", WORLD_BANK));
+    for (name, body) in files {
         let path = dir.path().join(name);
         std::fs::write(&path, body).unwrap();
         let (_, _, want) = grid(&path);

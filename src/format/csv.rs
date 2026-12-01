@@ -59,6 +59,14 @@ pub(crate) static TEXT: Delimited = Delimited {
     pass: text_pass,
 };
 
+/// XML documents: their rows, as [`super::xml`] finds them, written as CSV and read as CSV is.
+pub(crate) static XML: Delimited = Delimited {
+    format: Format::Xml,
+    extensions: &["xml"],
+    mode: Mode::Xml,
+    pass: xml_pass,
+};
+
 /// SQL's pass over a compressed CSV file.
 fn csv_pass(
     input: Input<'_>,
@@ -77,6 +85,16 @@ fn tsv_pass(
     each: &mut dyn FnMut(RecordBatch) -> bool,
 ) -> Result<Pass> {
     TSV.pass(input, opts, schema, each)
+}
+
+/// SQL's pass over an XML document.
+fn xml_pass(
+    input: Input<'_>,
+    opts: &ReadOptions<'_>,
+    schema: &SchemaRef,
+    each: &mut dyn FnMut(RecordBatch) -> bool,
+) -> Result<Pass> {
+    XML.pass(input, opts, schema, each)
 }
 
 /// SQL's pass over a text table.
@@ -139,26 +157,63 @@ impl Delimited {
     }
 
     /// Whether `dialect` is the one this format always had, read by arrow-csv (and DataFusion) as
-    /// it is.
+    /// it is: never for XML, which is always rewritten.
     fn plain(&self, dialect: &Dialect) -> bool {
-        dialect.is_plain(self.format.delimiter())
+        self.mode != Mode::Xml && dialect.is_plain(self.format.delimiter())
     }
 
-    /// `input` as text arrow-csv reads, the delimiter it reads it with, and its dialect: as it is
-    /// in this format's own dialect, rewritten as plain CSV in any other. Opened once.
-    fn text<'a>(&self, input: Input<'a>) -> Result<(Box<dyn BufRead + Send + 'a>, u8, Dialect)> {
+    /// `input` as text arrow-csv reads, the delimiter it reads it with, and how it was read when
+    /// that is not this format's own dialect: as it is in that dialect, rewritten as plain CSV in
+    /// any other, and an XML document's rows written as CSV. Opened once (an XML document's
+    /// survey, kept per version, aside).
+    fn text<'a>(
+        &self,
+        input: Input<'a>,
+    ) -> Result<(Box<dyn BufRead + Send + 'a>, u8, Option<String>)> {
+        if self.mode == Mode::Xml {
+            return self.xml_rows(input);
+        }
         let (found, stream) = self.sniffed(input)?;
         if self.plain(&found) {
-            return Ok((stream, self.format.delimiter(), found));
+            return Ok((stream, self.format.delimiter(), None));
         }
         let text = dialect::transcode(stream, &found, &shown(input));
-        Ok((text, b',', found))
+        Ok((text, b',', Some(found.describe())))
+    }
+
+    /// An XML document's rows written as CSV, and how they were found.
+    #[cfg(feature = "xml")]
+    fn xml_rows<'a>(
+        &self,
+        input: Input<'a>,
+    ) -> Result<(Box<dyn BufRead + Send + 'a>, u8, Option<String>)> {
+        let shown = shown(input);
+        let layout = super::xml::layout(&|| self.open(input), Version::of(input), &shown)?;
+        let read_as = Some(layout.describe());
+        let text = super::xml::transcode(self.open(input)?, layout, &shown)?;
+        Ok((text, b',', read_as))
+    }
+
+    /// A build without `xml` reads no XML document: it says how to.
+    #[cfg(not(feature = "xml"))]
+    fn xml_rows<'a>(
+        &self,
+        input: Input<'a>,
+    ) -> Result<(Box<dyn BufRead + Send + 'a>, u8, Option<String>)> {
+        Err(EngineError::UnsupportedFormat {
+            detail: format!(
+                "{} is an XML document: reading one needs the `xml` feature \
+                 (`cargo install lakeleto --features xml`), which the release binaries and the \
+                 image have",
+                shown(input)
+            ),
+        })
     }
 
     /// Whether DataFusion's CSV reader reads `input` as this reader does: its dialect is this
     /// format's own.
     fn native(&self, input: Input<'_>) -> Result<bool> {
-        if self.mode == Mode::Text {
+        if matches!(self.mode, Mode::Text | Mode::Xml) {
             return Ok(false);
         }
         let key = Version::of(input).map(|version| (version, self.format.as_str()));
@@ -284,6 +339,10 @@ impl Delimited {
         each: &mut dyn FnMut(RecordBatch) -> bool,
     ) -> Result<Pass> {
         let size = opts.batch_size;
+        if self.mode == Mode::Xml {
+            let (text, _, _) = self.text(input)?;
+            return hand_over(self.reader(schema, text, size, b',')?, each);
+        }
         let (found, stream) = self.sniffed(input)?;
         if !self.plain(&found) {
             let text = dialect::transcode(stream, &found, &shown(input));
@@ -337,7 +396,7 @@ impl FormatReader for Delimited {
     /// own is too, which the SQL engine asks [`FormatReader::reads_natively`] before it registers one.
     fn sql(&self, codec: Option<Codec>) -> SqlSupport {
         match (codec, self.mode) {
-            (_, Mode::Text) | (Some(_), _) => SqlSupport::Streamed(self.pass),
+            (_, Mode::Text | Mode::Xml) | (Some(_), _) => SqlSupport::Streamed(self.pass),
             (None, _) => SqlSupport::Native,
         }
     }
@@ -360,7 +419,7 @@ impl FormatReader for Delimited {
     }
 
     fn schema(&self, input: Input<'_>, opts: &ReadOptions<'_>) -> Result<FileSchema> {
-        let (text, delimiter, found) = self.text(input)?;
+        let (text, delimiter, read_as) = self.text(input)?;
         let schema = match self.wider(input) {
             Some(schema) => schema,
             None => self.infer_from(text, opts.csv_infer_rows, delimiter)?,
@@ -368,7 +427,7 @@ impl FormatReader for Delimited {
         Ok(FileSchema {
             schema,
             records_path: None,
-            read_as: (!self.plain(&found)).then(|| found.describe()),
+            read_as,
         })
     }
 
@@ -430,10 +489,10 @@ impl Delimited {
         // Infer over at least the rows read: a column that only widens after `csv_infer_rows`
         // rows would otherwise make the fixed-schema reader error.
         let infer_rows = row_limit.map_or(opts.csv_infer_rows, |n| n.max(opts.csv_infer_rows));
-        let (text, delimiter, found) = self.text(input)?;
+        let (text, delimiter, read_as) = self.text(input)?;
         // Not by its delimiter: text rewritten as plain CSV is split on commas too, and the file
         // under it is not that text (a header-less file's first row would be read as its header).
-        let plain = self.plain(&found);
+        let plain = read_as.is_none();
         match input {
             // A file in this format's own dialect is read as it always was: twice, the second
             // time by the reader type DataFusion's scan also builds.

@@ -36,6 +36,8 @@ pub(crate) enum Mode {
     Csv,
     Tsv,
     Text,
+    /// XML, read through [`super::xml`] as the plain CSV it is transcoded into: never sniffed.
+    Xml,
 }
 
 /// What separates a line's fields.
@@ -130,6 +132,7 @@ pub(crate) fn sniff(head: &[u8], complete: bool, mode: Mode, shown: &str) -> Res
             latin1,
             ..Dialect::plain(b'\t')
         }),
+        Mode::Xml => Ok(Dialect::plain(b',')),
         Mode::Csv => {
             let comma = fit(&lines, Sep::Byte(b','), false);
             let chosen = if comma.qualifies() {
@@ -211,7 +214,7 @@ fn decode(head: &[u8], complete: bool) -> (String, bool) {
 }
 
 /// The character Windows-1252 maps `b` to.
-fn cp1252(b: u8) -> char {
+pub(crate) fn cp1252(b: u8) -> char {
     const HIGH: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
         '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',

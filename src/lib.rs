@@ -24,7 +24,7 @@
 //! one. Adding the hosted engine later is a new impl + a base-URL swap, not a rewrite. See
 //! `the design notes`.
 
-#[cfg(all(test, feature = "excel"))]
+#[cfg(all(test, any(feature = "excel", feature = "xml")))]
 mod alloc_watch;
 #[cfg(feature = "serve")]
 pub mod api;

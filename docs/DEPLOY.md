@@ -62,7 +62,7 @@ tar xzf lakeleto.tar.gz
 
 The published image, `mancube/lakeleto`, ships the release binary on a distroless static base
 ([`Dockerfile.release`](../Dockerfile.release)), so it has the release feature set:
-`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel`.
+`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`.
 Older tags have fewer: `v0.5.0` lacks `contracts`, and `v0.3.0` has `serve,sql,iceberg,object-store,sqlite,postgres,mysql,delta`.
 The [`Dockerfile`](../Dockerfile) builds an x86_64 image from source instead, with
 `serve,sql,iceberg,object-store,catalog,mcp,compression`. `serve` binds loopback *inside*

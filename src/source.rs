@@ -51,6 +51,8 @@ pub enum Format {
     /// A spreadsheet (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`), read from its first sheet with
     /// cells. Behind the `excel` feature; a build without it says so.
     Excel,
+    /// An XML document (`.xml`), its rows an element that repeats — see [`crate::format::xml`].
+    Xml,
     /// A database table reached over a connection URI (`sqlite://` / `postgres://` / `mysql://`).
     /// The dialect + table live in the URI (parsed by the `database` engine), so this is just the
     /// "this source is a live DB, not a file" marker.
@@ -81,6 +83,7 @@ impl Format {
             Format::Arff => "arff",
             Format::Text => "text",
             Format::Excel => "excel",
+            Format::Xml => "xml",
             Format::Database => "database",
             Format::Unknown => "unknown",
         }
@@ -101,6 +104,7 @@ impl Format {
             "excel" | "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "spreadsheet" => {
                 Some(Format::Excel)
             }
+            "xml" => Some(Format::Xml),
             "database" | "db" | "sqlite" | "postgres" | "postgresql" | "mysql" => {
                 Some(Format::Database)
             }

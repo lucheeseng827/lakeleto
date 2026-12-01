@@ -62,6 +62,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     of parsed sheets; a workbook on an object store is kept by its version as a file is, and a
     read of it fetches its first byte, so a credential that can no longer fetch it can't read it
     from what was kept.
+  - **XML** (`.xml`, and `--format xml` for `.rss`/`.atom` feeds; `--features xml`, in the release
+    binaries): the element that repeats is the row, found from the root down (an Atom feed's
+    `<entry>`, a Socrata export's inner `<row>`, the World Bank API's records); a row's attributes
+    and the text of the elements inside it are the columns (`country.id`, `address.city`,
+    `tag_2`), surveyed over the whole document so no late field is lost, then typed as CSV is.
+    No entity a document declares is read (XXE, entity bombs), and depth, paths, columns and a
+    row's bytes are capped. A feature rather than always on: the lean build's size budget had no
+    room for it. `quick-xml` is the one crate it adds, and `excel` already links it.
   - **How a file was read is said** when Lakeleto chose it: `schema` prints `read as:`
     (`` `;`-separated, with a header ``, `sheet `Data`, header in row 2`), and `/v1/schema` and the
     UI carry it as `read_as`.

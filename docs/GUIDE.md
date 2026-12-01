@@ -14,7 +14,7 @@ no account or server.
 > built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), data contracts
 > (`contracts`, from 0.6) and the zstd, bzip2, xz and Brotli decoders (`compression`), so the commands below
 > are just `lakeleto …` — no `--features` flag needed. If you build from source, add
-> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts,zip,excel`.
+> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`.
 
 ---
 

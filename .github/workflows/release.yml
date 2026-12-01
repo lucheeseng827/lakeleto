@@ -62,7 +62,7 @@ env:
   # DataFusion's own reads. `contracts` (from 0.6) is `check --contract` and a mart's
   # `--contract`, through Covenant (covenant-data, +3 crates). This list is copied by hand into
   # packaging/windows/build-msi.ps1, RELEASING.md and docs/CONFIG, DEPLOY and GUIDE.
-  FEATURES: serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel
+  FEATURES: serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:

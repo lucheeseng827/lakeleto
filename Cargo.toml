@@ -127,7 +127,7 @@ crc32fast = { version = "1", optional = true }      # a zip member's checksum, a
 calamine = { version = "=0.39.0", optional = true }
 # How large an `.xls` or `.ods` sheet's grid will be, counted from the file before `calamine`
 # builds every sheet of it at open: the compound file and XML readers `calamine` itself links, at
-# its versions, so the two add no crate.
+# its versions, so the two add no crate. The XML reader also reads `.xml` documents, behind `xml`.
 cfb = { version = "0.16", optional = true }
 quick-xml = { version = "0.42", optional = true }
 # Sniffed delimited text (`.data`, `;`-separated CSV): records read by the parser arrow-csv is
@@ -297,10 +297,12 @@ database = ["sqlite", "postgres", "mysql"]
 # asks: nothing is sent unless one does. It posts with the blocking reqwest client `remote` and
 # `catalog` already use, so a build with either adds no crate. Not in the release set yet.
 openlineage = ["dep:reqwest"]
-# `zip` reads a table inside a `.zip` (`data.zip/iris.data`), and `excel` spreadsheets (`.xlsx`,
-# `.xls`, `.xlsb`, `.ods`): the way open data ships. Both in the release set.
+# `zip` reads a table inside a `.zip` (`data.zip/iris.data`), `excel` spreadsheets (`.xlsx`,
+# `.xls`, `.xlsb`, `.ods`) and `xml` the rows of an XML document (`.xml`, feeds): the way open data
+# ships. All three in the release set; `xml` adds no crate to a build with `excel`.
 zip = ["dep:zip", "dep:crc32fast"]
 excel = ["dep:calamine", "dep:zip", "dep:cfb", "dep:quick-xml"]
+xml = ["dep:quick-xml"]
 # `flight` serves the tables named on its command line to Flight SQL clients — ADBC (Python, R, Go,
 # Java), JDBC tools, notebooks — read-only, through the SQL engine. Not in the release set yet.
 flight = ["sql", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:getrandom", "dep:base64", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]

@@ -18,6 +18,8 @@ pub(crate) mod excel;
 #[cfg(feature = "excel")]
 pub(crate) mod grid;
 pub(crate) mod json;
+#[cfg(feature = "xml")]
+pub(crate) mod xml;
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -228,7 +230,7 @@ pub(crate) trait FormatReader: Send + Sync {
 }
 
 /// Every [`FormatReader`], in the order capability lists report them.
-static READERS: [&dyn FormatReader; 7] = [
+static READERS: [&dyn FormatReader; 8] = [
     &csv::CSV,
     &csv::TSV,
     &json::JSON,
@@ -236,6 +238,7 @@ static READERS: [&dyn FormatReader; 7] = [
     &arff::ARFF,
     &csv::TEXT,
     &excel::EXCEL,
+    &csv::XML,
 ];
 
 /// The reader for `format`, if it is one of the registry's.
@@ -339,7 +342,10 @@ impl<K: Eq + std::hash::Hash, V: Clone> Cache<K, V> {
 /// A key is loaded once at a time ([`Weighed::get_or_load`]): requests that miss together — the
 /// grid's windows of a file just opened — wait for the one load and share what it read, rather
 /// than each reading the file alongside it. Loads of other keys don't wait.
-#[cfg_attr(not(any(feature = "zip", feature = "excel")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "zip", feature = "excel", feature = "xml")),
+    allow(dead_code)
+)]
 pub(crate) struct Weighed<K, V> {
     budget: usize,
     /// Least recently used first.
@@ -373,7 +379,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg_attr(not(any(feature = "zip", feature = "excel")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "zip", feature = "excel", feature = "xml")),
+    allow(dead_code)
+)]
 impl<K: PartialEq + Clone, V> Weighed<K, V> {
     pub(crate) const fn new(budget: usize) -> Self {
         Weighed {
@@ -809,7 +818,8 @@ mod tests {
                 Format::Arrow,
                 Format::Arff,
                 Format::Text,
-                Format::Excel
+                Format::Excel,
+                Format::Xml
             ]
         );
         assert_eq!(
@@ -819,7 +829,8 @@ mod tests {
                 Format::Tsv,
                 Format::Json,
                 Format::Arff,
-                Format::Text
+                Format::Text,
+                Format::Xml
             ]
         );
         assert!(formats(|r| r.compressible() && !r.streams_objects()).is_empty());
