@@ -80,7 +80,6 @@ fn head_cli(path: &str, remote_url: Option<String>, format: Option<&str>) -> Cli
         flatten: None,
         max_decompressed: lakeleto::source::DEFAULT_MAX_DECOMPRESSED,
         openlineage: None,
-        unpromoted: false,
         cmd: Cmd::Head {
             path: path.into(),
             rows: 3,

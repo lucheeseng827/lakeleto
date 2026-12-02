@@ -124,11 +124,6 @@ impl Tools {
         self.limits.timeout
     }
 
-    /// The directory reads are confined to: `--root`.
-    pub(super) fn root(&self) -> Option<&Path> {
-        self.root.as_deref()
-    }
-
     /// The tools this build and configuration can run. `query` needs an SQL engine, and
     /// `catalog_ls` the `catalog` feature and no `--root`, which refuses every catalog reference.
     fn names(&self) -> Vec<&'static str> {
@@ -393,9 +388,6 @@ impl Tools {
         if let Some(records) = &schema.records_path {
             out["records_path"] = json!(records);
         }
-        if let Some(read_as) = &schema.read_as {
-            out["read_as"] = json!(read_as);
-        }
         if let Some(credentials) = &schema.credentials {
             out["credentials"] = json!(credentials);
         }
@@ -451,19 +443,10 @@ impl Tools {
         let engine = self.engines.resolve(Need::Read(&source))?;
         let profile = engine.profile(ctx, &source, scan)?;
         let mut out = serde_json::to_value(&profile)?;
-        let mut columns = match out.get_mut("columns").map(Value::take) {
+        let columns = match out.get_mut("columns").map(Value::take) {
             Some(Value::Array(columns)) => columns,
             _ => Vec::new(),
         };
-        // A column's distribution (`histogram`, `top_values`) is left out: it is ten to twenty
-        // entries per column, and the reply's byte cap would spend on it the room that tells an
-        // agent which columns the table has. The web app and `lakeleto profile -o json` carry it.
-        for column in &mut columns {
-            if let Some(column) = column.as_object_mut() {
-                column.remove("histogram");
-                column.remove("top_values");
-            }
-        }
         let (mut out, cut) = fit(out, "columns", columns, self.limits.max_bytes)?;
         if cut > 0 {
             cut_note(&mut out, cut, "columns", self.limits.max_bytes);

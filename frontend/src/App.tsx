@@ -6,12 +6,8 @@
 // workbench. Falls back to an offline localStorage store + sample tables when no server answers.
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
-import { Banner, Button, Chip, InlineEdit } from "./components";
-import { editedName, folderAndName, nextWorkspaceName } from "./naming";
+import { Banner, Button, Chip } from "./components";
 import { TableView } from "./TableView";
-import { MartView } from "./mart";
-import { asChart, defaultChart, type SavedViz } from "./chartmath";
-import { dagpaneManifest, manifestFileName, martDagpaneManifest, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 
@@ -79,21 +75,6 @@ const initialToken = (() => {
   }
   return token;
 })();
-/** Where this page reaches Lakeleto, without any query or fragment `?api=` carried (a token): the
- *  base a dagpane manifest reads from. */
-const serverBase = () => {
-  const api = apiParam ? new URL(apiParam, location.href) : null;
-  return api ? api.origin + api.pathname.replace(/\/+$/, "") : location.origin;
-};
-/** Hand `text` to the browser as a download named `file`. */
-const downloadToml = (file: string, text: string) => {
-  const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
-  const a = document.createElement("a"); a.href = url; a.download = file; a.click(); URL.revokeObjectURL(url);
-};
-/** What a manifest's download notice says to do next. */
-const dagpaneNext = (file: string, token: boolean) =>
-  (token ? `Set ${TOKEN_ENV} to this server's token, then run ` : "Run ")
-  + `dagpane run ${file} (a dagpane built with --features http) and open http://127.0.0.1:8787. Lakeleto must be running for it to read.`;
 const dirOf = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i > 0 ? p.slice(0, i) : "/data/warehouse"; };
 
 interface RunnerCfg { open: boolean; title: string; sharedSql: string | null; jobs: RunJob[]; }
@@ -116,13 +97,6 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  // What is being named or asked where it shows, in place of a browser dialog: the workspace's name
-  // or its deletion, a tab's title, and the name a SQL tab's query is saved under.
-  const [wsEditing, setWsEditing] = useState<"name" | "delete" | null>(null);
-  const [renamingTab, setRenamingTab] = useState<string | null>(null);
-  const [namingQuery, setNamingQuery] = useState(false);
-  /** A line that something worked and what to do next, until the next action. */
-  const [notice, setNotice] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   // The row detail keeps the SOURCE it was opened from, not whatever tab is active when a copy
   // button is finally clicked — open a row, switch tabs, hit WHERE, and a render-time lookup
@@ -137,9 +111,6 @@ export function App() {
 
   const backend: Backend | null = conn ? conn.backend : null;
   const active = tabs.find((t) => t.id === activeId) || null;
-  // A query is named from its SQL view: the field closes when the tab or its view changes, as the
-  // button it replaced is only there on a SQL view.
-  useEffect(() => { setNamingQuery(false); }, [activeId, active?.sub]);
   const resolve = (s: string) => resolveVars(s, ws?.variables);
   const mutate = (fn: (w: Workspace) => Workspace) => setWs((w) => (w ? fn(w) : w));
 
@@ -160,13 +131,7 @@ export function App() {
     return next;
   });
   const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false }); return c.slice(0, -1); });
-  const renameTab = (id: string) => setRenamingTab(id);
-  const finishTabRename = (id: string, typed: string | null) => {
-    setRenamingTab(null);
-    const t = tabs.find((x) => x.id === id); if (!t) return;
-    const title = editedName(typed, t.title);
-    if (title !== t.title) patchTab(id, { title });
-  };
+  const renameTab = (id: string) => { const t = tabs.find((x) => x.id === id); if (!t) return; const n = window.prompt("Rename tab", t.title); if (n && n.trim()) patchTab(id, { title: n.trim() }); };
   const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null }); };
   const switchTab = (dir: number) => { if (!tabs.length) return; const i = Math.max(0, tabs.findIndex((t) => t.id === activeId)); setActiveId(tabs[(i + dir + tabs.length) % tabs.length].id); };
   const reorderTabs = (fromId: string, toId: string) => setTabs((ts) => {
@@ -197,23 +162,6 @@ export function App() {
     if (existing) { setActiveId(existing.id); if (opts.connId) patchTab(existing.id, { connId: opts.connId }); }
     else addTab(newDataTab(path, opts));
     loadListingFor(path);
-  };
-  // A mart's versions, in a tab of their own: one per mart, reused. Never persisted.
-  const openMart = (path: string) => {
-    setErr(null);
-    const existing = tabs.find((t) => t.kind === "mart" && t.path === path);
-    if (existing) { setActiveId(existing.id); return; }
-    addTab({ id: newTabId(), kind: "mart", title: basename(path) + " · versions", path, sub: "Grid", sort: null, filters: {}, sql: "", connId: null });
-  };
-  // `@latest` or a version, opened from a mart's tab: the sidebar stays where the mart is listed,
-  // rather than browsing into the mart's directory. With `diffWith`, on its Diff view, the form
-  // set to compare it with that version as the old side, and nothing compared until asked.
-  const openMartVersion = (path: string, title: string, diffWith?: string) => {
-    setErr(null);
-    const diff: Partial<OpenTab> = diffWith ? { sub: "Diff", diffWith, diffThisIsOld: false, diffOut: null, diffErr: null } : {};
-    const existing = tabs.find((t) => t.kind === "data" && t.path === path && !t.flatten && t.jsonPath === undefined);
-    if (existing) { setActiveId(existing.id); if (diffWith) patchTab(existing.id, diff); return; }
-    addTab({ ...newDataTab(path, { title }), ...diff });
   };
   // `+` opens a launcher tab (a start page), not an arbitrary source.
   const openLauncher = () => addTab(newLauncherTab());
@@ -344,40 +292,17 @@ export function App() {
   };
 
   // Save a cached run as a NEW table, then open it like any other table: query → keep → query again.
-  // The name a new table is offered under, from the table its rows came from, and what the field
-  // beside it says about names.
-  const newTableNameFor = (path: string) => {
-    const base = basename(path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
-    return "results/" + (base || "result");
-  };
-  const tableNameHint = `a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}: 1–3 parts split by /, of letters, digits, _ and -; a name taken is refused, never replaced`;
-  const saveRunAsTable = async (t: OpenTab, name: string) => {
+  const saveRunAsTable = async (t: OpenTab) => {
     const r = t.run;
     if (!backend?.wsSaveRunAsTable || !wsId || !r) return;
-    if (!name.trim()) return;
+    const base = basename(r.source_path).replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+    const name = window.prompt(
+      `Save these ${r.row_count ?? 0} rows as a new table under ${conn?.caps?.writes?.dir ?? "the write directory"}.\n` +
+      "Name: 1–3 parts separated by /, letters, digits, _ and - (an existing name is refused, never replaced).",
+      "results/" + (base || "result"));
+    if (!name) return;
     try {
       const created = await backend.wsSaveRunAsTable(wsId, r.id, name.trim());
-      setErr(null);
-      openPath(created.path, { title: created.name });
-    } catch (e) { setErr("Save as table failed: " + (e as Error).message); }
-  };
-
-  // Save a SQL tab's whole result as a NEW table: the SQL runs again on the server, over the tab's
-  // source read as the tab reads it (flattened, at its records path), and the table opens.
-  const saveSqlAsTable = async (t: OpenTab, name: string) => {
-    if (!backend?.createTable || t.kind !== "data") return;
-    if (!name.trim()) return;
-    // The result on screen, as its run read it: the SQL that ran (not the editor's, which may have
-    // changed since), and the run's flattening and records path. The tab's path is the run's source;
-    // the run's own record of it is redacted for a database and would not connect.
-    const run = t.sqlOut?.run;
-    const flatten = run && run.flatten !== undefined ? run.flatten : t.flatten ? "all" : null;
-    const jsonPath = run && run.json_path !== undefined ? run.json_path : t.jsonPath;
-    try {
-      const created = await backend.createTable({
-        name: name.trim(), sql: run?.sql ?? resolve(t.sql),
-        tables: [{ name: "t", path: resolve(t.path), ...(flatten ? { flatten } : {}), ...(jsonPath != null ? { json_path: jsonPath } : {}) }],
-      });
       setErr(null);
       openPath(created.path, { title: created.name });
     } catch (e) { setErr("Save as table failed: " + (e as Error).message); }
@@ -413,14 +338,11 @@ export function App() {
       jsonPath: isJsonSource(resolve(c.path)) ? active.jsonPath : undefined,
     })) });
   };
-  // The open tab's source, for a query that names none: a mart's tab has a directory no query
-  // reads, and a launcher has none.
-  const activeSource = active && active.kind !== "mart" ? active.path : "";
   const runFolder = (folder: string) => {
     if (!ws) return;
     const jobs: RunJob[] = ws.saved_queries.filter((q) => q.folder === folder).map((q) => {
       const c = q.connection_id ? ws.connections.find((x) => x.id === q.connection_id) : null;
-      return { id: q.id, label: q.name, path: c?.path || activeSource || ws.connections[0]?.path || "", sql: q.sql, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined };
+      return { id: q.id, label: q.name, path: c?.path || active?.path || ws.connections[0]?.path || "", sql: q.sql, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined };
     }).filter((j) => j.path);
     if (!jobs.length) { setErr("No runnable queries in this folder — bind them to a connection."); return; }
     setRunner({ open: true, title: `Run folder: ${folder}`, sharedSql: null, jobs });
@@ -450,103 +372,42 @@ export function App() {
   };
   const openQuery = (q: WsSavedQuery) => {
     const c = q.connection_id && ws ? ws.connections.find((x) => x.id === q.connection_id) : null;
-    const path = c?.path || activeSource || ws?.connections[0]?.path;
+    const path = c?.path || active?.path || ws?.connections[0]?.path;
     if (!path) { setErr("This query has no source — open a source first."); return; }
-    // A query saved with its chart reopens showing it; the chart is drawn once the query runs.
-    const viz = q.viz as Partial<SavedViz> | null | undefined;
-    addTab(newDataTab(path, { sub: "SQL", sql: q.sql, title: q.name, connId: c?.id ?? null, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined,
-      resultMode: viz?.view === "chart" ? "chart" : undefined, chart: asChart(viz?.chart) }));
+    addTab(newDataTab(path, { sub: "SQL", sql: q.sql, title: q.name, connId: c?.id ?? null, flatten: !!q.flatten, jsonPath: q.json_path ?? undefined }));
   };
-  const saveQuery = (typed: string | null) => {
-    setNamingQuery(false);
+  const saveQuery = () => {
     if (!active || active.kind !== "data" || !ws) return;
-    const named = folderAndName(typed);
-    if (!named) return;
-    const { folder, name } = named;
-    // A chart goes with the query: how its result shows, and the chart's settings when it has them.
-    const viz: SavedViz | undefined = active.resultMode === "chart" ? { view: "chart", ...(active.chart ? { chart: active.chart } : {}) } : undefined;
-    const q: WsSavedQuery = { id: "q-" + newTabId(), name, sql: active.sql, connection_id: active.connId, folder, flatten: active.flatten ? "all" : null, json_path: active.jsonPath ?? null,
-      ...(viz ? { viz } : {}) };
+    const raw = window.prompt("Save query as (use folder/name to group it)", active.title);
+    if (raw == null || !raw.trim()) return;
+    const s = raw.trim(); const slash = s.lastIndexOf("/");
+    const folder = slash > 0 ? s.slice(0, slash).trim() : null;
+    const name = slash > 0 ? s.slice(slash + 1).trim() || s : s;
+    const q: WsSavedQuery = { id: "q-" + newTabId(), name, sql: active.sql, connection_id: active.connId, folder, flatten: active.flatten ? "all" : null, json_path: active.jsonPath ?? null };
     setWs({ ...ws, saved_queries: [...ws.saved_queries, q] });
   };
 
   // ---- workspace-level actions ----
-  // A new workspace is made at once, under a name no other has, and its name opens for typing
-  // where it shows; Escape keeps the name it was made with.
   const newWorkspace = async () => {
     if (!backend) return;
-    const w = await backend.wsCreate(nextWorkspaceName(workspaces.map((x) => x.name)));
+    const name = window.prompt("New workspace name", "Workspace"); if (name == null) return;
+    const w = await backend.wsCreate(name.trim() || "Workspace");
     setWorkspaces(await backend.wsList()); await selectWorkspace(w.id);
-    setWsEditing("name");
   };
-  const renameWorkspace = () => { if (ws) setWsEditing("name"); };
-  const finishWorkspaceRename = (typed: string | null) => {
-    setWsEditing(null);
+  const renameWorkspace = () => {
     if (!ws) return;
-    const name = editedName(typed, ws.name);
-    if (name === ws.name) return;
-    setWs({ ...ws, name });
-    setWorkspaces((wss) => wss.map((w) => (w.id === ws.id ? { ...w, name } : w)));
+    const name = window.prompt("Rename workspace", ws.name); if (name == null || !name.trim()) return;
+    setWs({ ...ws, name: name.trim() });
+    setWorkspaces((wss) => wss.map((w) => (w.id === ws.id ? { ...w, name: name.trim() } : w)));
   };
-  const deleteWorkspace = () => { if (ws) setWsEditing("delete"); };
-  const finishDeleteWorkspace = async (yes: boolean) => {
-    setWsEditing(null);
-    if (!yes || !backend || !wsId || !ws) return;
+  const deleteWorkspace = async () => {
+    if (!backend || !wsId || !ws) return;
+    if (!window.confirm(`Delete workspace "${ws.name}"? This removes its history and cached results.`)) return;
     await backend.wsDelete(wsId);
     const list = await backend.wsList(); setWorkspaces(list);
     if (list.length) await selectWorkspace(list[0].id);
     else { const w = await backend.wsCreate("My workspace"); setWorkspaces(await backend.wsList()); await selectWorkspace(w.id); }
   };
-  // ---- "Open in dagpane": a dashboard that reads a saved query live (0.6, ADR-0003 item d) ----
-  const dagpaneOffered = conn?.mode === "live"
-    && !!conn.caps.endpoints?.some((e) => e.startsWith("GET /v1/workspaces/{id}/queries/{query_id}/export"));
-  const openInDagpane = async (q: WsSavedQuery) => {
-    if (!backend || !ws || !wsId) return;
-    setNotice(null);
-    const c = q.connection_id ? ws.connections.find((x) => x.id === q.connection_id) : null;
-    if (!c) {
-      setErr(`"${q.name}" names no connection, so a dashboard could not tell which table it reads. Save its source (★ Save source), open the source from Connections, and save the query again from that tab.`);
-      return;
-    }
-    try {
-      // The dashboard reads the query as the server has it: save what is not saved yet first.
-      if (contentKey != null && savedKey !== contentKey) {
-        const saved = await backend.wsSave(wsId, buildDoc(ws, tabs));
-        setWs(saved); setSavedKey(contentKey);
-      }
-      // One row of the answer: the columns the chart is checked against, and proof it runs.
-      const res = await backend.query({
-        sql: resolve(q.sql), limit: 1,
-        tables: [{ name: "t", path: resolve(c.path), format: c.format ?? null, flatten: q.flatten ?? null, json_path: q.json_path ?? null }],
-      });
-      // A query saved in chart mode with no chart of its own shows the first chart that fits.
-      const viz = q.viz as Partial<SavedViz> | null | undefined;
-      const chart = asChart(viz?.chart) ?? (viz?.view === "chart" ? defaultChart(res.columns) : null);
-      const token = !!initialToken;
-      const file = manifestFileName(q.name);
-      downloadToml(file, dagpaneManifest({ base: serverBase(), workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token }));
-      setErr(null);
-      setNotice(`Downloaded ${file}: a dagpane dashboard that reads "${q.name}" from this server each time it refreshes.\n` + dagpaneNext(file, token));
-    } catch (e) { setErr("Open in dagpane failed: " + (e as Error).message); }
-  };
-  // ---- "Open in dagpane" from a mart: a dashboard that follows its @latest (D1, M3) ----
-  // Nothing to read first: the manifest names the mart, and the server resolves @latest on each
-  // read. Its source takes one row under the most an export holds, so a cut-off export is refused;
-  // a server that does not say how many that is gets no manifest, since no bound could be right.
-  const openMartInDagpane = (mart: string, name: string) => {
-    const token = !!initialToken;
-    const exportRows = conn?.caps?.limits?.max_export_rows;
-    if (!exportRows) {
-      setNotice(null);
-      setErr("Open in dagpane needs to know the most rows this server exports, and it does not say (no limits.max_export_rows in /v1/engines), so a dashboard could not tell an export cut at that many from the whole mart.");
-      return;
-    }
-    const file = manifestFileName(name, "lakeleto-mart");
-    downloadToml(file, martDagpaneManifest({ base: serverBase(), mart, name, token, exportRows }));
-    setErr(null);
-    setNotice(`Downloaded ${file}: a dagpane dashboard of ${name}@latest, which moves to each version a refresh promotes and stays on the last good one when a refresh fails its checks.\n` + dagpaneNext(file, token));
-  };
-
   const exportWorkspace = async () => {
     if (!backend || !wsId) return;
     try {
@@ -618,9 +479,6 @@ export function App() {
   // The Diff view needs the server to answer `GET /v1/diff`. A server that does not (an older
   // `lakeleto serve`, or one serving part of /v1) says so by leaving it out of its endpoints.
   const canDiff = conn.mode === "live" && !!conn.backend.diff && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/diff"));
-  // A mart's directory opens on its versions when the server lists them (protocol 1.6); before,
-  // it is a folder, as any other.
-  const martsOffered = conn.mode === "live" && !!conn.backend.mart && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/mart"));
   const engineName = conn.caps.engine.engine;
   const shellBar: CSSProperties = { display: "flex", gap: "var(--space-4)", alignItems: "center", padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", flex: "0 0 auto", flexWrap: "wrap" };
 
@@ -634,9 +492,7 @@ export function App() {
     { icon: "⤓", label: "Export workspace", run: exportWorkspace },
     ...(ws?.connections || []).map((c) => ({ icon: "▤", label: c.label, hint: displayPath(c.path), run: () => openConnection(c) })),
     ...(ws?.saved_queries || []).map((q) => ({ icon: "λ", label: (q.folder ? q.folder + "/" : "") + q.name, hint: q.sql.replace(/\s+/g, " "), run: () => openQuery(q) })),
-    ...(listing?.entries || []).map((e) => (e.kind === "dir" && e.format === "mart" && martsOffered
-      ? { icon: "◈", label: e.name, hint: displayPath(e.path) + " · mart", run: () => openMart(e.path) }
-      : { icon: e.kind === "dir" ? "▸" : "▦", label: e.name, hint: displayPath(e.path), run: () => (e.kind === "dir" ? openDir(e.path) : openPath(e.path)) })),
+    ...(listing?.entries || []).map((e) => ({ icon: e.kind === "dir" ? "▸" : "▦", label: e.name, hint: displayPath(e.path), run: () => (e.kind === "dir" ? openDir(e.path) : openPath(e.path)) })),
     ...tabs.map((t) => ({ icon: "▦", label: "Tab: " + t.title, hint: displayPath(t.path), run: () => setActiveId(t.id) })),
   ];
 
@@ -644,18 +500,14 @@ export function App() {
     <>
       <WorkspaceBar conn={conn} engineName={engineName} sqlAvailable={sqlAvailable}
         workspaces={workspaces} wsId={wsId} onSelect={selectWorkspace} onNew={newWorkspace} onRename={renameWorkspace}
-        onDelete={deleteWorkspace} onExport={exportWorkspace} onImport={importWorkspace} busy={saving}
-        editing={wsEditing} onRenameDone={finishWorkspaceRename} onDeleteDone={finishDeleteWorkspace} />
+        onDelete={deleteWorkspace} onExport={exportWorkspace} onImport={importWorkspace} busy={saving} />
 
-      <TabStrip tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onNew={openLauncher} onRename={renameTab} onReorder={reorderTabs}
-        renamingId={renamingTab} onRenameDone={finishTabRename} />
+      <TabStrip tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onNew={openLauncher} onRename={renameTab} onReorder={reorderTabs} />
 
       <div style={shellBar}>
         <Button size="sm" onClick={() => setShowSidebar((v) => !v)} title="toggle the sidebar (⌘B)">☰ Sidebar</Button>
         <Button size="sm" onClick={saveConnection} disabled={!active || active.kind !== "data"} title="save this source as a connection">⭑ Save source</Button>
-        {namingQuery && active && active.kind === "data" && active.sub === "SQL"
-          ? <InlineEdit key={active.id} value={active.title} label="saved query name" action="Save" hint="folder/name files it in a folder" onDone={saveQuery} />
-          : <Button size="sm" onClick={() => setNamingQuery(true)} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="save the current SQL as a saved query">Save query</Button>}
+        <Button size="sm" onClick={saveQuery} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="save the current SQL as a saved query">Save query</Button>
         <Button size="sm" onClick={runAcross} disabled={!active || active.kind !== "data" || active.sub !== "SQL"} title="run this SQL across several connections">▶ Run across…</Button>
         <span style={{ flex: 1 }} />
         <Button size="sm" onClick={() => setPaletteOpen(true)} title="command palette (⌘K)">⌘K</Button>
@@ -663,22 +515,13 @@ export function App() {
       </div>
 
       {err && <div style={{ padding: "var(--space-4) var(--gutter)" }}><Banner tone="err">{err}</Banner></div>}
-      {notice && !err && (
-        <div style={{ padding: "var(--space-4) var(--gutter)" }}>
-          <Banner tone="info"><span>{notice}</span>{" "}
-            <span role="button" tabIndex={0} aria-label="dismiss" style={{ cursor: "pointer", float: "right" }}
-              onClick={() => setNotice(null)} onKeyDown={(e) => { if (e.key === "Enter") setNotice(null); }}>×</span>
-          </Banner>
-        </div>
-      )}
 
       <div style={{ flex: "1 1 auto", display: "flex", minHeight: 0, overflow: "hidden" }}>
         {showSidebar && (
           <Sidebar ws={ws} listing={listing} mutate={mutate}
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
-            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} ee={conn?.caps?.ee === true}
-            dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined}
-            onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined} />
+            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} ee={conn?.caps?.ee === true}
+            dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined} />
         )}
 
         {active ? (
@@ -687,17 +530,10 @@ export function App() {
               onOpenPath={(p) => launcherOpenPath(active.id, p)}
               onNewQuery={(c) => launcherNewQuery(active.id, c)}
               onBrowse={() => setPaletteOpen(true)} list={backend ? (d) => backend.list(d) : undefined} />
-          ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
-              onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)}
-              onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />
-          : active.kind === "compare" ? <CompareView tab={active} />
-            : active.kind === "result" ? <ResultView key={active.id} tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
-                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? (name) => saveRunAsTable(active, name) : undefined}
-                tableName={newTableNameFor(active.run?.source_path ?? active.path)} tableHint={tableNameHint}
-                onPatch={(p) => patchTab(active.id, p)} />
-              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
-                  onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
-                  tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />
+          ) : active.kind === "compare" ? <CompareView tab={active} />
+            : active.kind === "result" ? <ResultView tab={active} onOpenRow={(row) => setDetailRow({ row, path: active.path || undefined })}
+                onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? () => saveRunAsTable(active) : undefined} />
+              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })} />
         ) : (
           <main style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)", flexDirection: "column", gap: 10 }}>
             <div>No open tabs.</div>

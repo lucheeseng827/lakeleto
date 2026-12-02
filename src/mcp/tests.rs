@@ -474,11 +474,6 @@ fn profile_scans_and_scan_zero_reads_the_footer() {
     assert!(!is_error, "{out}");
     assert_eq!(out["scanned_rows"], json!(50));
     assert_eq!(out["columns"][0]["name"], json!("id"));
-    // A distribution is the web app's and `profile -o json`'s, not the agent's: none here.
-    for column in out["columns"].as_array().unwrap() {
-        assert!(column.get("histogram").is_none(), "{column}");
-        assert!(column.get("top_values").is_none(), "{column}");
-    }
     let (_, out) = one_call(
         tools(Some(&f.root), limits()),
         "profile",

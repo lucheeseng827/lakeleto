@@ -34,57 +34,16 @@ pub const ENV_PREFIX: &str = "LAKELETO_CATALOG__";
 pub const FILE_NAME: &str = "catalogs.toml";
 
 /// Keys a catalog reads, beyond the namespaces below.
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 8] = [
     "type",
     "uri",
-    "metadata",
-    "data-path",
-    "metadata-schema",
     "warehouse",
     "credential",
     "token",
     "oauth2-server-uri",
     "scope",
     "storage-fallback",
-    "rest.sigv4-enabled",
-    "rest.signing-region",
-    "rest.signing-name",
-    "rest.signing-identity",
-    "rest.sigv4-trusted-endpoint",
 ];
-
-/// The settings that only mean something while `rest.sigv4-enabled` is `true`.
-const SIGNING_SETTINGS: [&str; 4] = [
-    "rest.signing-region",
-    "rest.signing-name",
-    "rest.signing-identity",
-    "rest.sigv4-trusted-endpoint",
-];
-
-/// The domains AWS's endpoints are under. A SigV4 request carries an AWS signature, and a session
-/// token when the credentials are temporary, so it goes only to AWS's endpoint for the signing
-/// name and region under one of these ([`is_aws_service_host`]), unless the catalog says the
-/// endpoint is trusted (`rest.sigv4-trusted-endpoint`).
-const AWS_DOMAINS: [&str; 3] = ["amazonaws.com", "amazonaws.com.cn", "api.aws"];
-
-/// The SigV4 signing name when `rest.signing-name` is unset: API Gateway's, pyiceberg's default.
-/// AWS Glue's endpoint signs as `glue`, S3 Tables' as `s3tables`.
-pub(crate) const DEFAULT_SIGNING_NAME: &str = "execute-api";
-
-/// How a catalog signs its requests with AWS SigV4 (`rest.sigv4-enabled`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SigV4 {
-    /// The region requests are signed for (`rest.signing-region`, else `client.region`).
-    pub(crate) region: String,
-    /// The service name requests are signed for (`rest.signing-name`).
-    pub(crate) service: String,
-    /// AWS keys configured for this catalog (`client.access-key-id`, `client.secret-access-key`,
-    /// `client.session-token`, pyiceberg's names). When absent, the call's identity signs.
-    pub(crate) keys: Option<(String, String, Option<String>)>,
-    /// Whether this machine's AWS credentials may sign for a call that carries no identity of its
-    /// own (`rest.signing-identity = "machine"`). Without it such a call is refused.
-    pub(crate) machine: bool,
-}
 
 /// Key namespaces passed through as they are: request headers, and storage properties for a
 /// catalog that vends no credentials.
@@ -153,182 +112,6 @@ impl CatalogConfig {
         self.get("uri")
     }
 
-    /// How this catalog signs with AWS SigV4, or `None` when it does not (`rest.sigv4-enabled`
-    /// unset or `false`). Only this client's own configuration turns signing on: a catalog's
-    /// `GET /v1/config` cannot, since that answer is itself a signed request's.
-    pub(crate) fn sigv4(&self) -> std::result::Result<Option<SigV4>, String> {
-        match self.get("rest.sigv4-enabled") {
-            None | Some("false") => {
-                // A signing setting with signing off is a half-copied entry: say so rather than
-                // send unsigned requests the catalog will refuse. pyiceberg's `client.*` keys
-                // alone are fine; they are AWS settings, not a request to sign.
-                if let Some(key) = SIGNING_SETTINGS.into_iter().find(|k| self.get(k).is_some()) {
-                    return Err(format!(
-                        "`{key}` is set but `rest.sigv4-enabled` is not `true`, so nothing would \
-                         be signed: set `rest.sigv4-enabled = \"true\"`, or remove `{key}`"
-                    ));
-                }
-                return Ok(None);
-            }
-            Some("true") => {}
-            Some(other) => {
-                return Err(format!(
-                    "`rest.sigv4-enabled` is `{other}`: it is `true` or `false`"
-                ))
-            }
-        }
-        if let Some(login) = ["token", "credential", "header.authorization"]
-            .into_iter()
-            .find(|k| self.get(k).is_some())
-        {
-            return Err(format!(
-                "both `rest.sigv4-enabled` and `{login}` are set: a catalog signs its requests \
-                 with AWS SigV4 or sends a bearer token, so set one"
-            ));
-        }
-        // The catalog's configuration is fetched once and kept for every caller. Without a
-        // warehouse, AWS answers for whichever account signed (Glue's root catalog of that
-        // account), so the next caller would be routed to the first caller's account.
-        if self.get("warehouse").is_none_or(|w| w.trim().is_empty()) {
-            return Err(
-                "`rest.sigv4-enabled` needs `warehouse`: the AWS account ID for Glue, or \
-                        the table bucket's ARN for S3 Tables. Without it the catalog answers for \
-                        whichever account signs first"
-                    .into(),
-            );
-        }
-        let region = self
-            .get("rest.signing-region")
-            .or_else(|| self.get("client.region"))
-            .ok_or_else(|| {
-                "`rest.sigv4-enabled` is `true` but no region is set: set `rest.signing-region` \
-                 (or `client.region`) to the catalog's AWS region"
-                    .to_string()
-            })?;
-        let keys = match (
-            self.get("client.access-key-id"),
-            self.get("client.secret-access-key"),
-        ) {
-            (Some(id), Some(secret)) => Some((
-                id.to_string(),
-                secret.to_string(),
-                self.get("client.session-token").map(str::to_string),
-            )),
-            (None, None) => {
-                if self.get("client.session-token").is_some() {
-                    return Err(
-                        "`client.session-token` is set without `client.access-key-id` \
-                                and `client.secret-access-key`"
-                            .into(),
-                    );
-                }
-                None
-            }
-            (Some(_), None) => {
-                return Err(
-                    "`client.access-key-id` is set without `client.secret-access-key`".into(),
-                )
-            }
-            (None, Some(_)) => {
-                return Err(
-                    "`client.secret-access-key` is set without `client.access-key-id`".into(),
-                )
-            }
-        };
-        let machine = match self.get("rest.signing-identity") {
-            None | Some("call") => false,
-            Some("machine") => true,
-            Some(other) => {
-                return Err(format!(
-                "`rest.signing-identity` is `{other}`: it is `call` (the default: the catalog's \
-                     keys or the call's own identity sign) or `machine` (this machine's AWS \
-                     credentials sign for a call that carries no identity)"
-            ))
-            }
-        };
-        if machine && keys.is_some() {
-            return Err(
-                "both `rest.signing-identity = \"machine\"` and `client.access-key-id` are set: \
-                 the catalog's keys sign every request, so this machine never would. Set one"
-                    .into(),
-            );
-        }
-        // These go into request headers (the signature's scope, `X-Amz-Security-Token`), where a
-        // control character or a space would make the request unsendable: refused here, by name.
-        for key in [
-            "rest.signing-region",
-            "rest.signing-name",
-            "client.region",
-            "client.access-key-id",
-            "client.session-token",
-        ] {
-            if let Some(value) = self.get(key) {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(format!(
-                        "`{key}` holds a space or a character that cannot go in a request header"
-                    ));
-                }
-            }
-        }
-        let service = self
-            .get("rest.signing-name")
-            .unwrap_or(DEFAULT_SIGNING_NAME);
-        self.check_signing_endpoint(service, region)?;
-        Ok(Some(SigV4 {
-            region: region.to_string(),
-            service: service.to_string(),
-            keys,
-            machine,
-        }))
-    }
-
-    /// May a SigV4 request go to `uri`? To a host under an AWS domain over `https`, or, when
-    /// `rest.sigv4-trusted-endpoint` is `true`, to any endpoint a login may go to (`https`, or
-    /// `http` to this machine), which [`Self::validate`] checks for every catalog.
-    fn check_signing_endpoint(
-        &self,
-        service: &str,
-        region: &str,
-    ) -> std::result::Result<(), String> {
-        let trusted = match self.get("rest.sigv4-trusted-endpoint") {
-            Some("true") => true,
-            None | Some("false") => false,
-            Some(other) => {
-                return Err(format!(
-                    "`rest.sigv4-trusted-endpoint` is `{other}`: it is `true` or `false`"
-                ))
-            }
-        };
-        let uri = self.uri().ok_or("no `uri`: set the catalog's base URI")?;
-        let url = Url::parse(uri).map_err(|e| format!("`uri` `{uri}` is not a URL: {e}"))?;
-        // Each request's query is the client's own, sent and signed in one encoding; a query
-        // carried in from `uri` would be signed in whatever order the signer sorts it, which is
-        // not AWS's for every name.
-        if url.query().is_some() {
-            return Err(format!(
-                "`uri` `{uri}` has a query (`?…`), which a signed request does not carry: remove it"
-            ));
-        }
-        if trusted {
-            return Ok(());
-        }
-        if url.scheme() == "https" && is_aws_service_host(&url, service, region) {
-            return Ok(());
-        }
-        let endpoint = if service.eq_ignore_ascii_case("execute-api") {
-            format!("<api-id>.execute-api.{region}")
-        } else {
-            format!("{service}.{region}")
-        };
-        Err(format!(
-            "`uri` `{uri}` is not AWS's `{service}` endpoint in `{region}` over `https` \
-             ({endpoint}.amazonaws.com, or under amazonaws.com.cn or api.aws; `-fips` allowed). A \
-             SigV4 request carries an AWS signature, and the session token of temporary \
-             credentials, to `uri`. If you trust this endpoint (a VPC endpoint, a gateway, a \
-             test catalog), set `rest.sigv4-trusted-endpoint = \"true\"`"
-        ))
-    }
-
     /// Check that the catalog can be used: a type this build reads, a URI it may send a login to,
     /// and settings that say one thing.
     pub fn validate(&self) -> Result<()> {
@@ -337,12 +120,14 @@ impl CatalogConfig {
         match self.kind() {
             "rest" => {}
             "ducklake" => {
-                super::ducklake::validate(self).map_err(invalid)?;
-                return self.check_storage_fallback().map_err(invalid);
+                return Err(invalid(
+                    "type `ducklake` arrives in Lakeleto 0.5.0; this release reads `rest` catalogs"
+                        .into(),
+                ))
             }
             other => {
                 return Err(invalid(format!(
-                    "unknown type `{other}`: this release reads `rest` and `ducklake` catalogs"
+                    "unknown type `{other}`: this release reads `rest` catalogs"
                 )))
             }
         }
@@ -353,7 +138,6 @@ impl CatalogConfig {
         if let Some(server) = self.get("oauth2-server-uri") {
             check_endpoint(server).map_err(|e| invalid(format!("`oauth2-server-uri` {e}")))?;
         }
-        self.sigv4().map_err(invalid)?;
         if self.get("token").is_some() && self.get("credential").is_some() {
             return Err(invalid(
                 "both `token` and `credential` are set: a catalog logs in with a bearer token or \
@@ -361,16 +145,15 @@ impl CatalogConfig {
                     .into(),
             ));
         }
-        self.check_storage_fallback().map_err(invalid)
-    }
-
-    fn check_storage_fallback(&self) -> std::result::Result<(), String> {
         match self.get("storage-fallback") {
-            None | Some("ambient") | Some("none") => Ok(()),
-            Some(other) => Err(format!(
-                "`storage-fallback` is `{other}`: it is `ambient` (the default) or `none`"
-            )),
+            None | Some("ambient") | Some("none") => {}
+            Some(other) => {
+                return Err(invalid(format!(
+                    "`storage-fallback` is `{other}`: it is `ambient` (the default) or `none`"
+                )))
+            }
         }
+        Ok(())
     }
 
     /// Keys this catalog sets that Lakeleto does not read. They are kept, so an entry copied from
@@ -383,17 +166,12 @@ impl CatalogConfig {
             .collect()
     }
 
-    /// The keys this catalog sets whose values are secrets: a login, a storage key, or a DuckLake
-    /// catalog's database URL when it carries a password.
+    /// The keys this catalog sets whose values are secrets.
     pub fn secret_keys(&self) -> Vec<&str> {
         self.props
-            .iter()
-            .filter(|(k, v)| {
-                is_secret_key(k)
-                    || (k.as_str() == "metadata"
-                        && crate::source::redact_uri_password(v) != v.as_str())
-            })
-            .map(|(k, _)| k.as_str())
+            .keys()
+            .map(String::as_str)
+            .filter(|k| is_secret_key(k))
             .collect()
     }
 }
@@ -423,37 +201,6 @@ fn check_endpoint(uri: &str) -> std::result::Result<(), String> {
         other => Err(format!(
             "`{uri}` is `{other}`: a catalog is reached over `https`"
         )),
-    }
-}
-
-/// Is `url`'s host AWS's endpoint for `service` in `region`? `<service>.<region>.<domain>`
-/// (`<service>-fips` too), or `<api-id>.execute-api.<region>.<domain>` for API Gateway, with
-/// `<domain>` one of [`AWS_DOMAINS`]: exactly those labels, so `glue.us-east-1.amazonaws.com`
-/// is Glue's, and a bucket host (`glue.s3.us-east-1.amazonaws.com`), another region's endpoint,
-/// a lookalike (`…amazonaws.com.evil.example`) or an address is not.
-fn is_aws_service_host(url: &Url, service: &str, region: &str) -> bool {
-    let Some(url::Host::Domain(host)) = url.host() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    let (service, region) = (service.to_ascii_lowercase(), region.to_ascii_lowercase());
-    let Some(labels) = AWS_DOMAINS.iter().find_map(|domain| {
-        host.strip_suffix(domain)
-            .and_then(|rest| rest.strip_suffix('.'))
-    }) else {
-        return false;
-    };
-    let labels: Vec<&str> = labels.split('.').collect();
-    let fips = format!("{service}-fips");
-    match labels.as_slice() {
-        [name, at] => (*name == service || *name == fips) && *at == region,
-        [api, name, at] if service == "execute-api" => {
-            !api.is_empty()
-                && api.bytes().all(|b| b.is_ascii_alphanumeric())
-                && *name == "execute-api"
-                && *at == region
-        }
-        _ => false,
     }
 }
 
@@ -841,10 +588,7 @@ mod tests {
         for (catalog, says) in [
             (CatalogConfig::new("prod").unwrap(), "no `uri`"),
             (base().with("type", "glue"), "unknown type `glue`"),
-            (
-                base().with("type", "ducklake"),
-                "`uri` is a REST catalog's setting",
-            ),
+            (base().with("type", "ducklake"), "0.5.0"),
             (base().with("uri", "not a url"), "is not a URL"),
             (base().with("uri", "ftp://c.example.com"), "is `ftp`"),
             (
@@ -876,319 +620,6 @@ mod tests {
         ] {
             assert!(base().with("uri", uri).validate().is_ok(), "{uri}");
         }
-    }
-
-    /// SigV4 is turned on only by `rest.sigv4-enabled = "true"`, needs a region, signs instead of
-    /// a bearer token rather than beside one, and takes keys in whole pairs.
-    #[test]
-    fn sigv4_settings_say_one_thing() {
-        let base = || {
-            CatalogConfig::new("prod")
-                .unwrap()
-                .with("uri", "https://glue.us-east-1.amazonaws.com/iceberg")
-                .with("warehouse", "111122223333")
-        };
-        let signing = || base().with("rest.sigv4-enabled", "true");
-        let no_warehouse = CatalogConfig::new("prod")
-            .unwrap()
-            .with("uri", "https://glue.us-east-1.amazonaws.com/iceberg")
-            .with("rest.sigv4-enabled", "true")
-            .with("rest.signing-region", "us-east-1");
-        assert!(no_warehouse
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("needs `warehouse`"));
-        for blank in ["", "  "] {
-            assert!(no_warehouse
-                .clone()
-                .with("warehouse", blank)
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("needs `warehouse`"));
-        }
-        for (catalog, says) in [
-            (
-                base().with("rest.sigv4-enabled", "yes"),
-                "`true` or `false`",
-            ),
-            (signing().with("token", "t"), "set one"),
-            (signing().with("credential", "id:secret"), "set one"),
-            (
-                signing().with("header.authorization", "Bearer x"),
-                "set one",
-            ),
-            (signing(), "no region is set"),
-            (
-                base().with("rest.signing-region", "us-east-1"),
-                "`rest.sigv4-enabled` is not `true`",
-            ),
-            (
-                signing()
-                    .with("client.region", "us-east-1")
-                    .with("client.access-key-id", "AKID"),
-                "without `client.secret-access-key`",
-            ),
-            (
-                signing()
-                    .with("client.region", "us-east-1")
-                    .with("client.session-token", "tok"),
-                "`client.session-token` is set without",
-            ),
-            (
-                signing()
-                    .with("client.region", "us-east-1")
-                    .with("rest.signing-identity", "host"),
-                "it is `call` (the default",
-            ),
-            (
-                signing()
-                    .with("client.region", "us-east-1")
-                    .with("client.access-key-id", "AKID")
-                    .with("client.secret-access-key", "s3cr3t")
-                    .with("rest.signing-identity", "machine"),
-                "this machine never would",
-            ),
-            (
-                base().with("rest.signing-identity", "machine"),
-                "`rest.signing-identity` is set but `rest.sigv4-enabled` is not `true`",
-            ),
-            (
-                base().with("rest.sigv4-trusted-endpoint", "true"),
-                "`rest.sigv4-trusted-endpoint` is set but `rest.sigv4-enabled` is not `true`",
-            ),
-            (
-                signing()
-                    .with("client.region", "us-east-1")
-                    .with("rest.sigv4-trusted-endpoint", "yes"),
-                "`rest.sigv4-trusted-endpoint` is `yes`: it is `true` or `false`",
-            ),
-        ] {
-            let err = catalog.validate().unwrap_err().to_string();
-            assert!(err.contains(says), "{catalog:?}: {err}");
-            assert!(err.starts_with("catalog `prod`"), "{err}");
-        }
-        let glue = signing()
-            .with("rest.signing-region", "us-east-1")
-            .with("rest.signing-name", "glue");
-        assert!(glue.validate().is_ok());
-        assert_eq!(
-            glue.sigv4().unwrap(),
-            Some(SigV4 {
-                region: "us-east-1".into(),
-                service: "glue".into(),
-                keys: None,
-                machine: false,
-            })
-        );
-        let machine = glue.clone().with("rest.signing-identity", "machine");
-        assert!(machine.sigv4().unwrap().unwrap().machine);
-        let call = glue.clone().with("rest.signing-identity", "call");
-        assert!(!call.sigv4().unwrap().unwrap().machine);
-        // The default signing name is API Gateway's, whose hosts are its APIs': a trusted one here.
-        let defaults = signing()
-            .with("rest.sigv4-trusted-endpoint", "true")
-            .with("client.region", "us-east-2")
-            .with("client.access-key-id", "AKID")
-            .with("client.secret-access-key", "s3cr3t");
-        let sigv4 = defaults.sigv4().unwrap().unwrap();
-        assert_eq!(
-            (sigv4.region.as_str(), sigv4.service.as_str()),
-            ("us-east-2", DEFAULT_SIGNING_NAME)
-        );
-        assert_eq!(sigv4.keys, Some(("AKID".into(), "s3cr3t".into(), None)));
-        assert!(defaults.unknown_keys().is_empty());
-        assert_eq!(
-            defaults.secret_keys(),
-            ["client.secret-access-key"],
-            "the secret is a secret, the key id is not"
-        );
-        let with_token = defaults.clone().with("client.session-token", "tok-s3cr3t");
-        assert_eq!(
-            with_token.secret_keys(),
-            ["client.secret-access-key", "client.session-token"],
-            "a session token is a credential too"
-        );
-        assert!(!format!("{with_token:?}").contains("tok-s3cr3t"));
-        assert_eq!(base().sigv4(), Ok(None));
-        assert!(format!("{defaults:?}").find("s3cr3t").is_none());
-        let unsendable = signing()
-            .with("client.region", "us-east-1")
-            .with("client.access-key-id", "AKID\n")
-            .with("client.secret-access-key", "s3cr3t");
-        assert!(unsendable
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("`client.access-key-id` holds a space"));
-
-        // A bare boolean in the file (`rest.sigv4-enabled = true`, unquoted) is read as `true`.
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(FILE_NAME);
-        std::fs::write(
-            &file,
-            "[catalog.glue]\nuri = \"https://glue.us-east-1.amazonaws.com/iceberg\"\n\
-             warehouse = \"111122223333\"\nrest.sigv4-enabled = true\nrest.signing-region = \"us-east-1\"\n\
-             rest.signing-name = \"glue\"\n",
-        )
-        .unwrap();
-        let loaded = load(&file, env(&[])).unwrap();
-        let glue = &loaded.catalogs["glue"];
-        assert!(glue.validate().is_ok());
-        assert_eq!(glue.sigv4().unwrap().unwrap().service, "glue");
-    }
-
-    /// A SigV4 request goes to an `https` host under an AWS domain, or to an endpoint the catalog
-    /// says it trusts. Lookalike names, addresses, plain `http` and a userinfo trick are not AWS.
-    #[test]
-    fn a_signed_request_goes_to_an_aws_host_unless_the_endpoint_is_trusted() {
-        let signed_as = |uri: &str, service: &str, region: &str| {
-            CatalogConfig::new("prod")
-                .unwrap()
-                .with("uri", uri)
-                .with("warehouse", "111122223333")
-                .with("rest.sigv4-enabled", "true")
-                .with("rest.signing-region", region)
-                .with("rest.signing-name", service)
-        };
-        let signing = |uri: &str| signed_as(uri, "glue", "us-east-1");
-        for (uri, service, region) in [
-            (
-                "https://glue.us-east-1.amazonaws.com/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://s3tables.us-east-1.amazonaws.com/iceberg",
-                "s3tables",
-                "us-east-1",
-            ),
-            (
-                "https://GLUE.US-EAST-1.AMAZONAWS.COM/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://glue.cn-north-1.amazonaws.com.cn/iceberg",
-                "glue",
-                "cn-north-1",
-            ),
-            (
-                "https://glue.us-east-1.api.aws/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://glue-fips.us-gov-west-1.amazonaws.com/iceberg",
-                "glue",
-                "us-gov-west-1",
-            ),
-            (
-                "https://a1b2c3d4e5.execute-api.eu-west-1.amazonaws.com/prod",
-                "execute-api",
-                "eu-west-1",
-            ),
-        ] {
-            let config = signed_as(uri, service, region);
-            assert!(
-                config.validate().is_ok(),
-                "{uri} is {service}'s in {region}"
-            );
-        }
-        for (uri, service, region) in [
-            ("https://iceberg.example.com/", "glue", "us-east-1"),
-            (
-                "https://glue.us-east-1.amazonaws.com.evil.example/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            ("https://evilamazonaws.com/iceberg", "glue", "us-east-1"),
-            ("https://amazonaws.com/iceberg", "glue", "us-east-1"),
-            (
-                "https://glue.us-east-1.amazonaws.com./iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://glue.us-east-1.amazonaws.com@evil.example/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            ("https://52.94.0.1/iceberg", "glue", "us-east-1"),
-            ("http://127.0.0.1:8181/", "glue", "us-east-1"),
-            // A bucket's host, another region's endpoint, another service's, API Gateway for a
-            // service that is not it, and a label too many: all under amazonaws.com, none Glue's.
-            (
-                "https://glue.s3.us-east-1.amazonaws.com/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://glue.us-west-2.amazonaws.com/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://s3tables.us-east-1.amazonaws.com/iceberg",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://glue.us-east-1.amazonaws.com/iceberg",
-                "execute-api",
-                "us-east-1",
-            ),
-            (
-                "https://a1b2c3.execute-api.us-east-1.amazonaws.com/prod",
-                "glue",
-                "us-east-1",
-            ),
-            (
-                "https://x.a1b2c3.execute-api.us-east-1.amazonaws.com/p",
-                "execute-api",
-                "us-east-1",
-            ),
-        ] {
-            let err = signed_as(uri, service, region)
-                .validate()
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains(&format!("is not AWS's `{service}` endpoint in `{region}`"))
-                    && err.contains("rest.sigv4-trusted-endpoint"),
-                "{uri}: {err}"
-            );
-        }
-        // A query in `uri` is refused, trusted or not: a signed request's query is its own.
-        for trusted in ["false", "true"] {
-            let err = signing("https://glue.us-east-1.amazonaws.com/iceberg?z=1&%C3%A9=2")
-                .with("rest.sigv4-trusted-endpoint", trusted)
-                .validate()
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("has a query"), "{err}");
-        }
-        // Plain `http` to AWS is refused before the host is looked at, as for any login.
-        assert!(signing("http://glue.us-east-1.amazonaws.com/iceberg")
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("plain `http` to another machine"));
-        // Trusted: whatever a login may go to, and nothing more.
-        for uri in ["https://iceberg.example.com/", "http://127.0.0.1:8181/"] {
-            let trusted = signing(uri).with("rest.sigv4-trusted-endpoint", "true");
-            assert!(trusted.validate().is_ok(), "{uri}");
-        }
-        let plaintext = signing("http://iceberg.example.com/")
-            .with("rest.sigv4-trusted-endpoint", "true")
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(
-            plaintext.contains("plain `http` to another machine"),
-            "{plaintext}"
-        );
     }
 
     /// Unknown keys are kept and reported; keys under the pass-through namespaces are not unknown.

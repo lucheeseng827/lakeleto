@@ -32,14 +32,14 @@ use self::positioned::Positioned;
 use self::streamed::{retrying, At, Streams};
 use super::flatten::{leaves, Leaf};
 use super::{
-    build_table_schema, profile_columns, profile_columns_with, truncate_batches, Capabilities,
-    Engine, FilterOp, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
-    ScanSpec, SortSpec, TableProfile, TableSchema,
+    build_table_schema, profile_columns, truncate_batches, Capabilities, Engine, FilterOp,
+    FilterSpec, NamedSource, RowBatch, RowStream, ScanResult, ScanSpec, SortSpec, TableProfile,
+    TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::format::codec::{Decompressed, Stored};
-use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
+use crate::format::{RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
 mod deep;
@@ -290,25 +290,6 @@ impl DataFusionEngine {
         Ok(Arc::new(crate::objstore::object_with(&uri, opts)?))
     }
 
-    /// Whether DataFusion's own reader reads `source` as `reader` does: asked of the file, or of
-    /// the object (its first bytes, in one request). A directory is a dataset DataFusion lists
-    /// itself.
-    fn reads_natively(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        reader: &dyn FormatReader,
-    ) -> Result<bool> {
-        if source.is_remote() {
-            let object = self.remote_object(ctx, source)?;
-            return reader.reads_natively(Input::Object(object.as_ref()));
-        }
-        if !source.path.is_file() {
-            return Ok(true);
-        }
-        reader.reads_natively(Input::File(&source.path))
-    }
-
     /// Without the `object-store` feature there is no store to look an object up in.
     #[cfg(not(feature = "object-store"))]
     fn remote_object(
@@ -357,29 +338,8 @@ impl DataFusionEngine {
         }
         // What this build cannot decompress, SQL refuses as the grid does.
         table.source.require_decodable()?;
-        // A table in an archive is read in passes, as its member's inflated bytes: DataFusion
-        // reads files by path.
-        if let Some(member) = &table.source.member {
-            let pass = crate::format::reader(table.source.format)
-                .and_then(|reader| reader.passes())
-                .ok_or_else(|| EngineError::unsupported_format(table.source.format, "sql"))?;
-            let at = member_at(&table.source.path, member)?;
-            streamed::register(session, table, pass, at, streams)?;
-            return match table.source.flatten {
-                Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
-                None => Ok(()),
-            };
-        }
-        let reader = crate::format::reader(table.source.format);
-        let mut support = reader.map(|reader| reader.sql(table.source.codec));
-        // A delimited file in another dialect than its format's — `;`-separated, say — is read in
-        // passes through the grid's reader, which reads it as it is: DataFusion's would split it
-        // on the format's own delimiter.
-        if let (Some(SqlSupport::Native), Some(reader)) = (support, reader) {
-            if !self.reads_natively(ctx, &table.source, reader)? {
-                support = reader.passes().map(SqlSupport::Streamed);
-            }
-        }
+        let support =
+            crate::format::reader(table.source.format).map(|reader| reader.sql(table.source.codec));
         if let Some(SqlSupport::Streamed(pass)) = support {
             let at = match table.source.codec {
                 // Decompressed as each pass reads it, under the same cap as the grid's reads: a
@@ -888,16 +848,6 @@ impl Engine for DataFusionEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
-        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
-    }
-
-    fn profile_with(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        scan_limit: usize,
-        with: ProfileOptions,
-    ) -> Result<TableProfile> {
         if scan_limit == 0 {
             // scan==0 is the "footer-stats, no scan" fast path — the renderer treats
             // `scanned_rows == 0` as exact footer-derived stats. The SQL engine has no footer
@@ -917,7 +867,7 @@ impl Engine for DataFusionEngine {
             )
         })?;
         let scanned_rows = rb.num_rows() as u64;
-        let columns = profile_columns_with(&rb.schema, &rb.batches, with)?;
+        let columns = profile_columns(&rb.schema, &rb.batches)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),
@@ -958,11 +908,6 @@ impl Engine for DataFusionEngine {
                 Ok(RowBatch { schema, batches })
             }))
         })
-    }
-
-    /// The plan is pulled a batch at a time ([`DataFusionEngine::open_stream`]).
-    fn streams_incrementally(&self) -> bool {
-        true
     }
 
     /// [`Engine::query_capped`] without buffering the answer — the real one, see [`RowStream`].
@@ -1295,31 +1240,13 @@ fn rows_into_topk(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     }
 }
 
-/// Where SQL reads the table `member` of the archive at `archive` from.
-#[cfg(feature = "zip")]
-fn member_at(archive: &std::path::Path, member: &str) -> Result<At> {
-    Ok(At::Member(Arc::new(
-        crate::format::archive::Member::open_in(
-            archive,
-            member,
-            crate::source::max_decompressed(),
-        )?,
-    )))
-}
-
-/// A build without `zip` has no table in an archive to read.
-#[cfg(not(feature = "zip"))]
-fn member_at(archive: &std::path::Path, _member: &str) -> Result<At> {
-    Err(crate::format::archive::needs_zip(archive))
-}
-
 /// Whether a sorted window over `source` is read in file order: in one pass, by key and then by
 /// each row's place in the file ([`Positioned`]). Numbering its rows keeps a TopK's threshold from
 /// the scan, which a CSV or TSV scan has no use for anyway; a Parquet scan skips row groups by it,
 /// so numbering would cost it that on every sort to save the pass only a tie needs. (A deep window
 /// numbers a Parquet file's rows all the same: its two passes have no TopK — [`Numbering`].)
 fn sorts_in_file_order(source: &Source) -> bool {
-    matches!(source.format, Format::Csv | Format::Tsv | Format::Text)
+    matches!(source.format, Format::Csv | Format::Tsv)
 }
 
 /// `sql` planned on `session` as far as a physical plan — at most `cap` rows of it, if given — with
@@ -1329,13 +1256,6 @@ fn sorts_in_file_order(source: &Source) -> bool {
 /// [`SessionContext::sql`] has returned: a failure anywhere here is the query's planning, not its
 /// rows, and is noted for a table it streams to be checked before the error is final
 /// ([`streamed::planning_failed`]).
-///
-/// The schema is the physical plan's, the one its batches are built to. The DataFrame's own
-/// schema is the plan before DataFusion coerces its types, so it can name a type no batch has:
-/// `SELECT id FROM t UNION ALL SELECT 2.5` declares `id`'s type there, and every batch is
-/// `Float64`. A writer that encodes batches against the declared schema (Parquet, Arrow IPC, a
-/// new table) then refuses the result. What the two still differ in is nullability: a union's
-/// column may be null when either side's can, while each side's batches say what that side says.
 async fn physical(
     session: &SessionContext,
     sql: &str,
@@ -1355,9 +1275,10 @@ async fn physical(
     if let (Some(cap), false) = (cap, explain) {
         df = df.limit(0, Some(cap)).map_err(unplanned)?;
     }
+    let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
     let task = Arc::new(df.task_ctx());
     let plan = df.create_physical_plan().await.map_err(unplanned)?;
-    Ok((plan.schema(), plan, task))
+    Ok((schema, plan, task))
 }
 
 /// The next batch of `stream`, under `ctx`'s deadline and cancellation; `None` at its end.
@@ -1863,11 +1784,7 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("GCS"), "{err}");
 
-            // Credential-free, and saying so: an S3 read under options that name nothing is
-            // refused rather than signed as the host's role.
-            let ctx = RequestContext::detached().with_store_options(
-                StoreOptions::empty().with_config("aws_skip_signature", "true"),
-            );
+            let ctx = RequestContext::detached().with_store_options(StoreOptions::empty());
             let session = SessionContext::new();
             engine
                 .register_remote_store(&ctx, &session, "s3://bucket/t.parquet")
@@ -1899,11 +1816,8 @@ mod tests {
             // ever signed with the wrong identity.
             assert!(session.runtime_env().object_store(bucket()).is_err());
 
-            // ...and the same engine serves the same URL once the call brings an identity (here
-            // one that signs nothing, for a public bucket).
-            let ctx = RequestContext::detached().with_store_options(
-                StoreOptions::empty().with_config("aws_skip_signature", "true"),
-            );
+            // ...and the same engine serves the same URL once the call brings an identity.
+            let ctx = RequestContext::detached().with_store_options(StoreOptions::empty());
             engine
                 .register_remote_store(&ctx, &session, "s3://bucket/t.parquet")
                 .unwrap();

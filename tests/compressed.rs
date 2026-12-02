@@ -65,8 +65,7 @@ fn layouts(rows: usize) -> Vec<(&'static str, String)> {
     let objects: Vec<String> = (0..rows)
         .map(|i| format!("{{\"id\": {i}, \"name\": \"name {i}\"}}"))
         .collect();
-    #[allow(unused_mut)]
-    let mut layouts = vec![
+    vec![
         ("t.csv", csv.clone()),
         ("t.tsv", csv.replace(',', "\t")),
         ("t.ndjson", objects.join("\n")),
@@ -78,16 +77,7 @@ fn layouts(rows: usize) -> Vec<(&'static str, String)> {
                 objects.join(",")
             ),
         ),
-    ];
-    // An XML document, behind `xml`: last, so the layouts above keep their places.
-    #[cfg(feature = "xml")]
-    {
-        let elements: String = (0..rows)
-            .map(|i| format!("<row><id>{i}</id><name>name {i}</name></row>"))
-            .collect();
-        layouts.push(("t.xml", format!("<rows>{elements}</rows>")));
-    }
-    layouts
+    ]
 }
 
 /// A schema's columns, names and types, and the rest of what a read reports about the file.

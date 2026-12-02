@@ -116,23 +116,6 @@ flate2 = "1"
 zstd = { version = "0.13", optional = true }
 bzip2 = { version = "0.6", optional = true }
 liblzma = { version = "0.4", optional = true }
-# A table inside a `.zip` (`archive.zip/member.csv`), the way open data ships: `zip` reads the
-# archive's directory and the members' own bytes are inflated by the `flate2` above, so a member
-# streams. Behind `zip`. Its version is the one `calamine` (`excel`) links, so the two share it.
-zip = { version = "9", default-features = false, features = ["deflate-flate2"], optional = true }
-crc32fast = { version = "1", optional = true }      # a zip member's checksum, already linked by `flate2`
-# Excel and OpenDocument spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`), behind `excel`. Held to
-# one release: `format::grid` counts an `.xls` or `.ods` sheet's grid the way this one builds it,
-# and a newer one is taken by bumping this with that count checked against it.
-calamine = { version = "=0.39.0", optional = true }
-# How large an `.xls` or `.ods` sheet's grid will be, counted from the file before `calamine`
-# builds every sheet of it at open: the compound file and XML readers `calamine` itself links, at
-# its versions, so the two add no crate. The XML reader also reads `.xml` documents, behind `xml`.
-cfb = { version = "0.16", optional = true }
-quick-xml = { version = "0.42", optional = true }
-# Sniffed delimited text (`.data`, `;`-separated CSV): records read by the parser arrow-csv is
-# built on, so it adds no crate.
-csv = "1"
 
 # --- optional engine backends + server (all OFF by default; heavy compiles stay opt-in) --
 datafusion = { version = "54", optional = true }     # `sql` — full SQL engine over the same trait
@@ -206,8 +189,7 @@ remote = ["dep:reqwest"]
 # `tokio/sync` + `dep:futures` are for the streaming query response: the Arrow IPC body is written
 # on a blocking thread and handed to axum through an mpsc channel adapted into a `Stream`. Neither
 # adds a crate — `futures` is already in the tree via datafusion/object_store.
-# `tokio/time` bounds how long a query waits for a place among the ones running (`api::admit_query`).
-serve = ["dep:axum", "dep:rust-embed", "dep:serde_urlencoded", "dep:tokio", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync", "tokio/time"]
+serve = ["dep:axum", "dep:rust-embed", "dep:serde_urlencoded", "dep:tokio", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]
 # self-contained Iceberg reader (metadata + Avro manifests → Parquet data files, incl. positional and
 # equality merge-on-read deletes). snappy/zstandard let it read compressed manifests (snap is already
 # in the tree via parquet); deflate is built into apache-avro. The zstd that reads manifests reads
@@ -297,12 +279,6 @@ database = ["sqlite", "postgres", "mysql"]
 # asks: nothing is sent unless one does. It posts with the blocking reqwest client `remote` and
 # `catalog` already use, so a build with either adds no crate. Not in the release set yet.
 openlineage = ["dep:reqwest"]
-# `zip` reads a table inside a `.zip` (`data.zip/iris.data`), `excel` spreadsheets (`.xlsx`,
-# `.xls`, `.xlsb`, `.ods`) and `xml` the rows of an XML document (`.xml`, feeds): the way open data
-# ships. All three in the release set; `xml` adds no crate to a build with `excel`.
-zip = ["dep:zip", "dep:crc32fast"]
-excel = ["dep:calamine", "dep:zip", "dep:cfb", "dep:quick-xml"]
-xml = ["dep:quick-xml"]
 # `flight` serves the tables named on its command line to Flight SQL clients — ADBC (Python, R, Go,
 # Java), JDBC tools, notebooks — read-only, through the SQL engine. Not in the release set yet.
 flight = ["sql", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:getrandom", "dep:base64", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]
@@ -312,4 +288,3 @@ tempfile = "3"                                       # write throwaway parquet/c
 tower = { version = "0.5", features = ["util"] }     # ServiceExt::oneshot — drive the `serve` router in tests, no socket
 jsonschema = { version = "0.46", default-features = false }  # OpenLineage events held to the published schemas (tests/openlineage/)
 rcgen = "0.14"                                       # a throwaway certificate for the Flight SQL TLS tests (tests/flight.rs)
-ring = "0.17"                                        # HMAC-SHA256 for the REST catalog stand-in's SigV4 check (tests/support/rest_catalog.rs); already in the tree via object_store

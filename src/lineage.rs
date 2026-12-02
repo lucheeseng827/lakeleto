@@ -397,22 +397,11 @@ fn catalog_table(
     let handle = catalogs
         .load_table(ctx, &parsed)
         .map_err(|e| format!("{reference} could not be located: {e}"))?;
-    // A catalog that plans its tables itself (a DuckLake) hands over the table's directory; one
-    // that hands over Iceberg metadata says where the table is in it.
-    let root = match &handle.planner {
-        Some(_) => handle.location.to_string_lossy().into_owned(),
-        None => {
-            let metadata = handle
-                .metadata
-                .as_deref()
-                .ok_or_else(|| format!("{reference}: the catalog handed over no metadata"))?;
-            crate::engine::local::table_root(metadata, &handle.location.to_string_lossy())
-        }
-    };
-    let framework = handle
-        .planner
-        .as_ref()
-        .map_or("iceberg", |planner| planner.format());
+    let metadata = handle
+        .metadata
+        .as_deref()
+        .ok_or_else(|| format!("{reference}: the catalog handed over no metadata"))?;
+    let root = crate::engine::local::table_root(metadata, &handle.location.to_string_lossy());
     let mut dataset = match crate::source::is_object_uri(&root) {
         true => object(&root)?,
         false => local(Path::new(&root))?,
@@ -423,65 +412,30 @@ fn catalog_table(
         .iter()
         .find(|c| c.name() == name)
         .ok_or_else(|| format!("{reference}: catalog `{name}` is not configured"))?;
-    let uri = catalog_uri(config.uri(), config.get("metadata"));
-    // A catalog with no URI to send is named as Lakeleto names it.
-    let namespace = uri.clone().unwrap_or_else(|| format!("catalog://{name}"));
+    let uri = config.uri().map(bare_uri).unwrap_or_default();
     let producer = producer();
     dataset.facets.insert(
         "symlinks".to_string(),
         json!({
             "_producer": producer,
             "_schemaURL": SYMLINKS_SCHEMA,
-            "identifiers": [{ "namespace": namespace, "name": parsed.dotted(), "type": "TABLE" }],
+            "identifiers": [{ "namespace": uri, "name": parsed.dotted(), "type": "TABLE" }],
         }),
     );
     let mut catalog = json!({
         "_producer": producer,
         "_schemaURL": CATALOG_SCHEMA,
-        "framework": framework,
+        "framework": "iceberg",
         "type": config.kind(),
         "name": name,
+        "metadataUri": uri,
     });
-    if let Some(uri) = uri {
-        catalog["metadataUri"] = json!(uri);
-    }
     // A REST catalog's `warehouse` is often a name, which is no location of the data.
     if let Some(warehouse) = config.get("warehouse").filter(|w| w.contains("://")) {
         catalog["warehouseUri"] = json!(bare_uri(warehouse));
     }
     dataset.facets.insert("catalog".to_string(), catalog);
     Ok(dataset)
-}
-
-/// The URI a run names a catalog by: a REST catalog's `uri`, or a DuckLake's `metadata` when it
-/// names a Postgres server by its host, each without its login. Nothing else a DuckLake's
-/// `metadata` can say is sent: a SQLite file, a Postgres reached through a socket directory named
-/// as its host, or a scheme a later release reads, each names a place on this machine, which no
-/// reader of the run can reach and which says where this machine keeps its files.
-#[cfg(feature = "catalog")]
-fn catalog_uri(uri: Option<&str>, metadata: Option<&str>) -> Option<String> {
-    if let Some(uri) = uri {
-        return Some(bare_uri(uri));
-    }
-    let metadata = metadata?;
-    let url = url::Url::parse(metadata).ok()?;
-    // `Url` lowercases the scheme.
-    if !matches!(url.scheme(), "postgres" | "postgresql") {
-        return None;
-    }
-    let host = url.host_str().filter(|host| !host.is_empty())?;
-    if percent_decoded(host).starts_with('/') {
-        return None;
-    }
-    // A `host` parameter is where the connection goes, whatever the authority says: a socket
-    // directory, or another server than the one the URL would name.
-    if url
-        .query_pairs()
-        .any(|(key, _)| key.eq_ignore_ascii_case("host"))
-    {
-        return None;
-    }
-    Some(bare_uri(metadata))
 }
 
 /// `uri` with no user, password, query or fragment: the part that names a place, and none of
@@ -870,46 +824,6 @@ mod tests {
             bare_uri("https://ana:s3cret@catalog.example.com/api/catalog?token=t0k#x"),
             "https://catalog.example.com/api/catalog"
         );
-    }
-
-    /// A DuckLake's Postgres server is sent, without its login, and nothing else its `metadata`
-    /// can name: not a SQLite file, a socket directory, or a scheme that names no server.
-    #[cfg(feature = "catalog")]
-    #[test]
-    fn a_ducklakes_metadata_names_only_a_postgres_server() {
-        for local in [
-            "sqlite:///srv/lake/metadata.sqlite",
-            "sqlite:/srv/lake/metadata.sqlite",
-            "SQLite:///home/ana/lake/metadata.sqlite",
-            "postgres://ana@%2Fvar%2Frun%2Fpostgresql/lake",
-            "postgresql://%2ftmp/lake",
-            "postgres:///lake?host=/var/run/postgresql",
-            "postgres://db.example.com/lake?host=/var/run/postgresql",
-            "postgres://db.example.com/lake?sslmode=require&HOST=other.example.com",
-            "file:///srv/lake/metadata.duckdb",
-            "duckdb:/srv/lake/metadata.duckdb",
-            "/srv/lake/metadata.sqlite",
-            "not a url",
-        ] {
-            assert_eq!(catalog_uri(None, Some(local)), None, "{local}");
-        }
-        assert_eq!(
-            catalog_uri(None, Some("POSTGRESQL://db.example.com:6432/lake")),
-            Some("POSTGRESQL://db.example.com:6432/lake".to_string()),
-            "a server's URL is sent as configured"
-        );
-        assert_eq!(
-            catalog_uri(
-                None,
-                Some("postgres://ana:s3cret@db.example.com/lake?sslmode=require")
-            ),
-            Some("postgres://db.example.com/lake".to_string())
-        );
-        assert_eq!(
-            catalog_uri(Some("https://catalog.example.com/api"), None),
-            Some("https://catalog.example.com/api".to_string())
-        );
-        assert_eq!(catalog_uri(None, None), None);
     }
 
     #[test]

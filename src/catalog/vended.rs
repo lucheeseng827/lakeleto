@@ -23,7 +23,6 @@ use object_store::azure::AzureCredential;
 use object_store::gcp::GcpCredential;
 use object_store::CredentialProvider;
 
-use super::config::CatalogConfig;
 use super::rest::{LoadedTable, RestCatalog, ServerConfig, StorageCredential};
 use super::TableStorage;
 use crate::error::{EngineError, Result};
@@ -58,10 +57,6 @@ pub(crate) struct Renewal {
     pub(crate) namespace: Vec<String>,
     pub(crate) table: String,
     pub(crate) location: String,
-    /// The identity of the call that loaded the table, if it carried one. A catalog that signs
-    /// with the caller's AWS identity (SigV4 without keys of its own) renews as that caller,
-    /// never as this process.
-    pub(crate) identity: Option<StoreOptions>,
 }
 
 impl Renewal {
@@ -69,7 +64,7 @@ impl Renewal {
     async fn props(&self) -> Result<BTreeMap<String, String>> {
         let (creds, mut props) = self
             .catalog
-            .refresh_credentials(&self.namespace, &self.table, self.identity.as_ref())
+            .refresh_credentials(&self.namespace, &self.table)
             .await?;
         if let Some(cred) = longest_prefix(&creds, &self.location) {
             props.extend(cred.config.clone());
@@ -130,56 +125,23 @@ pub(crate) fn storage_for(
             ),
         });
     }
-    keys_or_fallback(catalog.config(), family, &props, &location, || {
-        format!(
-            "catalog `{}` neither vended credentials for {location} nor has storage keys \
-             configured",
-            catalog.name()
-        )
-    })
-}
-
-/// How the files at `location` of a catalog that vends no credentials are read: a DuckLake
-/// catalog's. With the storage keys configured for it, else as the engine reads any location,
-/// with the catalog's location settings (an endpoint, a region), unless its `storage-fallback` is
-/// `none`.
-pub(crate) fn configured_storage(config: &CatalogConfig, location: &str) -> Result<TableStorage> {
-    let Some(family) = family(location) else {
-        return Ok(TableStorage::Ambient(Vec::new()));
-    };
-    keys_or_fallback(config, family, config.props(), location, || {
-        format!(
-            "catalog `{}` has no storage keys configured for {location}",
-            config.name()
-        )
-    })
-}
-
-/// The catalog's own keys, as configured here, with the location settings `props` around them;
-/// else this machine's credentials, unless the catalog's `storage-fallback` is `none`, when
-/// `without` says what it lacks.
-fn keys_or_fallback(
-    config: &CatalogConfig,
-    family: Family,
-    props: &BTreeMap<String, String>,
-    location: &str,
-    without: impl FnOnce() -> String,
-) -> Result<TableStorage> {
-    if let Some(options) = configured_options(family, config.props(), location) {
+    // The catalog's own keys, as configured here, with the location settings around them.
+    if let Some(options) = configured_options(family, catalog.config().props(), &location) {
         return Ok(TableStorage::Catalog(
             options
-                .with_config_pairs(location_pairs(family, props))
-                .with_scope(format!("catalog://{}", config.name())),
+                .with_config_pairs(location_pairs(family, &props))
+                .with_scope(format!("catalog://{}", catalog.name())),
         ));
     }
-    if config.get("storage-fallback") == Some("none") {
+    if catalog.config().get("storage-fallback") == Some("none") {
         return Err(EngineError::Forbidden(format!(
-            "{}, and its `storage-fallback` is `none`, so Lakeleto does not read the table with \
-             this machine's credentials",
-            without()
+            "catalog `{}` neither vended credentials for {location} nor has storage keys \
+             configured, and its `storage-fallback` is `none`, so Lakeleto does not read the table \
+             with this machine's credentials",
+            catalog.name()
         )));
     }
-    Ok(TableStorage::Ambient(location_pairs(family, props)))
+    Ok(TableStorage::Ambient(location_pairs(family, &props)))
 }
 
 /// Do `props` carry credentials for `family`, by themselves?
@@ -259,13 +221,9 @@ fn location_pairs(family: Family, props: &BTreeMap<String, String>) -> Vec<(Stri
                 pairs.push(("aws_allow_http".to_string(), "true".to_string()));
             }
         }
-        // A SigV4 catalog's region is its tables' region unless something says otherwise: Glue
-        // and S3 Tables are regional, and a read with no region goes to us-east-1 and is
-        // redirected.
         if let Some(region) = props
             .get("s3.region")
             .or_else(|| props.get("client.region"))
-            .or_else(|| props.get("rest.signing-region"))
         {
             pairs.push(("aws_region".to_string(), region.clone()));
         }
@@ -584,7 +542,6 @@ mod tests {
             namespace: vec!["db".to_string()],
             table: "orders".to_string(),
             location: "s3://b/warehouse/db/orders".to_string(),
-            identity: None,
         }
     }
 
