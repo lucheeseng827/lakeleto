@@ -35,28 +35,34 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   swapped for a link: nothing outside the root is opened or has its type told. What the kernel
   locates is checked under the root by its own path before its type is looked at, so the same holds
   for the root itself swapped for a link after the server started (which takes write access above
-  it). Where `openat2` is not offered (an older kernel, or a sandbox that refuses it) and on macOS,
-  the path is opened without following a link in its place (`O_NOFOLLOW`), and a folder above the
-  file swapped for a link at the instant between that check and the open is still followed: on Linux
-  that can show one thing about what the link reaches outside the root, whether it is a regular file
-  (a pipe or device there is reported as not a regular file; a regular file there is opened, then
-  refused by the read-back), and nothing outside the root is read; on macOS, which reads no path
-  back, the file there is read. On Windows any part of the path is followed. Such a swap takes write
-  access inside the root. This holds for a directory's schema, its rows, SQL over it and its drift,
-  on `serve` and `mcp`. A single file, and the data files an Iceberg or Delta table's metadata
-  names, are checked when the read is planned, as before; a directory's file sizes and times are
-  read through its listing.
-  - **What may stop reading after upgrading:** on Linux, a server under `--root` that cannot read
-    its own `/proc/self/fd` refuses each file of a directory (`403`, naming `/proc/self/fd`)
-    rather than reading it with only the check before the open. A container's `/proc`, the
-    images' unprivileged user included, can be read. Such a server, `open` or `mcp` says so once
-    as it starts (`lakeleto: WARNING --root …: this process cannot read /proc/self/fd …`) and
-    still starts; a single file under the root is still read. That check holds the root without
-    reading it (`O_PATH`), so a root that can be passed through but not listed is checked, and
-    nothing swapped in for the root holds the start. No flag turns the read-back off: without it,
-    what is left is the open by path, whose check a folder swapped for a link at that instant gets
-    past. On such a host, make `/proc` readable; running without `--root` instead lifts the
-    confinement from every read, not only these.
+  it). On macOS the file is opened refusing a link anywhere on the way (`O_NOFOLLOW_ANY`, macOS 11
+  and later; before 11, a link in its last place only), and its own path is read back (`F_GETPATH`)
+  and checked under the root, so a regular file reached through a folder swapped for a link is
+  refused: on macOS 11 and later it is not opened, and before 11 it is opened, then refused, unread.
+  Where `openat2` is not offered (an older kernel, or a sandbox that refuses it), the path is opened
+  without following a link in its last place (`O_NOFOLLOW`), and a folder above the file swapped for
+  a link at the instant between that check and the open still leads the open outside the root, where
+  the read-back refuses what it opened, unread. In both cases the check of the file's type before it
+  is opened follows such a folder, which shows one thing about what it reaches outside the root: a
+  pipe or device there is reported as not a regular file. On Windows any part of the path is
+  followed. Such a swap takes write access inside the root. This holds for a directory's schema, its
+  rows, SQL over it and its drift, on `serve` and `mcp`. A single file, and the data files an
+  Iceberg or Delta table's metadata names, are checked when the read is planned, as before; a
+  directory's file sizes and times are read through its listing.
+  - **What may stop reading after upgrading:** a server under `--root` that cannot read an opened
+    file's path back refuses each file of a directory (`403`, naming why) rather than reading it
+    with only the check before the open: on Linux, one that cannot read its own `/proc/self/fd`; on
+    macOS, one where `F_GETPATH` fails. A container's `/proc`, the images' unprivileged user
+    included, can be read. Such a server, `open` or `mcp` says so once as it starts
+    (`lakeleto: WARNING --root …: this process cannot read /proc/self/fd …`, or on macOS
+    `… cannot read an opened file's path back (F_GETPATH: …)`) and still starts; a single file under
+    the root is still read. On Linux that check holds the root without reading it (`O_PATH`), so a
+    root that can be passed through but not listed is checked; macOS has no `O_PATH`, so there such
+    a root is not checked at the start, though its files are as they are opened. Nothing swapped in
+    for the root holds the start. No flag turns the read-back off: without it, what is left is the
+    open by path, whose check a folder swapped for a link at that instant gets past. On such a host,
+    make `/proc` readable; running without `--root` instead lifts the confinement from every read,
+    not only these.
 - **A pipe, device or socket named `*.parquet` in a directory no longer holds its read, and is
   checked before it is opened.** With `--root` or without, a directory's file that is not a regular
   file is an error, found before the file is opened: drift lists it as unreadable, and a read of the

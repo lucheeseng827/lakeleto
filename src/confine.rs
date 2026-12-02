@@ -120,13 +120,16 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
 ///   at, so a file found through the root itself swapped for a link is refused the same way.
 /// - Where `openat2` is not offered (an older kernel, or a sandbox that refuses it), and on macOS,
 ///   the resolved path is opened without following a link in its last place (`O_NOFOLLOW`): a
-///   member swapped for a link since is refused uniformly. A directory on the way swapped for a
-///   link in that instant is still followed, so what it leads to outside the root has its type
-///   checked, and a regular file there is opened. On Windows the resolved path is opened as it is.
-/// - On Linux, the opened file's own path (`/proc/self/fd`) is checked under `root` too, so a file
-///   opened outside it by that path is refused, unread. Where that path cannot be read back, the
-///   file is refused, naming `/proc/self/fd`: the check fails closed. Elsewhere a file reached
-///   through a directory swapped in that instant is read.
+///   member swapped for a link since is refused uniformly. On macOS 11 and later that open refuses
+///   a link anywhere on the way too (`O_NOFOLLOW_ANY`). The check of its type before it is opened
+///   still follows a directory on the way swapped for a link in that instant, so what it leads to
+///   outside the root has its type told: a pipe or a device there is not a regular file. A regular
+///   file there is opened, but for that open on macOS 11 and later, which refuses it uniformly. On
+///   Windows the resolved path is opened as it is.
+/// - On Linux and macOS, the opened file's own path (`/proc/self/fd`, `F_GETPATH`) is checked
+///   under `root` too, so a file opened outside it by that path is refused, unread. Where that path
+///   cannot be read back, the file is refused, naming how it is read back: the check fails closed.
+///   On Windows a file reached through a directory swapped in that instant is read.
 /// - A member that is not there (gone since its directory was listed) is that `io` error, which a
 ///   caller may report as it reports any unreadable file. A link that resolves to nothing is
 ///   refused uniformly: where it points is not told.
@@ -162,9 +165,10 @@ pub fn open(root: Option<&Path>, path: &Path) -> Result<std::fs::File> {
 
 /// Open `real`, the canonical path of `path`, found under `root`. On Linux the kernel resolves it
 /// beneath the root ([`beneath`]), so nothing swapped in on the way since it resolved is followed
-/// out. Where it cannot, the type is checked on the path, then the file opened without following
-/// a link in its last place: a directory on the way swapped for a link between the two can lead
-/// that open out of the root, where the check after it refuses what was opened.
+/// out. Where it cannot, and on macOS, the type is checked on the path, then the file opened
+/// without following a link in its last place (on macOS 11 and later, anywhere on the way): a
+/// directory on the way swapped for a link between the two can lead that open out of the root,
+/// where the check after it refuses what was opened.
 fn open_resolved(root: &Path, real: &Path, path: &Path) -> Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     if let Some(opened) = beneath(root, real, path) {
@@ -175,7 +179,8 @@ fn open_resolved(root: &Path, real: &Path, path: &Path) -> Result<std::fs::File>
 
 /// Open `real` (canonical, under `root`) by its path, where the kernel cannot resolve it beneath
 /// the root: its type checked first without following a link in its last place, then opened that
-/// way, then on Linux confirmed under the root by its own path, then its type checked again.
+/// way ([`open_without_waiting`]), then on Linux and macOS confirmed under the root by its own path
+/// ([`opened_within`]), then its type checked again.
 fn by_path(root: &Path, real: &Path, path: &Path) -> Result<std::fs::File> {
     regular_before(path, std::fs::symlink_metadata(real))?;
     let file = open_without_waiting(real, true)?;
@@ -267,11 +272,11 @@ fn beneath_dir(
         let located = std::fs::File::from(located);
         // Under the root before its type is looked at: the root was held by its path, so one
         // swapped for a link since leads this lookup outside it, and what is there is not told.
-        let own = format!("/proc/self/fd/{}", located.as_raw_fd());
-        within(root, std::fs::read_link(&own))?;
+        within(root, read_back(&located))?;
         if !located.metadata()?.is_file() {
             return Err(not_regular(path));
         }
+        let own = format!("/proc/self/fd/{}", located.as_raw_fd());
         Ok(std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -280,36 +285,84 @@ fn beneath_dir(
 }
 
 /// What a failed `openat2` in [`beneath`] means: `None` where it is not offered, so the caller
-/// opens by path; the uniform refusal for a link on the way (`ELOOP`), a step out of the root
-/// (`EXDEV`) or a `..` on the way raced by a rename or mount (`EAGAIN`, which the path given, the
-/// canonical path's part under the root, has no `..` to cause: a folder renamed while it is read
-/// does not bring it); anything else (a file gone since it was listed: `ENOENT`) is its own `io`
-/// error.
+/// opens by path; the uniform refusal for a link on the way (`ELOOP`) or a step out of the root
+/// (`EXDEV`); anything else is its own `io` error: a file gone since it was listed (`ENOENT`), or
+/// `EAGAIN`. The kernel gives `EAGAIN` beneath a root for a `..` on the way raced by a rename or
+/// mount, and with `RESOLVE_CACHED`; the path given, the canonical path's part under the root, has
+/// no `..`, and that flag is not asked, so an `EAGAIN` here is the filesystem's own (a FUSE
+/// daemon's, say), told as it is rather than as a path outside the root.
 #[cfg(target_os = "linux")]
 fn beneath_failed(e: std::io::Error) -> Option<EngineError> {
     match e.raw_os_error() {
         Some(libc::ENOSYS | libc::EPERM) => None,
-        Some(libc::ELOOP | libc::EXDEV | libc::EAGAIN) => Some(out_of_root()),
+        Some(libc::ELOOP | libc::EXDEV) => Some(out_of_root()),
         _ => Some(e.into()),
     }
 }
 
 /// Open `path` for reading without waiting on it, so a pipe in a file's place returns at once
 /// rather than holding its reader until something writes to it. With `no_link`, a link in its last
-/// place is not followed but refused uniformly, as one swapped in after the path was resolved.
+/// place is not followed but refused uniformly, as one swapped in after the path was resolved. On
+/// macOS 11 and later, so is a link anywhere on the way ([`no_link_flag`]): the path is canonical,
+/// so a directory on it that is a link now was swapped for one since, and what it leads to is not
+/// opened.
 ///
 /// `O_NONBLOCK` stays set on the file. It changes nothing for a regular file, whose reads never
 /// wait, and [`regular`] refuses anything else. `O_NOCTTY`: a terminal swapped in after the check
 /// before the open does not become this process's controlling terminal.
 #[cfg(unix)]
 fn open_without_waiting(path: &Path, no_link: bool) -> Result<std::fs::File> {
+    let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if no_link { no_link_flag() } else { 0 };
+    open_with(path, flags).map_err(|e| open_failed(e, no_link))
+}
+
+/// The flag an open is given not to follow a link: `O_NOFOLLOW`, refusing one in the last place of
+/// the path. On macOS 11 and later, `O_NOFOLLOW_ANY` in its place, refusing one anywhere on the way,
+/// the last place included. It is asked alone: macOS refuses the two together (`EINVAL`).
+#[cfg(unix)]
+fn no_link_flag() -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    if knows_any_link(darwin_major()) {
+        return libc::O_NOFOLLOW_ANY;
+    }
+    libc::O_NOFOLLOW
+}
+
+/// Open `path` for reading with `flags`.
+#[cfg(unix)]
+fn open_with(path: &Path, flags: libc::c_int) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if no_link { libc::O_NOFOLLOW } else { 0 };
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags)
         .open(path)
-        .map_err(|e| open_failed(e, no_link))
+}
+
+/// Whether the macOS this runs on, by its kernel's major version (`major`), has `O_NOFOLLOW_ANY`:
+/// macOS 11 (Darwin 20) and later. What an older kernel does with the flag is not relied on, nor is
+/// a kernel whose version cannot be read: either is asked `O_NOFOLLOW`, refusing a link in the last
+/// place only, and the read-back after the open ([`opened_within`]) still decides whether what was
+/// opened is under the root.
+#[cfg(target_os = "macos")]
+fn knows_any_link(major: Option<u32>) -> bool {
+    major.is_some_and(|major| major >= 20)
+}
+
+/// The major version of the running kernel (`uname`): 20 for macOS 11, 24 for macOS 15. Read once.
+#[cfg(target_os = "macos")]
+fn darwin_major() -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        // SAFETY: `utsname` is plain data, all zeros a valid value of it.
+        let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is a `utsname` for `uname` to fill.
+        if unsafe { libc::uname(&mut name) } != 0 {
+            return None;
+        }
+        // SAFETY: `uname` filled `release` with a NUL-terminated string.
+        let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+        release.to_str().ok()?.split('.').next()?.parse().ok()
+    })
 }
 
 /// What a failed open means. Not following a link (`no_link`), a link in the last place fails the
@@ -363,29 +416,52 @@ fn not_regular(path: &Path) -> EngineError {
 }
 
 /// The refusal of a file whose own path could not be read back under a root: whether it lies
-/// under the root cannot be told, so it is not read. It names `/proc`, not the file, so an operator
-/// can tell why every read under `--root` is refused where `/proc` is not mounted.
-#[cfg(target_os = "linux")]
+/// under the root cannot be told, so it is not read. It names how the path is read back
+/// (`/proc/self/fd`, `F_GETPATH`), not the file, so an operator can tell why every read under
+/// `--root` is refused, as where `/proc` is not mounted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unconfirmed() -> EngineError {
-    EngineError::Forbidden(
-        "cannot confirm the file is under the server root (--root): /proc/self/fd cannot be read"
-            .to_string(),
-    )
+    #[cfg(target_os = "linux")]
+    let why = "/proc/self/fd cannot be read";
+    #[cfg(target_os = "macos")]
+    let why = "its path cannot be read back (F_GETPATH)";
+    EngineError::Forbidden(format!(
+        "cannot confirm the file is under the server root (--root): {why}"
+    ))
 }
 
-/// Whether an opened file is under `root`, by its own path: Linux's `/proc/self/fd`.
+/// The path an opened file (or directory) is known by now, read back from the file itself:
+/// Linux's `/proc/self/fd`.
 #[cfg(target_os = "linux")]
+fn read_back(file: &impl std::os::fd::AsRawFd) -> std::io::Result<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// The path an opened file (or directory) is known by now, read back from the file itself:
+/// macOS's `fcntl(F_GETPATH)`.
+#[cfg(target_os = "macos")]
+fn read_back(file: &impl std::os::fd::AsRawFd) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `F_GETPATH` writes at most `MAXPATHLEN` bytes (`PATH_MAX`), its NUL included, into
+    // the buffer, which is that long and outlives the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    buf.truncate(len);
+    Ok(std::ffi::OsString::from_vec(buf).into())
+}
+
+/// Whether an opened file is under `root`, by its own path ([`read_back`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn opened_within(root: &Path, file: &std::fs::File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    within(
-        root,
-        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())),
-    )
+    within(root, read_back(file))
 }
 
 /// Whether the path an opened file was read back as lies under `root`. One that could not be
 /// read back is refused: the check fails closed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn within(root: &Path, read_back: std::io::Result<std::path::PathBuf>) -> Result<()> {
     match read_back {
         Ok(real) if real.starts_with(root) => Ok(()),
@@ -395,28 +471,26 @@ fn within(root: &Path, read_back: std::io::Result<std::path::PathBuf>) -> Result
 }
 
 /// Elsewhere the checks before the open, and the open's own refusal of a link, are the ones made.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn opened_within(_: &Path, _: &std::fs::File) -> Result<()> {
     Ok(())
 }
 
 /// What to warn an operator of when a server starts with `root` (canonical), if anything. On
-/// Linux each file of a folder read under a root is confirmed in it by its own path as it is
-/// opened ([`open`]), and where this process cannot read that path back under the root, every such
-/// file is refused. The root itself is checked that way here, once, so the operator hears why before the
-/// first refusal rather than from a `403` on each read. Nothing changes what is refused.
+/// Linux and macOS each file of a folder read under a root is confirmed in it by its own path as
+/// it is opened ([`open`]), and where this process cannot read that path back under the root,
+/// every such file is refused. The root itself is checked that way here, once, so the operator
+/// hears why before the first refusal rather than from a `403` on each read. Nothing changes what
+/// is refused.
 pub fn startup_warning(root: &Path) -> Option<String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::fd::AsRawFd;
-        // A root this process cannot reach is not about /proc: each read reports its own error.
+        // A root this process cannot reach is not about the read-back: each read reports its own
+        // error.
         let dir = probe(root)?;
-        read_back_warning(
-            root,
-            std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())),
-        )
+        read_back_warning(root, read_back(&dir))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = root;
         None
@@ -437,16 +511,30 @@ fn probe(root: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
+/// The root, opened only to read its path back. macOS has no `O_PATH`, so the root is opened for
+/// reading as a directory (`O_DIRECTORY`, which refuses anything else), without waiting
+/// (`O_NONBLOCK`: a pipe swapped in for the root does not hold the start). A root that can be
+/// passed through but not listed is not checked here; each file under it still is, as it is
+/// opened.
+#[cfg(target_os = "macos")]
+fn probe(root: &Path) -> Option<std::fs::File> {
+    open_with(root, libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOCTTY).ok()
+}
+
 /// The warning for a root whose own path read back as `read_back`: none where [`within`] would let
 /// a file there be read.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_back_warning(
     root: &Path,
     read_back: std::io::Result<std::path::PathBuf>,
 ) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let unread = |e| format!("cannot read /proc/self/fd ({e})");
+    #[cfg(target_os = "macos")]
+    let unread = |e| format!("cannot read an opened file's path back (F_GETPATH: {e})");
     let seen = match &read_back {
         Ok(path) => format!("reads an opened file's path back as {}", path.display()),
-        Err(e) => format!("cannot read /proc/self/fd ({e})"),
+        Err(e) => unread(e),
     };
     within(root, read_back).err().map(|_| {
         format!(
@@ -619,7 +707,7 @@ mod tests {
 
     /// The opened file's own path is checked too: a file opened outside the root is refused,
     /// whatever path reached it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_opened_file_is_checked_by_its_own_path() {
         let (_dir, root) = scratch();
@@ -633,15 +721,21 @@ mod tests {
         assert!(opened_within(&root, &file).is_ok());
     }
 
+    /// How an opened file's path is read back here, as a refusal names it.
+    #[cfg(target_os = "linux")]
+    const READ_BACK: &str = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    const READ_BACK: &str = "F_GETPATH";
+
     /// Where the opened file's own path cannot be read back, the file is refused, naming why: the
     /// check fails closed rather than leaving the one before the open to stand alone.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_file_whose_path_cannot_be_read_back_is_refused() {
         let (_dir, root) = scratch();
-        let refused = within(&root, Err(std::io::Error::other("no /proc"))).unwrap_err();
+        let refused = within(&root, Err(std::io::Error::other("unread"))).unwrap_err();
         assert!(
-            matches!(&refused, EngineError::Forbidden(m) if m.contains("/proc/self/fd")),
+            matches!(&refused, EngineError::Forbidden(m) if m.contains(READ_BACK)),
             "{refused}"
         );
         assert!(within(&root, Ok(root.join("in"))).is_ok());
@@ -652,19 +746,21 @@ mod tests {
     }
 
     /// A server started with a root whose files would each be refused that way is warned of once,
-    /// at its start: where `/proc/self/fd` cannot be read, or reads back outside the root. Where it
-    /// reads back the root, as here, nothing is said.
-    #[cfg(target_os = "linux")]
+    /// at its start: where an opened file's path cannot be read back (`/proc/self/fd`,
+    /// `F_GETPATH`), or reads back outside the root. Where it reads back the root, as here, nothing
+    /// is said.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_root_whose_files_would_all_be_refused_is_warned_of_at_start() {
         let (_dir, root) = scratch();
         assert_eq!(startup_warning(&root), None);
         assert_eq!(read_back_warning(&root, Ok(root.clone())), None);
-        let unread = read_back_warning(&root, Err(std::io::Error::other("no /proc"))).unwrap();
-        assert!(
-            unread.contains("cannot read /proc/self/fd (no /proc)"),
-            "{unread}"
-        );
+        let unread = read_back_warning(&root, Err(std::io::Error::other("unread"))).unwrap();
+        #[cfg(target_os = "linux")]
+        let told = "cannot read /proc/self/fd (unread)";
+        #[cfg(target_os = "macos")]
+        let told = "cannot read an opened file's path back (F_GETPATH: unread)";
+        assert!(unread.contains(told), "{unread}");
         assert!(
             unread.contains(
                 "each file of a folder read under --root (a Parquet folder, drift) will be refused"
@@ -676,14 +772,15 @@ mod tests {
         assert!(elsewhere.contains("back as /elsewhere"), "{elsewhere}");
     }
 
-    /// The root is checked without opening it for reading. A pipe swapped in for it is refused at
-    /// once, not waited on; so is a file. A root that can be passed through but not listed
-    /// (`0111`) is still checked; run as root, which may list any directory, that holds either way.
-    #[cfg(target_os = "linux")]
+    /// The root is checked without waiting on it: a pipe swapped in for it is refused at once, not
+    /// waited on; so is a file. On Linux it is not opened for reading, so a root that can be passed
+    /// through but not listed (`0111`) is still checked; run as root, which may list any directory,
+    /// that holds either way. macOS has no `O_PATH` to do that with.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_root_is_checked_without_reading_or_waiting_on_it() {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let (_dir, root) = scratch();
         let pipe = root.join("pipe");
         let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
@@ -704,15 +801,35 @@ mod tests {
         let file = root.join("file");
         std::fs::write(&file, "f").unwrap();
         assert!(probe(&file).is_none());
-        let unlisted = root.join("unlisted");
-        std::fs::create_dir(&unlisted).unwrap();
-        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let checked = probe(&unlisted).is_some();
-        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            checked,
-            "a root that can be passed through but not listed is checked"
-        );
+        assert!(probe(&root).is_some());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unlisted = root.join("unlisted");
+            std::fs::create_dir(&unlisted).unwrap();
+            std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let checked = probe(&unlisted).is_some();
+            std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                checked,
+                "a root that can be passed through but not listed is checked"
+            );
+        }
+    }
+
+    /// On macOS a link anywhere on the way is refused (`O_NOFOLLOW_ANY`) from macOS 11 (Darwin
+    /// 20); an older kernel, or one whose version cannot be read, is asked `O_NOFOLLOW`. The macOS
+    /// this runs on is 11 or later, so it is asked `O_NOFOLLOW_ANY`, alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_anywhere_on_the_way_is_refused_from_macos_11() {
+        assert!(knows_any_link(Some(20)));
+        assert!(knows_any_link(Some(24)));
+        assert!(!knows_any_link(Some(19)));
+        assert!(!knows_any_link(None));
+        let major = darwin_major();
+        assert!(major.is_some_and(|major| major >= 20), "{major:?}");
+        assert_eq!(no_link_flag(), libc::O_NOFOLLOW_ANY);
     }
 
     /// Not following a link, a link in the last place is refused uniformly whichever error the
@@ -938,6 +1055,145 @@ mod tests {
         unsafe { libc::close(watch) };
     }
 
+    /// On macOS the open by path refuses a link anywhere on the way (`O_NOFOLLOW_ANY`), not only in
+    /// its last place: what `open` holds when a directory on the way, as the path resolved, is now
+    /// a link out is refused uniformly, so what the link leads to is not opened. Without a root, a
+    /// link is followed as the reader asks.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_anywhere_on_the_way_is_refused_by_the_open() {
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        std::fs::write(elsewhere.join("f.parquet"), "outside").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("sub")).unwrap();
+        let through = root.join("sub").join("f.parquet");
+        // `O_NOFOLLOW_ANY`, asked alone as the open asks it, answers a link on the way `ELOOP`.
+        let alone = open_with(&through, libc::O_NOFOLLOW_ANY).map(drop);
+        assert_eq!(alone.map_err(|e| e.raw_os_error()), Err(Some(libc::ELOOP)));
+        assert!(is_out_of_root(
+            open_without_waiting(&through, true).map(drop)
+        ));
+        assert!(open_without_waiting(&through, false).is_ok());
+        std::fs::write(root.join("in.parquet"), "inside").unwrap();
+        assert!(open_without_waiting(&root.join("in.parquet"), true).is_ok());
+    }
+
+    /// On macOS a file is opened by its path: a directory on the way swapped for a link after the
+    /// path resolved does not lead the read out of the root. A regular file there is refused
+    /// uniformly, unread. A pipe there is still reported as not a regular file, as the docs say
+    /// remains: the check before the open follows the link. A file inside opens.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_swapped_for_a_link_is_not_followed_out_by_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        std::fs::write(elsewhere.join("f.parquet"), "outside").unwrap();
+        let pipe =
+            std::ffi::CString::new(elsewhere.join("p.parquet").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&elsewhere, root.join("sub")).unwrap();
+        let real = root.join("sub").join("f.parquet");
+        assert!(is_out_of_root(by_path(&root, &real, &real).map(drop)));
+        let real = root.join("sub").join("p.parquet");
+        let told = by_path(&root, &real, &real).map(drop).unwrap_err();
+        assert!(told.to_string().contains("not a regular file"), "{told}");
+        let inside = root.join("in.parquet");
+        std::fs::write(&inside, "inside").unwrap();
+        assert!(by_path(&root, &inside, &inside).is_ok());
+    }
+
+    /// Where the volume ignores case, as a Mac's does by default, a root named in another case
+    /// than the disk holds still reads its files, by any case: the path an opened file reads back
+    /// as agrees with the canonical root. Where the volume tells case apart, nothing to check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_named_in_another_case_still_reads_its_files() {
+        let (_dir, base) = scratch();
+        std::fs::create_dir(base.join("Data")).unwrap();
+        std::fs::write(base.join("Data").join("f.parquet"), "inside").unwrap();
+        if !base.join("DATA").exists() {
+            eprintln!("this volume tells case apart: nothing to check");
+            return;
+        }
+        let root = std::fs::canonicalize(base.join("DATA")).unwrap();
+        eprintln!("--root …/DATA is canonical as {}", root.display());
+        for path in [
+            root.join("f.parquet"),
+            base.join("data").join("f.parquet"),
+            base.join("Data").join("F.PARQUET"),
+        ] {
+            let opened = open(Some(&root), &path).map(drop);
+            assert!(opened.is_ok(), "{}: {opened:?}", path.display());
+        }
+    }
+
+    /// A root, and a file in it, named in the other Unicode form than the disk holds (an accent
+    /// composed or apart) still read, where the volume takes either form for the same name, as a
+    /// Mac's does. Where it does not, nothing to check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn names_in_another_unicode_form_still_read() {
+        let (_dir, base) = scratch();
+        let (apart, composed) = ("cafe\u{301}", "caf\u{e9}");
+        std::fs::create_dir(base.join(apart)).unwrap();
+        std::fs::write(base.join(apart).join(format!("{apart}.parquet")), "inside").unwrap();
+        if !base.join(composed).exists() {
+            eprintln!("this volume tells the two forms apart: nothing to check");
+            return;
+        }
+        let root = std::fs::canonicalize(base.join(composed)).unwrap();
+        eprintln!("--root in the composed form is canonical as {root:?}");
+        for (dir, file) in [
+            (composed, composed),
+            (apart, apart),
+            (composed, apart),
+            (apart, composed),
+        ] {
+            let path = base.join(dir).join(format!("{file}.parquet"));
+            let opened = open(Some(&root), &path).map(drop);
+            assert!(opened.is_ok(), "{path:?}: {opened:?}");
+        }
+    }
+
+    /// A file in the root with a second name outside it (a hard link) is one file. Read through
+    /// its name inside, after its name outside was the last one looked up, it is read or refused
+    /// uniformly, never another error. Which name an opened file reads back as is printed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_with_a_second_name_outside_the_root_is_read_or_refused_uniformly() {
+        use std::io::Read;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        let inside = root.join("in.parquet");
+        std::fs::write(&inside, "inside").unwrap();
+        std::fs::hard_link(&inside, elsewhere.join("alias.parquet")).unwrap();
+        // `File`'s `Debug` shows the path the file reads back as.
+        let outside = std::fs::File::open(elsewhere.join("alias.parquet")).unwrap();
+        eprintln!("opened by its name outside: {outside:?}");
+        drop(outside);
+        eprintln!(
+            "then by its name inside: {:?}",
+            std::fs::File::open(&inside).unwrap()
+        );
+        match open(Some(&root), &inside) {
+            Ok(mut file) => {
+                let mut read = String::new();
+                file.read_to_string(&mut read).unwrap();
+                assert_eq!(read, "inside");
+                eprintln!("read under the root");
+            }
+            Err(refused) => {
+                assert!(
+                    is_out_of_root(Err(refused)),
+                    "neither read nor refused uniformly"
+                );
+                eprintln!("refused as outside the root");
+            }
+        }
+    }
+
     /// A root swapped for a link after it was canonicalized (which takes write access above it)
     /// is held as the link leads, and a file is found beneath that. It is refused as outside the
     /// root before its type is looked at, so a pipe there and a regular file there are refused
@@ -1023,7 +1279,8 @@ mod tests {
     }
 
     /// Where `openat2` is not offered the file is opened by path; a link or a step out found on
-    /// the way is the uniform refusal; anything else is the open's own error.
+    /// the way is the uniform refusal; anything else is the open's own error, `EAGAIN` included:
+    /// the path given has no `..` for the kernel to answer it for, so it is the filesystem's own.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_resolve_beneath_the_root_is_told_apart() {
@@ -1031,9 +1288,14 @@ mod tests {
         for errno in [libc::ENOSYS, libc::EPERM] {
             assert!(failed(errno).is_none(), "{errno}");
         }
-        for errno in [libc::ELOOP, libc::EXDEV, libc::EAGAIN] {
+        for errno in [libc::ELOOP, libc::EXDEV] {
             assert!(is_out_of_root(Err(failed(errno).unwrap())), "{errno}");
         }
-        assert!(matches!(failed(libc::ENOENT), Some(EngineError::Io(_))));
+        for errno in [libc::ENOENT, libc::EAGAIN] {
+            match failed(errno) {
+                Some(EngineError::Io(e)) => assert_eq!(e.raw_os_error(), Some(errno)),
+                other => panic!("{errno}: {other:?}"),
+            }
+        }
     }
 }

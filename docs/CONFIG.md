@@ -58,7 +58,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
 | `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
-| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened (its schema, its rows, SQL over it and its drift): the path it resolves to must be under the root and is the one opened. On Linux 5.6 and later the kernel resolves it again beneath the root (`openat2`), refusing a link anywhere on the way, so a folder above the file swapped for a link since is refused too, and nothing outside the root is opened or has its type told; the located file's own path is read back and checked before its type is, so the root itself swapped for a link since the start is refused the same way (where `/proc/self/fd` cannot be read, the file is refused, and the server warns of it once as it starts; no flag turns this off, since without it what is left is the open by path, whose check a folder swapped for a link at that instant gets past: on such a host, make `/proc` readable; running without `--root` instead lifts the confinement from every read). Where `openat2` is not offered (an older kernel, or a sandbox that refuses it) and on macOS, the file is opened without following a link in its place, and a folder above it swapped for a link at the instant between that check and the open is still followed: on Linux that can show whether what the link reaches outside the root is a regular file, and the read-back refuses it unread; macOS reads it. On Windows any part of the path is followed. A file of a directory that is not a regular file (a pipe or a device named `*.parquet`) is an error, found before it is opened (on Linux 5.6 and later, on the file the kernel located beneath the root, which is the one then opened). Where a file is opened by its path, one swapped in at the instant between that check and the open is opened, then refused: on Linux and macOS that open does not wait (`O_NONBLOCK`) and takes no terminal (`O_NOCTTY`). |
+| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened, by the kernel or by the opened file's own path on Linux and macOS: see [What `--root` confines](#what---root-confines). |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
@@ -75,11 +75,62 @@ build has, as `serve` does; the global `--engine`, `--remote-url` and `-o` flags
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--root <dir>` | unset (any path) | Read only under this directory: anything outside it, and every object-store, database and catalog reference, is refused with a `forbidden` error; relative paths are taken from it. Canonicalized at startup — a missing/non-dir path fails fast. The same check as `serve --root`. |
+| `--root <dir>` | unset (any path) | Read only under this directory: anything outside it, and every object-store, database and catalog reference, is refused with a `forbidden` error; relative paths are taken from it. Canonicalized at startup — a missing/non-dir path fails fast. The same check as `serve --root`: see [What `--root` confines](#what---root-confines). |
 | `--default-scan <N>` | `10000` | Rows `profile` scans when the call doesn't say. |
 | `--max-rows <N>` | `1000` | The most rows `preview` and `query` return in one call (at least 1). |
 | `--max-bytes <N>` | `32768` | The most bytes of JSON one call returns (at least 1024); rows, entries or columns past it are left out, and the result says `truncated`, even if none are left (a single row bigger than the room). Any tool's result whose other fields alone come within 256 bytes of the cap, such as a `preview`'s `columns` for thousands of columns, is refused as `too_large` rather than sent over it. |
 | `--timeout <secs>` | `30` | How long a call may run. The engines stop at the deadline; a call one doesn't stop is answered with a `deadline` error a second after it, and its late result is dropped. |
+
+### What `--root` confines
+
+`serve`, `open` and `mcp` take `--root <dir>`. Every read is then confined to `<dir>`:
+
+- **When a read is planned,** its path is resolved, links and all, and must lie under the root.
+  Anything else, and every object-store, database and catalog reference, is refused uniformly
+  (`403`, or a `forbidden` error over MCP), whether or not it exists. A single file, and the data
+  files an Iceberg or Delta table's metadata names, are checked this way. A directory's file sizes
+  and times are read through its listing.
+- **Each file of a Parquet directory is checked again as it is opened** (its schema, its rows, SQL
+  over it and its drift), not only when the directory was listed. The path it resolves to must be
+  under the root and is the one opened, so a link put in the directory after it was listed leads
+  nowhere outside the root. What else holds depends on the platform:
+  - **Linux 5.6 and later:** the kernel resolves the path again beneath the root (`openat2`),
+    refusing a link anywhere on the way. A folder above the file swapped for a link since it
+    resolved is refused too, and nothing outside the root is opened or has its type told. The
+    located file's own path is read back (`/proc/self/fd`) and checked before its type is, so the
+    root itself swapped for a link since the start is refused the same way.
+  - **macOS:** the file is opened refusing a link anywhere on the way (`O_NOFOLLOW_ANY`, macOS 11
+    and later; before 11, a link in its last place only), and the opened file's own path is read
+    back (`F_GETPATH`) and checked under the root. A regular file reached through a folder swapped
+    for a link is refused: on macOS 11 and later it is not opened, and before 11 it is opened, then
+    refused, unread. A file that also has a name outside the root (a hard link) may be read back by
+    that name, as `F_GETPATH` gives a name the file was opened by, and is then refused: the check
+    fails closed.
+  - **Linux, where `openat2` is not offered** (an older kernel, or a sandbox that refuses it): the
+    file is opened without following a link in its last place, and its own path is read back and
+    checked. A regular file reached through a folder swapped for a link at that instant is opened,
+    then refused, unread.
+  - **Windows:** any part of the path is followed.
+
+  On macOS and where `openat2` is not offered, the check of the file's type made before it is
+  opened still follows a folder swapped for a link at that instant, and so shows one thing about
+  what the link reaches outside the root: a pipe or a device there is reported as not a regular
+  file. Such a swap takes write access inside the root.
+- **Where the opened file's path cannot be read back** (on Linux, `/proc/self/fd` cannot be read;
+  on macOS, `F_GETPATH` fails), each file of a directory is refused (`403`, naming why), and the
+  server says so once as it starts (`lakeleto: WARNING --root …`) and still starts. A single file is
+  still read. No flag turns the read-back off: without it, what is left is the open by path, whose
+  check a folder swapped for a link at that instant gets past. On such a host, make `/proc`
+  readable; running without `--root` instead lifts the confinement from every read, not only these.
+  On Linux that start check holds the root without reading it (`O_PATH`), so a root that can be
+  passed through but not listed is checked; macOS has no `O_PATH`, so there such a root is not
+  checked at the start, and its files still are as they are opened.
+- **A file of a directory that is not a regular file** (a pipe or a device named `*.parquet`) is an
+  error, with `--root` or without, found before it is opened: opening a device can have effects.
+  With `openat2` it is checked on the file the kernel located beneath the root, which is the one
+  then opened. Where a file is opened by its path, one swapped in at the instant between that check
+  and the open is opened, then refused: on Linux and macOS that open does not wait (`O_NONBLOCK`)
+  and takes no terminal (`O_NOCTTY`).
 
 ### `flight` flags
 
@@ -892,10 +943,12 @@ each again as it is opened: the path a file resolves to must be under the root a
 opened, resolved again beneath the root by the kernel on Linux 5.6 and later (`openat2`, refusing a
 link anywhere on the way), and on Linux the opened file's own path is read back and checked as well
 (a file whose path cannot be read back is refused), so a link put in the directory after it was
-listed leads nowhere outside the root. Where `openat2` is not offered, and on macOS, the file is
-opened without following a link in its place, so a folder above it swapped for a link at the
-instant between that check and the open still leads there (on Linux, refused once opened, unread);
-on Windows any part of the path does. A file refused there refuses the whole drift (`403`); one that is gone by then, or
+listed leads nowhere outside the root. On macOS the open refuses a link anywhere on the way
+(macOS 11 and later) and the opened file's path is read back and checked too. Where `openat2` is
+not offered, a folder above the file swapped for a link at the instant between that check and the
+open still leads the open there, and what it opened is refused, unread; on Windows any part of the
+path is followed. See [What `--root` confines](#what---root-confines). A file refused there
+refuses the whole drift (`403`); one that is gone by then, or
 is not a regular file (a pipe or a device named `*.parquet`, found before it is opened; one swapped
 in after that check where a file is opened by its path is opened without waiting, then refused), is
 listed as unreadable. A drift takes one of the two places a diff takes ([Diff over HTTP](#diff-over-http)):
