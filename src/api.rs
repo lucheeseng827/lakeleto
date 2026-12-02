@@ -18,10 +18,11 @@
 //! | GET  | `/v1/schema?path=&format=` | [`TableSchema`] |
 //! | GET  | `/v1/info?path=&format=` | source info (format, size, rows, columns) |
 //! | GET  | `/v1/preview?path=&limit=&format=` | first N rows as `{columns, rows}` (or Arrow, see below) |
-//! | GET  | `/v1/profile?path=&scan=&format=` | [`TableProfile`] |
+//! | GET  | `/v1/profile?path=&scan=&format=&distributions=` | [`TableProfile`] |
 //! | GET  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=&cols=` | grid window (filter→sort→page→project; or Arrow, see below) |
 //! | GET  | `/v1/stats?path=&filter=` | column profile over the *filtered* view |
-//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote) |
+//! | GET  | `/v1/export?path=&fmt=&sort=&filter=&cols=` | current view as a CSV/TSV/JSON/NDJSON/Parquet download (+ `lakeleto-provenance` for a table Lakeleto wrote, `lakeleto-mart` and a weak `ETag` for a mart's version) |
+//! | HEAD | `/v1/export?path=&fmt=&sort=&filter=&cols=` | the `GET`'s headers and refusals, without reading a row or taking a query place |
 //! | GET  | `/v1/list?dir=` | file browser: subdirs + readable data files |
 //! | POST | `/v1/query` | `{sql, file?, tables[], limit?}` → `{columns, rows, capped}` (or Arrow, see below; needs `sql`) |
 //! | GET/POST | `/v1/workspaces` | list / create a workspace (the "Postman" data plane) |
@@ -125,10 +126,113 @@ const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
 /// [`EXPORT_CAP`] and [`MAX_EXPORT_BYTES`] and rendered as a stream-shaped format rather than JSON.
 const QUERY_CAP: usize = 100_000;
 
-/// How many `GET /v1/diff`s run at once. A diff with exact statistics reads both tables whole, and
-/// a client that gives up does not stop it: what bounds the work is how many may run, and a diff
-/// asked for past it is refused (429) rather than queued behind the others.
+/// The most files `GET /v1/drift` reads the footers of: past it, `413`. The report holds an entry a
+/// file (about 300 bytes of JSON) and is sent whole, so this bounds it near 30 MB; `lakeleto drift`
+/// on the machine has no bound.
+const DRIFT_FILES_CAP: usize = 100_000;
+
+/// How many `GET /v1/diff`s and `GET /v1/drift`s run at once. A diff with exact statistics reads
+/// both tables whole, a drift every footer of a directory, and a client that gives up stops
+/// neither: what bounds the work is how many may run, and one asked for past it is refused (429)
+/// rather than queued behind the others.
 const DIFFS_AT_ONCE: usize = 2;
+
+/// How many requests that run a query over a source run at once: `POST /v1/query`, `GET
+/// /v1/export`, a saved query's export, `POST /v1/tables` and a workspace run. Each holds its
+/// answer in memory while it works — an export up to [`MAX_EXPORT_BYTES`] — so what bounds the
+/// memory a busy server takes, a dashboard refreshing a saved query among them, is how many run.
+/// One asked for past it waits [`QUERY_WAIT`] for a place, then is refused with 503. A streamed
+/// query holds its place only while it opens ([`STREAMS_AT_ONCE`]).
+const QUERIES_AT_ONCE: usize = 4;
+
+/// How many streamed answers (`POST /v1/query` with `stream: true`) are delivered at once. A
+/// stream from an engine that reads as it writes ([`Engine::streams_incrementally`]) counts among
+/// [`QUERIES_AT_ONCE`] only while it opens (its plan and first batch, where a sort or an aggregate
+/// does its work), then is delivered as fast as its client reads, holding a blocking thread and
+/// whatever its plan buffered. A client that stays connected and stops reading holds its stream's
+/// place for [`STREAM_STALL`] at most, and this bounds how many can be held so meanwhile: one
+/// asked for past it is refused at once with 503, before it takes a query's place, so stalled
+/// readers never hold up other queries. A stream from an engine that answers whole keeps its
+/// query's place too, until it is delivered.
+const STREAMS_AT_ONCE: usize = 16;
+
+/// How long a streamed answer waits for its client to take the next part of it. A client that
+/// stays connected and reads none of it for this long has its stream cut: the read stops, which
+/// drops its plan; its place among [`STREAMS_AT_ONCE`] comes back, and among [`QUERIES_AT_ONCE`]
+/// for an engine that answers whole; and its response ends in an error, so what it read never
+/// passes for the whole answer. Timed per write of at most [`STREAM_CHUNK`], so a client that
+/// keeps reading steadily, however slowly, is not cut, however long its answer takes. Nor is a
+/// stream bounded by a minimum rate or a total time: a client that keeps reading, slowly, keeps
+/// its place for as long as its answer takes.
+///
+/// The default: `serve --stream-stall` sets another, from [`STREAM_STALL_MIN`] to
+/// [`STREAM_STALL_MAX`].
+pub const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The shortest stall time `serve --stream-stall` takes: one second. Shorter would cut a client
+/// that pauses at all, a garbage-collecting one among them.
+pub const STREAM_STALL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest stall time `serve --stream-stall` takes: an hour. A stalled reader holds one of
+/// [`STREAMS_AT_ONCE`] places until it is up, so there is no "never": that would let 16 clients
+/// that stop reading refuse every other stream for good.
+pub const STREAM_STALL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The longest `serve --stream-max-time` takes: a day.
+pub const STREAM_MAX_TIME_MAX: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// How long a streamed answer waits for its client, and how long it may take in all.
+///
+/// The stall time bounds a client that **stops** reading. Nothing bounds one that keeps reading,
+/// slowly, unless `max_time` does: a stream delivered for that long is cut as a stalled one is,
+/// its places given back and its response left unfinished, however steadily its client reads.
+/// Unset, as by default, a stream takes as long as its answer takes.
+///
+/// Built from [`StreamLimits::default`] with [`StreamLimits::with_stall`] and
+/// [`StreamLimits::with_max_time`], so a limit added later is not a break for every caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamLimits {
+    /// How long one write waits for room in the response: `serve --stream-stall`.
+    pub stall: std::time::Duration,
+    /// How long a stream may be delivered in all, from its first write: `serve
+    /// --stream-max-time`. `None`, the default, is no limit.
+    pub max_time: Option<std::time::Duration>,
+}
+
+impl Default for StreamLimits {
+    fn default() -> StreamLimits {
+        StreamLimits {
+            stall: STREAM_STALL,
+            max_time: None,
+        }
+    }
+}
+
+impl StreamLimits {
+    /// These limits, with `stall` as the stall time.
+    #[must_use]
+    pub fn with_stall(self, stall: std::time::Duration) -> StreamLimits {
+        StreamLimits { stall, ..self }
+    }
+
+    /// These limits, with `max_time` as the most a stream may take, or no most time.
+    #[must_use]
+    pub fn with_max_time(self, max_time: Option<std::time::Duration>) -> StreamLimits {
+        StreamLimits { max_time, ..self }
+    }
+}
+
+/// The most a streamed answer hands its body at once. The Arrow IPC writer writes a batch's body
+/// as one slice, megabytes for a wide or long batch, and the stall time is per write, so a client
+/// that reads steadily but slowly needs each write small enough to take within it.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// How long a query waits for a place among [`QUERIES_AT_ONCE`] before it is refused.
+const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `Retry-After` a query refused for want of a place is sent, in seconds.
+const QUERY_RETRY_AFTER: &str = "5";
 
 /// The most rows of each kind — added, removed, changed — `GET /v1/diff` shows with `key`.
 /// The counts are whole whatever this is; it bounds only the rows the report carries.
@@ -153,17 +257,21 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/schema?path=&format=",
     "GET /v1/info?path=&format=",
     "GET /v1/preview?path=&limit=&format=",
-    "GET /v1/profile?path=&scan=&format=",
+    "GET /v1/profile?path=&scan=&format=&distributions=",
     "GET /v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b",
     "GET /v1/stats?path=&filter=col:op:value",
-    "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&format=",
+    "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=",
+    "GET /v1/drift?path=&ref=",
     "GET /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
+    "HEAD /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
+    "GET /v1/mart?path=&limit=",
     "POST /v1/query",
     "GET|POST /v1/workspaces",
     "GET|PUT|DELETE /v1/workspaces/{id}",
     "GET|POST /v1/workspaces/{id}/history",
     "GET /v1/workspaces/{id}/export",
+    "GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=csv|tsv|json|ndjson|parquet",
     "POST /v1/workspaces/import",
     "POST /v1/workspaces/{id}/runs",
     "GET /v1/workspaces/{id}/runs/{run_id}?offset=&limit=",
@@ -213,6 +321,12 @@ pub struct AppState {
     /// The diffs running, at most [`DIFFS_AT_ONCE`]: each holds a permit until its work ends,
     /// whether or not its client is still there.
     diffs: Arc<tokio::sync::Semaphore>,
+    /// The queries running, at most [`QUERIES_AT_ONCE`], held the same way.
+    queries: Arc<tokio::sync::Semaphore>,
+    /// The streamed answers being delivered, at most [`STREAMS_AT_ONCE`].
+    streams: Arc<tokio::sync::Semaphore>,
+    /// How long a streamed answer waits for its client, and may take in all.
+    streaming: StreamLimits,
 }
 
 /// Where a server sends its exports as OpenLineage runs: the endpoint `serve` was given.
@@ -318,7 +432,8 @@ impl AppState {
     /// SQL engine runs its query under a watchdog, the remote engine turns a deadline into its
     /// HTTP timeout — so what is missing is a server-side policy, not engine support.
     fn ctx(&self) -> RequestContext {
-        RequestContext::detached()
+        // Confined to --root: each file a directory read opens is checked as it is opened.
+        RequestContext::detached().with_root(self.root.as_deref().map(PathBuf::as_path))
     }
 
     /// The catalog this server resolves and browses caller-supplied paths through: a
@@ -410,13 +525,61 @@ fn admit_diff(diffs: &Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedS
     diffs.clone().try_acquire_owned().ok()
 }
 
+/// A place for one more query, waiting up to [`QUERY_WAIT`] for one; `None` when
+/// [`QUERIES_AT_ONCE`] are still running then. The permit is held by the work, not the request,
+/// so a client that gives up does not free its place before the work ends.
+async fn admit_query(
+    queries: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    admit_within(queries, QUERY_WAIT).await
+}
+
+/// [`admit_query`], waiting `wait`.
+async fn admit_within(
+    queries: &Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(wait, queries.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The answer to a query that found no place within [`QUERY_WAIT`]: 503, with `Retry-After`.
+fn too_many_queries() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, QUERY_RETRY_AFTER)],
+        Json(serde_json::json!({ "error": format!(
+            "this server is already running {QUERIES_AT_ONCE} queries, and none finished within \
+             {} s: try again shortly",
+            QUERY_WAIT.as_secs()
+        ) })),
+    )
+        .into_response()
+}
+
+/// The answer to a stream asked for while [`STREAMS_AT_ONCE`] are being delivered: 503, with
+/// `Retry-After`.
+fn too_many_streams() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, QUERY_RETRY_AFTER)],
+        Json(serde_json::json!({ "error": format!(
+            "this server is already delivering {STREAMS_AT_ONCE} streamed answers, some perhaps \
+             to clients that stopped reading: try again shortly, or ask without `stream`"
+        ) })),
+    )
+        .into_response()
+}
+
 /// The answer to a diff asked for while [`DIFFS_AT_ONCE`] are running.
 fn too_many_diffs() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({ "error": format!(
-            "this server is already running {DIFFS_AT_ONCE} diffs (one a client stopped waiting \
-             for still runs to its end): try again when one finishes"
+            "this server is already running {DIFFS_AT_ONCE} diffs and drifts (one a client \
+             stopped waiting for still runs to its end): try again when one finishes"
         ) })),
     )
         .into_response()
@@ -469,6 +632,58 @@ pub fn router_with_lineage(
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
 ) -> Router {
+    router_from(
+        engines,
+        default_scan,
+        token,
+        root,
+        loopback,
+        store,
+        write_dir,
+        lineage,
+        StreamLimits::default(),
+    )
+}
+
+/// `limits`, when its stall time is from [`STREAM_STALL_MIN`] to [`STREAM_STALL_MAX`] and its most
+/// time, if any, from a second to [`STREAM_MAX_TIME_MAX`]: the check [`serve`] makes before it binds
+/// anything, so a library caller cannot get past the bounds `--stream-stall` and
+/// `--stream-max-time` have.
+fn limits_within_bounds(limits: &StreamLimits) -> crate::error::Result<()> {
+    let stall = limits.stall;
+    if !(STREAM_STALL_MIN..=STREAM_STALL_MAX).contains(&stall) {
+        return Err(EngineError::Other(format!(
+            "a stream stall time of {stall:?} is outside {}..={} seconds",
+            STREAM_STALL_MIN.as_secs(),
+            STREAM_STALL_MAX.as_secs()
+        )));
+    }
+    if let Some(most) = limits.max_time {
+        let least = std::time::Duration::from_secs(1);
+        if !(least..=STREAM_MAX_TIME_MAX).contains(&most) {
+            return Err(EngineError::Other(format!(
+                "a stream's most time of {most:?} is outside 1..={} seconds",
+                STREAM_MAX_TIME_MAX.as_secs()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`router_with_lineage`], with `streaming` in place of [`StreamLimits::default`]: what [`serve`]
+/// builds.
+#[allow(clippy::too_many_arguments)]
+fn router_from(
+    engines: EngineRegistry,
+    default_scan: usize,
+    token: Option<String>,
+    root: Option<PathBuf>,
+    loopback: bool,
+    store: Arc<dyn WorkspaceStore>,
+    write_dir: Option<WriteDir>,
+    lineage: Option<Lineage>,
+    streaming: StreamLimits,
+) -> Router {
     let state = AppState {
         engines,
         default_scan,
@@ -484,6 +699,9 @@ pub fn router_with_lineage(
         #[cfg(not(feature = "openlineage"))]
         lineage: lineage.map(|never| match never {}),
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+        queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+        streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+        streaming,
     };
     routes(state)
 }
@@ -500,8 +718,10 @@ fn routes(state: AppState) -> Router {
         .route("/v1/rows", get(rows))
         .route("/v1/stats", get(stats))
         .route("/v1/diff", get(diff))
-        .route("/v1/export", get(export))
+        .route("/v1/drift", get(drift))
+        .route("/v1/export", get(export).head(export_head))
         .route("/v1/list", get(list))
+        .route("/v1/mart", get(mart))
         .route("/v1/query", post(query))
         // Workspaces (persistent Postman-style data plane).
         .route("/v1/workspaces", get(ws_list).post(ws_create))
@@ -515,6 +735,10 @@ fn routes(state: AppState) -> Router {
             get(ws_history).post(ws_history_append),
         )
         .route("/v1/workspaces/{id}/export", get(ws_export))
+        .route(
+            "/v1/workspaces/{id}/queries/{query_id}/export",
+            get(ws_query_export).head(ws_query_export_head),
+        )
         .route("/v1/workspaces/{id}/runs", post(ws_run))
         .route("/v1/workspaces/{id}/runs/{run_id}", get(ws_run_result))
         // Result sync: raw Parquet bytes of a cached result, up (PUT) and down (GET). This is
@@ -649,9 +873,11 @@ fn asset_response(path: &str, body: &[u8]) -> Response {
 
 /// Bind `addr` and serve until Ctrl-C. Owns its own multi-thread Tokio runtime so the
 /// synchronous [`crate::cli::run`] can call it directly. When `open_url` is set (`lakeleto open`),
-/// the browser is launched once the socket is bound.
-// Nine positional settings, each an independent operator choice the three callers spell out;
-// bundling them into a struct is a refactor of every caller for no new safety.
+/// the browser is launched once the socket is bound. `streaming` is how long a streamed answer waits
+/// for its client and may take in all ([`StreamLimits::default`] unless `--stream-stall` or
+/// `--stream-max-time` says otherwise), held to the bounds those flags have.
+// The stream settings travel together as `StreamLimits`; the rest are positional, each an
+// independent operator choice the callers spell out.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     addr: &str,
@@ -663,7 +889,9 @@ pub fn serve(
     store: Option<Arc<dyn WorkspaceStore>>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
+    streaming: StreamLimits,
 ) -> crate::error::Result<()> {
+    limits_within_bounds(&streaming)?;
     let loopback = is_loopback(addr);
     let root_note = root.as_ref().map(|r| r.display().to_string());
     // A server writes only where it can also read: a table it could not then open would be a
@@ -687,7 +915,7 @@ pub fn serve(
         None => Arc::new(crate::workspace::LocalStore::open()?),
     };
     let lineage_note = lineage.as_ref().map(lineage_url);
-    let app = router_with_lineage(
+    let app = router_from(
         engines,
         default_scan,
         token.clone(),
@@ -696,6 +924,7 @@ pub fn serve(
         store,
         write_dir,
         lineage,
+        streaming,
     );
     // A non-loopback bind with no token is an open API on the network — warn loudly.
     if token.is_none() && !is_loopback(addr) {
@@ -716,6 +945,20 @@ pub fn serve(
     }
     if let Some(to) = &lineage_note {
         eprintln!("lakeleto: each /v1/export is sent as an OpenLineage run to {to}");
+    }
+    if streaming.stall != STREAM_STALL {
+        eprintln!(
+            "lakeleto: a streamed query whose client reads none of it for {} s is cut \
+             (--stream-stall)",
+            streaming.stall.as_secs()
+        );
+    }
+    if let Some(most) = streaming.max_time {
+        eprintln!(
+            "lakeleto: a streamed query still being delivered after {} s is cut \
+             (--stream-max-time)",
+            most.as_secs()
+        );
     }
     // Precompute the URL to open (`lakeleto open`) or print (`lakeleto serve` + token), with the token
     // appended so the browser authenticates. Done before the async move so `token` isn't
@@ -887,6 +1130,9 @@ struct ProfileQuery {
     #[serde(flatten)]
     read: ReadAs,
     scan: Option<usize>,
+    /// `false` leaves out each column's distribution (protocol 1.4): what a remote `diff` asks
+    /// for, since it reads only counts and ranges. A string, as [`ReadAs`]'s fields are.
+    distributions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1165,14 +1411,20 @@ async fn engines(State(st): State<AppState>) -> Result<Json<EnginesResponse>, Ap
     }))
 }
 
-/// The endpoints this server answers: [`ENDPOINTS`], less `POST /v1/query` when it has no engine
-/// to run SQL on, which would answer every query with a 501, and less the [`WRITE_ENDPOINTS`]
-/// when it has no `--write-dir`, which would answer every write with a 403.
+/// Whether `endpoint` runs SQL, so a server with no SQL or database engine leaves it out.
+fn runs_sql(endpoint: &str) -> bool {
+    endpoint == "POST /v1/query" || endpoint.starts_with("GET /v1/workspaces/{id}/queries/")
+}
+
+/// The endpoints this server answers: [`ENDPOINTS`], less those that run SQL (`POST /v1/query`,
+/// a saved query's export) when it has no engine to run SQL on, which would answer each with a
+/// 501, and less the [`WRITE_ENDPOINTS`] when it has no `--write-dir`, which would answer every
+/// write with a 403.
 fn endpoints(engines: &EngineRegistry, writes: bool) -> Vec<&'static str> {
     ENDPOINTS
         .iter()
         .copied()
-        .filter(|endpoint| *endpoint != "POST /v1/query" || engines.can_query())
+        .filter(|endpoint| !runs_sql(endpoint) || engines.can_query())
         .filter(|endpoint| writes || !WRITE_ENDPOINTS.contains(endpoint))
         .collect()
 }
@@ -1219,6 +1471,7 @@ async fn info(
         blocking(move || Ok(crate::source::size_on_disk(&path))).await?
     };
     let format = source.format.to_string();
+    let catalog = source.is_catalog();
     let path = source.display();
     let engine = st.engine(Need::Read(&source))?;
     let engine_name = engine.name().to_string();
@@ -1226,7 +1479,12 @@ async fn info(
     let schema = blocking(move || engine.schema(&ctx, &source)).await?;
     Ok(Json(SourceInfo {
         path,
-        format: Some(format),
+        // A catalog's table is in the format its read reports (`ducklake`, `iceberg`).
+        format: Some(if catalog {
+            schema.format.clone()
+        } else {
+            format
+        }),
         engine: engine_name,
         size_bytes,
         row_count: schema.row_count,
@@ -1278,10 +1536,21 @@ async fn profile(
     // Only the upper bound is clamped — `scan=0` is the footer-statistics fast path (see
     // `LocalReaderEngine::profile`), so a lower clamp would silently disable it.
     let scan = q.scan.map(|n| n.min(QUERY_CAP)).unwrap_or(st.default_scan);
+    let with = crate::engine::ProfileOptions {
+        distributions: match q.distributions.as_deref() {
+            None | Some("" | "true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                return Err(ApiError(EngineError::Other(format!(
+                    "`distributions` is true or false, not `{other}`"
+                ))))
+            }
+        },
+    };
     let engine = st.engine(Need::Read(&source))?;
     let ctx = st.ctx();
     Ok(Json(
-        blocking(move || engine.profile(&ctx, &source, scan)).await?,
+        blocking(move || engine.profile_with(&ctx, &source, scan, with)).await?,
     ))
 }
 
@@ -1330,21 +1599,42 @@ async fn query(
         .clamp(1, QUERY_CAP);
     let ctx = st.ctx();
     let arrow = wants_arrow(&headers);
-    if body.stream {
-        // Only over Arrow IPC, and refused rather than silently buffered. The JSON body is an
-        // object with aggregate fields (`num_rows`, `capped`) that are not knowable until the end,
-        // so "streaming JSON" would have to be a different document — a wire change disguised as a
-        // flag. The IPC stream format, by contrast, *is* a schema message followed by batch
-        // messages: streaming it is what it was designed for.
-        if !arrow {
-            return Err(ApiError(EngineError::Other(format!(
-                "`stream: true` needs `Accept: {ARROW_STREAM_MIME}` — the JSON body reports \
-                 aggregate counts that do not exist until the last row is read"
-            ))));
+    // Only over Arrow IPC, and refused rather than silently buffered. The JSON body is an object
+    // with aggregate fields (`num_rows`, `capped`) that are not knowable until the end, so
+    // "streaming JSON" would have to be a different document — a wire change disguised as a flag.
+    // The IPC stream format, by contrast, *is* a schema message followed by batch messages:
+    // streaming it is what it was designed for. Refused before a place is taken.
+    if body.stream && !arrow {
+        return Err(ApiError(EngineError::Other(format!(
+            "`stream: true` needs `Accept: {ARROW_STREAM_MIME}` — the JSON body reports \
+             aggregate counts that do not exist until the last row is read"
+        ))));
+    }
+    // A stream's place in delivery is taken first, and at once or not at all: one refused for
+    // want of it takes no query's place, and waits for none. One that then waits for a query's
+    // place holds its delivery place while it waits: it is a stream on its way, and the 16 bound
+    // the streams a server has in hand, waiting or delivered.
+    let delivery = if body.stream {
+        match st.streams.clone().try_acquire_owned() {
+            Ok(delivery) => Some(delivery),
+            Err(_) => return Ok(too_many_streams()),
         }
-        return stream_query(engine, ctx, sql, named, cap).await;
+    } else {
+        None
+    };
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
+    if let Some(place) = delivery {
+        let delivery = Delivery {
+            place,
+            stall: st.streaming.stall,
+            max_time: st.streaming.max_time,
+        };
+        return stream_query(engine, ctx, sql, named, cap, permit, delivery).await;
     }
     let payload = blocking(move || {
+        let _permit = permit;
         let rb = engine.query_capped(&ctx, &sql, &named, cap)?;
         if arrow {
             // Same conservative rule the JSON body uses: a result that exactly fills the cap
@@ -1364,9 +1654,15 @@ async fn query(
 /// A [`std::io::Write`] that hands each chunk to axum's response body.
 ///
 /// The Arrow IPC writer is synchronous and the response body is asynchronous, so this is the
-/// join between them: the writer runs on a blocking thread and `blocking_send` applies the
-/// backpressure — a slow client simply makes the next write wait, and the query stops producing
-/// while it does.
+/// join between them: the writer runs on a blocking thread and each write waits for room in the
+/// body's channel, which applies the backpressure — a slow client simply makes the next write
+/// wait, and the query stops producing while it does.
+///
+/// **A write waits for room [`STREAM_STALL`] at most.** A client that stays connected and reads
+/// nothing makes it wait that long, and then fail with `TimedOut`: the stream is cut, as when the
+/// client hangs up, and its places come back. Each write hands the body [`STREAM_CHUNK`] at most
+/// (the IPC writer's `write_all` writes the rest next) and is timed on its own, so a client that
+/// keeps reading steadily, however slowly, is not cut.
 ///
 /// **A closed receiver is cancel-on-disconnect, and it arrives for free.** When the client hangs
 /// up, axum drops the body, the channel closes, this returns `BrokenPipe`, the IPC writer fails,
@@ -1374,19 +1670,65 @@ async fn query(
 /// physical plan. The gap document lists cancel-on-disconnect as blocked on the streaming seam,
 /// and this is why: nothing could notice a hangup while the whole response was built before the
 /// first byte.
-struct BodyWriter(tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>);
+struct BodyWriter {
+    tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    /// The server's runtime, whose timer the wait for room runs on.
+    runtime: tokio::runtime::Handle,
+    stall: std::time::Duration,
+    /// When the stream has had its most time, and how much that was ([`StreamLimits::max_time`]):
+    /// a write waits no later than this, and none starts after it.
+    deadline: Option<(std::time::Instant, std::time::Duration)>,
+}
+
+impl BodyWriter {
+    /// The error a stream past its most time ends in.
+    fn over_time(most: std::time::Duration) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "this result took longer than {most:?} to deliver, the most a stream may take, \
+                 so it was cut"
+            ),
+        )
+    }
+}
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .blocking_send(Ok(axum::body::Bytes::copy_from_slice(buf)))
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "the client stopped reading this result",
-                )
-            })?;
-        Ok(buf.len())
+        // The wait for room: the stall time, or what is left of the most time if that is no more,
+        // and then a wait that runs out is the most time's, not a stall.
+        let (wait, by_deadline) = match self.deadline {
+            Some((at, most)) => {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(BodyWriter::over_time(most));
+                }
+                (left.min(self.stall), left <= self.stall)
+            }
+            None => (self.stall, false),
+        };
+        let n = buf.len().min(STREAM_CHUNK);
+        let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+        match self
+            .runtime
+            .block_on(tokio::time::timeout(wait, self.tx.send(chunk)))
+        {
+            Ok(Ok(())) => Ok(n),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the client stopped reading this result",
+            )),
+            Err(_) => match self.deadline {
+                Some((_, most)) if by_deadline => Err(BodyWriter::over_time(most)),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "the client read none of this result for {:?}, so it was cut",
+                        self.stall
+                    ),
+                )),
+            },
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1394,14 +1736,54 @@ impl std::io::Write for BodyWriter {
     }
 }
 
+/// A streamed answer's place among [`STREAMS_AT_ONCE`], how long it waits for its client
+/// ([`STREAM_STALL`]), and how long it may take in all ([`StreamLimits::max_time`]).
+struct Delivery {
+    place: tokio::sync::OwnedSemaphorePermit,
+    stall: std::time::Duration,
+    max_time: Option<std::time::Duration>,
+}
+
+/// How a streamed answer's writer ended, for its body to tell an answer sent whole from one that
+/// stopped early.
+#[derive(Default)]
+struct Ending {
+    /// Its last batch and its end-of-stream marker were sent.
+    whole: std::sync::atomic::AtomicBool,
+    /// Why it stopped early, when it did.
+    why: std::sync::Mutex<Option<String>>,
+}
+
+impl Ending {
+    fn stopped(&self, why: impl std::fmt::Display) {
+        *self.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
+    }
+
+    /// What the body ends in once the writer is gone: nothing more for an answer sent whole, and
+    /// otherwise an error.
+    fn end(&self) -> Option<std::io::Error> {
+        if self.whole.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let why = self
+            .why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| "the result stopped before its last batch".to_string());
+        Some(std::io::Error::other(why))
+    }
+}
+
 /// `POST /v1/query` with `stream: true` — an Arrow IPC body written as the engine produces it.
 ///
 /// The plan is opened **before** the response is built, on a blocking thread, so a syntax error or
 /// a missing column is still a 4xx with a message. Only once that succeeds does a body exist, and
-/// from then on a failure can only end the stream early: the status line is already sent. An Arrow
-/// reader sees a stream with no end-of-stream marker and reports it as truncated, which is the
-/// honest signal available at that point — and the reason planning happens first is to make it the
-/// rare one.
+/// from then on a failure can only end the stream early: the status line is already sent. The body
+/// then ends in an error, so the response is cut off rather than finished, and an Arrow reader also
+/// sees a stream with no end-of-stream marker and reports it as truncated. That is the honest
+/// signal available at that point — and the reason planning happens first is to make it the rare
+/// one.
 ///
 /// Not gated on `sql`: the engine behind this is whichever one the handler picked, and a backend
 /// that cannot produce incrementally takes the trait's buffered default — the response still
@@ -1412,50 +1794,94 @@ async fn stream_query(
     sql: String,
     named: Vec<NamedSource>,
     cap: usize,
+    // A query's place, held while the plan opens: its first batch is computed then, which is
+    // where a sort or an aggregate does its work.
+    permit: tokio::sync::OwnedSemaphorePermit,
+    // A place among [`STREAMS_AT_ONCE`], held until the last batch is written, the client is
+    // gone, or it reads nothing for the stall time.
+    delivery: Delivery,
 ) -> Result<Response, ApiError> {
+    // The opening holds the query's place, and frees it when it ends, on the blocking pool: a
+    // client that hangs up while it runs drops this future, not that work. An engine that
+    // answers whole has the answer in memory until it is delivered, so its stream keeps the place
+    // until then, as any query that holds its answer does.
+    let incremental = engine.streams_incrementally();
     let opened = blocking(move || {
         let stream = engine.query_stream(&ctx, &sql, &named, Some(cap))?;
-        Ok((stream.schema().clone(), stream))
+        let held = if incremental {
+            drop(permit);
+            None
+        } else {
+            Some(permit)
+        };
+        Ok((stream.schema().clone(), stream, delivery, held))
     })
     .await?;
-    let (schema, stream) = opened;
+    let (schema, stream, delivery, held) = opened;
 
     // Two chunks in flight: enough that the writer is not woken per batch, small enough that a
     // client that stops reading stops the query rather than buying it a buffer to fill.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(2);
+    let ending = Arc::new(Ending::default());
+    let ended = ending.clone();
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let mut writer =
-            match arrow_ipc::writer::StreamWriter::try_new(BodyWriter(tx.clone()), schema.as_ref())
-            {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-                    return;
-                }
-            };
+        let Delivery {
+            place: _place,
+            stall,
+            max_time,
+        } = delivery;
+        let _held = held;
+        // The most time runs from here, the stream's first write: the time it takes to plan and
+        // open is the query's, and the four query places bound that.
+        let deadline = max_time.map(|most| (std::time::Instant::now() + most, most));
+        // Nothing here waits on the client but a write, and a write waits the stall time at most:
+        // a stream that stops for any reason says why in `ended` and returns, which closes the
+        // channel and gives its places back.
+        let body = BodyWriter {
+            tx,
+            runtime,
+            stall,
+            deadline,
+        };
+        let mut writer = match arrow_ipc::writer::StreamWriter::try_new(body, schema.as_ref()) {
+            Ok(w) => w,
+            Err(e) => return ended.stopped(e),
+        };
         for batch in stream {
+            // A stream past its most time stops between batches, too: an engine slow to produce
+            // them holds the place as long as a client slow to read them.
+            if let Some((at, most)) = deadline {
+                if std::time::Instant::now() >= at {
+                    return ended.stopped(BodyWriter::over_time(most));
+                }
+            }
             let outcome = batch
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|b| {
-                    writer
-                        .write(&b)
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                });
+                .map_err(|e| e.to_string())
+                .and_then(|b| writer.write(&b).map_err(|e| e.to_string()));
             if let Err(e) = outcome {
-                // Ending the stream is all that is left — the status is long sent. A send failure
-                // here means the client is already gone, which is the same outcome by another road.
-                let _ = tx.blocking_send(Err(e));
-                return;
+                return ended.stopped(e);
             }
         }
         // The end-of-stream marker. Its absence is exactly how a reader tells a complete result
         // from an abandoned one, so it must not be skipped on the happy path.
-        if let Err(e) = writer.finish() {
-            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+        match writer.finish() {
+            Ok(()) => ended.whole.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => ended.stopped(e),
         }
     });
 
-    let body = axum::body::Body::from_stream(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    // What was sent, then, once the writer is gone, an error unless it sent the answer whole: a
+    // response that stopped early is cut off, never finished, so it cannot pass for the whole one.
+    let mut ending = Some(ending);
+    let body =
+        axum::body::Body::from_stream(futures::stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(chunk)) => std::task::Poll::Ready(Some(Ok(chunk))),
+            std::task::Poll::Ready(None) => {
+                std::task::Poll::Ready(ending.take().and_then(|e| e.end()).map(Err))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }));
     Response::builder()
         .header(header::CONTENT_TYPE, ARROW_STREAM_MIME)
         .header(H_ROW_CAP, hv_usize(cap))
@@ -1546,6 +1972,8 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     let mut fast = false;
     let mut scan = None;
     let mut sample = None;
+    let mut distributions = false;
+    let mut threshold = None;
     let mut read = ReadAs::default();
     for (name, value) in decode_pairs(&q.unwrap_or_default())? {
         let number = |value: &str| {
@@ -1575,6 +2003,25 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
                 n => scan = Some(n.min(QUERY_CAP)),
             },
             "sample" => sample = Some(number(&value)?.min(DIFF_SAMPLE_CAP)),
+            "distributions" => {
+                distributions = match value.as_str() {
+                    "" | "true" | "1" => true,
+                    "false" | "0" => false,
+                    other => {
+                        return Err(bad(format!(
+                            "`distributions` is true or false, not `{other}`"
+                        )))
+                    }
+                }
+            }
+            "shift_threshold" => match value.parse::<f64>() {
+                Ok(t) if t > 0.0 && t <= 1.0 => threshold = Some(t),
+                _ => {
+                    return Err(bad(format!(
+                        "`shift_threshold` is above 0 and at most 1, not `{value}`"
+                    )))
+                }
+            },
             "format" => read.format = Some(value),
             "json_path" => read.json_path = Some(value),
             "flatten" => read.flatten = Some(value),
@@ -1587,6 +2034,17 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     if fast && scan.is_some() {
         return Err(bad(
             "`fast` and `scan` ask for different statistics: give one".to_string(),
+        ));
+    }
+    if fast && distributions {
+        return Err(bad(
+            "`distributions` reads every value it compares, and `fast` reads none: give one"
+                .to_string(),
+        ));
+    }
+    if threshold.is_some() && !distributions {
+        return Err(bad(
+            "`shift_threshold` is for `distributions`: give both, or neither".to_string(),
         ));
     }
     if sample.is_some() && key.is_empty() {
@@ -1613,6 +2071,7 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
         },
         key,
         sample_rows: sample.unwrap_or(crate::diff::SAMPLE_ROWS),
+        distributions: distributions.then(|| threshold.unwrap_or(crate::shift::DEFAULT_THRESHOLD)),
     };
     let Some(permit) = admit_diff(&st.diffs) else {
         return Ok(too_many_diffs());
@@ -1634,6 +2093,60 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     Ok(Json(report).into_response())
 }
 
+/// `GET /v1/drift`: the schema variants across a directory of Parquet files, as `lakeleto drift
+/// -o json` prints them (the same [`crate::drift::DriftReport`], `format_version: 1`), read from
+/// their footers with no row read.
+///
+/// - `path`: the directory. It is confined to `--root` as any read is, each of its files included.
+/// - `ref`: the file the others are compared with, by its path below the directory; without it,
+///   the variant the most files hold. It is matched against the directory's own files, so it
+///   opens nothing they do not.
+///
+/// An object-store prefix is refused, as `lakeleto drift` refuses one, and so is a read through a
+/// remote engine. A drift takes one of the [`DIFFS_AT_ONCE`] places a diff takes, before its
+/// directory is listed; another is refused with 429.
+async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
+    let mut path = None;
+    let mut reference = None;
+    for (name, value) in decode_pairs(&q.unwrap_or_default())? {
+        match name.as_str() {
+            "path" => path = Some(value),
+            "ref" => reference = Some(value),
+            _ => {}
+        }
+    }
+    let Some(path) = path else {
+        return Err(ApiError(EngineError::Other(
+            "a drift needs `path`, a directory of Parquet files".to_string(),
+        )));
+    };
+    confine_entry(&st.root, &path)?;
+    if crate::source::is_object_uri(&path) {
+        return Err(ApiError(crate::drift::remote_refused(&path)));
+    }
+    // Taken before the directory is resolved: resolving and confining it list and canonicalize
+    // every file, work a place bounds and the async workers never do.
+    let Some(permit) = admit_diff(&st.diffs) else {
+        return Ok(too_many_diffs());
+    };
+    let report = blocking(move || {
+        // Held by the work, not the request: a client that gives up does not free its place.
+        let _permit = permit;
+        let source = st.resolve(&path, &ReadAs::default()).map_err(|e| e.0)?;
+        confine_members(&st.root, &source).map_err(|e| e.0)?;
+        if st.engine(Need::Read(&source)).map_err(|e| e.0)?.name() == "remote" {
+            return Err(EngineError::UnsupportedOperation {
+                engine: "remote".to_string(),
+                op: "read a dataset's drift".to_string(),
+                hint: "run `lakeleto drift` where the files are".to_string(),
+            });
+        }
+        crate::drift::drift_at_most(&st.ctx(), &source, reference.as_deref(), DRIFT_FILES_CAP)
+    })
+    .await?;
+    Ok(Json(report).into_response())
+}
+
 /// `GET /v1/export` — the current view (same sort/filter) as a downloadable CSV/JSON/Parquet.
 async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     let mut params = parse_scan_params(&q.unwrap_or_default())?;
@@ -1644,6 +2157,10 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     confine_entry(&st.root, &params.path)?;
     let source = st.resolve(&params.path, &params.read)?;
     confine_members(&st.root, &source)?;
+    // Before the lineage run starts: an export refused for want of a place read nothing.
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     // A run from here on: an export refused before its source resolved read nothing.
     #[cfg(feature = "openlineage")]
     let lineage = st.lineage.clone().map(|sender| {
@@ -1655,52 +2172,15 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     let ctx = st.ctx();
 
     let exported = blocking(move || {
+        let _permit = permit;
         let engine = registry.resolve(Need::Scan(&source, &spec))?;
+        // Before the rows, as a `HEAD` tells them. A promotion landing in between makes a
+        // validator that names these rows' version under a later generation, which the next
+        // `HEAD` differs from: a client reads once more, and never keeps rows it should not.
+        let labels = export_labels(&source);
         let rb = engine.scan(&ctx, &source, &spec)?.batch;
-        // A table Lakeleto wrote says where it came from, and the export passes that on. Only a
-        // single local Parquet file can carry it; anything else, or a footer that will not read,
-        // simply sends no header — provenance is information, never a reason to fail an export.
-        let provenance = (source.format == crate::source::Format::Parquet && source.path.is_file())
-            .then(|| {
-                crate::table_out::read_provenance(&source.path)
-                    .ok()
-                    .flatten()
-            })
-            .flatten()
-            .and_then(|p| p.header_value());
-        let out: (Vec<u8>, &'static str, &'static str) = match fmt.as_str() {
-            "parquet" => (
-                crate::render::to_parquet(&rb)?,
-                "application/vnd.apache.parquet",
-                "parquet",
-            ),
-            "json" => (
-                crate::render::rows(&rb, crate::render::Output::Json)?.into_bytes(),
-                "application/json",
-                "json",
-            ),
-            // Newline-delimited JSON: the shape every log/ETL pipeline already consumes, and the
-            // one JSON form that stays streamable when this handler eventually stops buffering.
-            "ndjson" | "jsonl" => (
-                crate::render::rows(&rb, crate::render::Output::Ndjson)?.into_bytes(),
-                "application/x-ndjson",
-                "ndjson",
-            ),
-            "tsv" => (
-                crate::render::rows(&rb, crate::render::Output::Tsv)?.into_bytes(),
-                "text/tab-separated-values",
-                "tsv",
-            ),
-            _ => (
-                crate::render::rows(&rb, crate::render::Output::Csv)?.into_bytes(),
-                "text/csv",
-                "csv",
-            ),
-        };
-        // Bound the response in bytes (not just rows): a wide view can exceed a sane budget
-        // well under EXPORT_CAP rows. Reject past the cap rather than ship a multi-GB body.
-        export_cap_check(out.0.len(), MAX_EXPORT_BYTES)?;
-        Ok::<_, EngineError>((out.0, out.1, out.2, provenance))
+        let out = export_body(&rb, &fmt)?;
+        Ok::<_, EngineError>((out.0, out.1, out.2, labels))
     })
     .await;
     #[cfg(feature = "openlineage")]
@@ -1711,8 +2191,136 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
             exported: exported.is_ok(),
         });
     }
-    let (body, mime, ext, provenance) = exported?;
+    let (body, mime, ext, labels) = exported?;
+    Ok(export_response(mime, ext, labels, body.into()))
+}
 
+/// `HEAD /v1/export` — what the `GET` with the same query answers with, short of its rows: the
+/// same refusals (a bad query, a path out of `--root`, a version not promoted, nothing to
+/// resolve, a local table not there, no engine that scans it) and, when it would answer, the
+/// same headers, a mart version's [`ETag`](export_etag) among them. It reads no row, takes no
+/// query place and starts no lineage run: a dashboard asks one before each refresh to learn
+/// whether the data moved, and reads the export only when it did. Answered by axum alone, a
+/// `HEAD` ran the whole export and threw the body away.
+///
+/// What only reading finds, it does not: an export the `GET` would refuse as too large, a
+/// filter on a column the table lacks, an object missing from a store. Its `HEAD` answers, and
+/// the `GET` refuses.
+async fn export_head(
+    State(st): State<AppState>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let mut params = parse_scan_params(&q.unwrap_or_default())?;
+    let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
+    params.spec.offset = 0;
+    params.spec.limit = EXPORT_CAP;
+    confine_entry(&st.root, &params.path)?;
+    let source = st.resolve(&params.path, &params.read)?;
+    confine_members(&st.root, &source)?;
+    let spec = params.spec;
+    let registry = st.engines.clone();
+    let labels = blocking(move || {
+        // The engine the `GET` would scan with: a source none here scans is refused here too.
+        registry.resolve(Need::Scan(&source, &spec))?;
+        // A table on this machine's disk that is not there is a 404, as the `GET`'s read finds;
+        // one look, no read. What is not a path here is not looked for: an object in a store, a
+        // catalog's table, a database's, or a path left for a peer to resolve. The `GET` alone
+        // finds those missing.
+        let on_disk = !source.is_remote()
+            && !source.is_catalog()
+            && !source.is_unresolved()
+            && source.format != crate::source::Format::Database;
+        if on_disk {
+            std::fs::metadata(&source.path)?;
+        }
+        Ok::<_, EngineError>(export_labels(&source))
+    })
+    .await?;
+    let (mime, ext) = export_kind(&fmt);
+    // No body, and a length it does not claim: an empty body of known size would be sent as
+    // `content-length: 0`, which says the `GET`'s body is empty. One of unknown size sends none.
+    let unsized_body = axum::body::Body::from_stream(futures::stream::empty::<
+        Result<bytes::Bytes, std::convert::Infallible>,
+    >());
+    Ok(export_response(mime, ext, labels, unsized_body))
+}
+
+/// What an export says about its table beside the rows. Each is information, never a reason to
+/// refuse one: what cannot be read is not sent.
+struct ExportLabels {
+    /// [`crate::protocol::PROVENANCE_HEADER`]: where a table Lakeleto wrote came from.
+    provenance: Option<String>,
+    /// [`crate::protocol::MART_HEADER`]: which mart version it is, and whether it was withdrawn.
+    mart: Option<String>,
+    /// `ETag`, for a mart's version only: [`export_etag`].
+    etag: Option<String>,
+}
+
+/// The [`ExportLabels`] of an export of `source`, after its read was let through (confined, and
+/// no unpromoted version), so that no label tells of a file the read would not have reached.
+fn export_labels(source: &Source) -> ExportLabels {
+    // A table Lakeleto wrote says where it came from, and the export passes that on. Only a
+    // single local Parquet file can carry it; anything else, or a footer that will not read,
+    // simply sends no header.
+    let provenance = (source.format == crate::source::Format::Parquet && source.path.is_file())
+        .then(|| {
+            crate::table_out::read_provenance(&source.path)
+                .ok()
+                .flatten()
+        })
+        .flatten()
+        .and_then(|p| p.header_value());
+    // A mart's version says which it is, for a dashboard reading `@latest`. The read was let
+    // through, and a server reads no unpromoted version, so no promotion record need be read to
+    // say where it stands.
+    let served = crate::mart::served_version(&source.path);
+    let etag = served
+        .as_ref()
+        .and_then(|(version, state)| export_etag(&source.path, version, *state));
+    let mart =
+        served.map(|(version, state)| format!("version=\"{version}\", state=\"{}\"", state.name()));
+    ExportLabels {
+        provenance,
+        mart,
+        etag,
+    }
+}
+
+/// The validator of an export of the mart version at `path`: weak, since a later Lakeleto may
+/// encode the same rows in other bytes, and made of what the export depends on —
+///
+/// - the version, its state, and the file's length and modification time, so a version file put
+///   back by hand is told apart;
+/// - the mart's [generation](crate::mart::Mart::generation), so `<mart>@latest` falling back
+///   to a version it named before never repeats a validator it gave then. A dashboard keeps the
+///   validator it saw before it read the rows; without this, one that read a version promoted and
+///   withdrawn between two of its refreshes would be told nothing had moved, and keep it.
+///
+/// `None` when any part cannot be read: no validator, so a client reads again.
+fn export_etag(path: &Path, version: &str, state: crate::mart::State) -> Option<String> {
+    let (promoted, withdrawn) = crate::mart::Mart::at(path.parent()?)?.generation().ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!(
+        "W/\"{version}.{}.r{promoted}.w{withdrawn}.{:x}.{modified:x}\"",
+        state.name(),
+        meta.len()
+    ))
+}
+
+/// An export's answer: `body` (empty for a `HEAD`) as `mime`, named `lakeleto-export.<ext>`,
+/// with its [`ExportLabels`].
+fn export_response(
+    mime: &str,
+    ext: &str,
+    labels: ExportLabels,
+    body: axum::body::Body,
+) -> Response {
     let headers = [
         (header::CONTENT_TYPE, mime.to_string()),
         (
@@ -1721,13 +2329,288 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
         ),
     ];
     let mut response = (headers, body).into_response();
-    if let Some(value) = provenance.and_then(|v| HeaderValue::from_str(&v).ok()) {
-        response.headers_mut().insert(
-            HeaderName::from_static(crate::protocol::PROVENANCE_HEADER),
-            value,
-        );
+    let mut put = |name: HeaderName, value: Option<String>| {
+        if let Some(value) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            response.headers_mut().insert(name, value);
+        }
+    };
+    put(
+        HeaderName::from_static(crate::protocol::PROVENANCE_HEADER),
+        labels.provenance,
+    );
+    put(
+        HeaderName::from_static(crate::protocol::MART_HEADER),
+        labels.mart,
+    );
+    put(header::ETAG, labels.etag);
+    response
+}
+
+/// The media type and file extension of an export in `fmt`, as [`export_body`] writes it.
+fn export_kind(fmt: &str) -> (&'static str, &'static str) {
+    match fmt {
+        "parquet" => ("application/vnd.apache.parquet", "parquet"),
+        "json" => ("application/json", "json"),
+        "ndjson" | "jsonl" => ("application/x-ndjson", "ndjson"),
+        "tsv" => ("text/tab-separated-values", "tsv"),
+        _ => ("text/csv", "csv"),
     }
-    Ok(response)
+}
+
+/// An export's body in `fmt` — `parquet`, `json`, `ndjson` (or `jsonl`), `tsv`, and `csv` for
+/// anything else — with its media type and file extension. Bounded in bytes as well as rows: a
+/// wide result can pass any sane budget well under [`EXPORT_CAP`] rows, and is refused past
+/// [`MAX_EXPORT_BYTES`] rather than sent as a multi-GB body.
+fn export_body(
+    rb: &RowBatch,
+    fmt: &str,
+) -> Result<(Vec<u8>, &'static str, &'static str), EngineError> {
+    use crate::render::Output;
+    let (mime, ext) = export_kind(fmt);
+    let bytes = match ext {
+        "parquet" => crate::render::to_parquet(rb)?,
+        "json" => crate::render::rows(rb, Output::Json)?.into_bytes(),
+        // Newline-delimited JSON: the shape every log/ETL pipeline already consumes, and the
+        // one JSON form that stays streamable when this handler eventually stops buffering.
+        "ndjson" => crate::render::rows(rb, Output::Ndjson)?.into_bytes(),
+        "tsv" => crate::render::rows(rb, Output::Tsv)?.into_bytes(),
+        _ => crate::render::rows(rb, Output::Csv)?.into_bytes(),
+    };
+    export_cap_check(bytes.len(), MAX_EXPORT_BYTES)?;
+    Ok((bytes, mime, ext))
+}
+
+/// The formats an export writes, by the names `fmt=` takes.
+const EXPORT_FORMATS: &[&str] = &["csv", "tsv", "json", "ndjson", "jsonl", "parquet"];
+
+/// `GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=` — a saved query's result, run now, as
+/// a download in the formats `/v1/export` writes. This is the URL a dashboard reads a saved query
+/// at: each request runs the query again, so the dashboard is live, and the query's SQL never
+/// appears in a URL or an access log; editing the saved query changes what the URL answers.
+///
+/// The query runs as its author ran it: over its connection's table as `t`, read with the
+/// query's flattening and records path and the connection's format, with the workspace's
+/// `{{variables}}` put into its SQL and the connection's path. A key no variable sets is a 400
+/// naming it, never a query sent with `{{key}}` in it. The SQL goes through the engine's read-only
+/// guard, as `POST /v1/query`'s does, and the source through the same `--root` confinement as
+/// every read. The result is whole or refused: past [`EXPORT_CAP`] rows it is a 413, never the
+/// first rows, since a dashboard showing part of an answer would not say so; and never from the
+/// remote engine, whose peer caps rows without saying.
+async fn ws_query_export(
+    State(st): State<AppState>,
+    UrlPath((id, query_id)): UrlPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let fmt = query_export_fmt(q)?;
+    let SavedQueryRun {
+        name,
+        sql,
+        path,
+        read,
+    } = saved_query_run(&st, &id, &query_id).await?;
+    let file_stem = export_stem(&name);
+
+    confine_entry(&st.root, &path)?;
+    let source = st.resolve(&path, &read)?;
+    confine_members(&st.root, &source)?;
+    let named = vec![NamedSource {
+        name: "t".to_string(),
+        source,
+    }];
+    let engine = st.engine(Need::Query(&named))?;
+    if !proves_whole(engine.as_ref()) {
+        return Err(ApiError(EngineError::UnsupportedOperation {
+            engine: engine.name().to_string(),
+            op: "export a saved query's result".to_string(),
+            hint: "this engine's peer caps the rows it returns without saying so, so the export \
+                   could be the first rows of the answer — read the query on that server instead"
+                .to_string(),
+        }));
+    }
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
+    let ctx = st.ctx();
+    let (body, mime, ext) = blocking(move || {
+        let _permit = permit;
+        let rb = engine.query_capped(&ctx, &sql, &named, EXPORT_CAP + 1)?;
+        if rb.num_rows() > EXPORT_CAP {
+            return Err(EngineError::TooLarge(format!(
+                "the saved query's result has more than {EXPORT_CAP} rows, the most an export \
+                 holds — aggregate or filter it in the query"
+            )));
+        }
+        export_body(&rb, &fmt)
+    })
+    .await?;
+    let headers = [
+        (header::CONTENT_TYPE, mime.to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_stem}.{ext}\""),
+        ),
+        // Run anew on each request: a cache in between would serve an earlier answer.
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    Ok((headers, body).into_response())
+}
+
+/// `HEAD` of a saved query's export: its headers, without running it. A dashboard asks this
+/// before each refresh to learn whether the data moved; the answer carries no `ETag` or
+/// `Last-Modified`, which says it cannot tell, so the dashboard reads the export — once — rather
+/// than have this run the query only to send no body. Everything short of running it is checked
+/// as a `GET` checks it — the saved query, its connection, its variables, its SQL — so a `HEAD`
+/// does not answer 200 for an export the `GET` would refuse with a 400.
+async fn ws_query_export_head(
+    State(st): State<AppState>,
+    UrlPath((id, query_id)): UrlPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let fmt = query_export_fmt(q)?;
+    saved_query_run(&st, &id, &query_id).await?;
+    let (mime, _) = export_kind(&fmt);
+    let headers = [
+        (header::CONTENT_TYPE, mime.to_string()),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    Ok(headers.into_response())
+}
+
+/// The `fmt` a saved query's export was asked for (`csv` when none was), refusing any other
+/// parameter: the saved query decides what is read and how.
+fn query_export_fmt(q: Option<String>) -> Result<String, ApiError> {
+    let bad = |why: String| ApiError(EngineError::Other(why));
+    let mut fmt = "csv".to_string();
+    for (key, value) in decode_pairs(&q.unwrap_or_default())? {
+        match key.as_str() {
+            "fmt" if EXPORT_FORMATS.contains(&value.as_str()) => fmt = value,
+            "fmt" => {
+                return Err(bad(format!(
+                    "`fmt={value}` is not a format an export writes — one of {}",
+                    EXPORT_FORMATS.join(", ")
+                )))
+            }
+            // The loopback form of the credential, which the auth layer has already read.
+            "token" => {}
+            other => {
+                return Err(bad(format!(
+                    "`{other}` is not a parameter of a saved query's export, which takes only \
+                     `fmt`: the saved query decides what is read and how"
+                )))
+            }
+        }
+    }
+    Ok(fmt)
+}
+
+/// Workspace `id` and its saved query `query_id`; a 404 naming whichever is missing.
+async fn saved_query(
+    st: &AppState,
+    id: &str,
+    query_id: &str,
+) -> Result<(crate::workspace::Workspace, crate::workspace::SavedQuery), ApiError> {
+    let store = st.store.clone();
+    let ws_id = id.to_string();
+    let ws = blocking(move || store.get(&ws_id)).await?;
+    let query = ws
+        .saved_queries
+        .iter()
+        .find(|s| s.id == query_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no saved query `{query_id}` in workspace `{id}`"),
+            )))
+        })?;
+    Ok((ws, query))
+}
+
+/// What a saved query's export runs: the query's name, its SQL and its connection's path with
+/// the workspace's variables put in, and how the table is read.
+struct SavedQueryRun {
+    name: String,
+    sql: String,
+    path: String,
+    read: ReadAs,
+}
+
+/// Saved query `query_id` of workspace `id`, made ready to run as its author ran it: a 404 for a
+/// workspace or query that is not there; a 400 for a query with no connection, a connection the
+/// workspace no longer has, a `{{variable}}` none sets, or no SQL. Runs nothing.
+async fn saved_query_run(
+    st: &AppState,
+    id: &str,
+    query_id: &str,
+) -> Result<SavedQueryRun, ApiError> {
+    let bad = |why: String| ApiError(EngineError::Other(why));
+    let (ws, query) = saved_query(st, id, query_id).await?;
+    let connection = match &query.connection_id {
+        None => {
+            return Err(bad(format!(
+                "the saved query `{}` names no connection, so nothing says which table it reads \
+                 — save its source as a connection, open the source from it, and save the query \
+                 again from that tab",
+                query.name
+            )))
+        }
+        Some(cid) => ws
+            .connections
+            .iter()
+            .find(|c| &c.id == cid)
+            .ok_or_else(|| {
+                bad(format!(
+                "the saved query `{}` reads connection `{cid}`, which workspace `{id}` no longer \
+                 has",
+                query.name
+            ))
+            })?,
+    };
+    let unset = |keys: Vec<String>| {
+        bad(format!(
+            "the saved query `{}` uses {}, which no variable of workspace `{id}` sets",
+            query.name,
+            keys.iter()
+                .map(|k| format!("`{{{{{k}}}}}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    let vars = &ws.variables;
+    let sql = crate::workspace::resolve_vars(&query.sql, vars).map_err(unset)?;
+    let path = crate::workspace::resolve_vars(&connection.path, vars).map_err(unset)?;
+    if sql.trim().is_empty() {
+        return Err(bad(format!("the saved query `{}` has no SQL", query.name)));
+    }
+    Ok(SavedQueryRun {
+        name: query.name.clone(),
+        sql,
+        path,
+        read: ReadAs {
+            format: connection.format.clone(),
+            json_path: query.json_path.clone(),
+            flatten: query.flatten.clone(),
+        },
+    })
+}
+
+/// A download's file name for a saved query: its name with every run of characters other than
+/// letters, digits, `-` and `_` made one `-`, or `lakeleto-query` when nothing is left.
+fn export_stem(name: &str) -> String {
+    let mut stem = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            stem.push(c);
+        } else if !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    let stem = stem.trim_matches('-');
+    if stem.is_empty() {
+        "lakeleto-query".to_string()
+    } else {
+        stem.chars().take(80).collect()
+    }
 }
 
 /// Send an export as an OpenLineage run, on [`ExportLineage`]'s thread, off the response path:
@@ -1827,6 +2710,45 @@ async fn list(
         .await
         .map_err(|e| ApiError(EngineError::Other(format!("worker task failed: {e}"))))?
         .map_err(ApiError)?;
+    Ok(Json(listing))
+}
+
+/// How many of a mart's versions `GET /v1/mart` lists unless asked for more: the newest hundred.
+const MART_VERSIONS_DEFAULT: usize = 100;
+
+#[derive(Deserialize)]
+struct MartQuery {
+    path: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `GET /v1/mart?path=<a mart's directory>&limit=` — the mart's versions, newest first, each with
+/// where it stands and the record that promoted it, and what `@latest` resolves to; the newest
+/// `limit` (100 unless given, [`crate::mart::LISTED_AT_MOST`] at most), with how many there are in
+/// all. Under `--root` the mart is confined as any path is, symlinks resolved. It reads the mart's
+/// records and markers and its versions' sizes, never a row, so it takes no query's place.
+async fn mart(
+    State(st): State<AppState>,
+    Query(q): Query<MartQuery>,
+) -> Result<Json<crate::mart::Listing>, ApiError> {
+    confine_entry(&st.root, &q.path)?;
+    let limit = q.limit.unwrap_or(MART_VERSIONS_DEFAULT);
+    let dir = PathBuf::from(&q.path);
+    let listing = blocking(move || match crate::mart::Mart::at(&dir) {
+        Some(mart) => mart.listing(limit),
+        None if !dir.exists() => Err(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", dir.display()),
+        ))),
+        None => Err(EngineError::Other(format!(
+            "{} is not a mart: it has no `{}` marker, which `lakeleto create-table <mart> \
+             --version` writes",
+            dir.display(),
+            crate::mart::MARKER
+        ))),
+    })
+    .await?;
     Ok(Json(listing))
 }
 
@@ -1960,7 +2882,7 @@ async fn ws_run(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
     Json(req): Json<RunRequest>,
-) -> Result<Json<RunResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     // Confine + resolve the source up front (same gate as the read handlers).
     confine_entry(&st.root, &req.path)?;
     let source = st.resolve(&req.path, &req.read)?;
@@ -1988,7 +2910,16 @@ async fn ws_run(
     let flatten = source.flatten.map(|f| f.as_param());
     let json_path = source.json_path.clone();
 
+    // An unknown workspace is a 404 before a place is taken, as well as before any engine work.
+    {
+        let (store, id) = (store.clone(), id.clone());
+        blocking(move || store.get(&id)).await?;
+    }
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     let resp = blocking(move || {
+        let _permit = permit;
         // 404 a bad workspace id BEFORE any engine work — a run against a workspace that
         // doesn't exist must not execute the query (nor could its record be stored).
         store.get(&id)?;
@@ -2064,7 +2995,7 @@ async fn ws_run(
         }
     })
     .await?;
-    Ok(Json(resp))
+    Ok(Json(resp).into_response())
 }
 
 /// `POST /v1/workspaces/:id/history` — sync: append a run record produced **elsewhere** (a
@@ -2184,7 +3115,7 @@ fn write_dir(st: &AppState) -> Result<Arc<WriteDir>, ApiError> {
 async fn create_table(
     State(st): State<AppState>,
     Json(body): Json<CreateTableBody>,
-) -> Result<(StatusCode, Json<NewTable>), ApiError> {
+) -> Result<Response, ApiError> {
     let wd = write_dir(&st)?;
     // The name is checked before anything is read, so a bad name costs no query.
     wd.target(&body.name)?;
@@ -2243,9 +3174,13 @@ async fn create_table(
             })
             .collect(),
     };
+    let Some(permit) = admit_query(&st.queries).await else {
+        return Ok(too_many_queries());
+    };
     let ctx = st.ctx();
     let name = body.name;
     let table = blocking(move || {
+        let _permit = permit;
         let rb = match &sql {
             Some(q) => engine.query_capped(&ctx, q, &named, TABLE_ROW_CAP + 1)?,
             None => engine.preview(&ctx, &named[0].source, TABLE_ROW_CAP + 1)?,
@@ -2265,7 +3200,7 @@ async fn create_table(
         Ok(table)
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(table)))
+    Ok((StatusCode::CREATED, Json(table)).into_response())
 }
 
 /// `POST /v1/workspaces/{id}/runs/{run_id}/table` — save a run's cached result as a NEW table.
@@ -2537,6 +3472,748 @@ mod tests {
         assert!(admit_diff(&diffs).is_some());
     }
 
+    /// A drift takes one of the places a diff takes: with every one held, `/v1/drift` is refused
+    /// with 429 before it reads a footer, and with one given back it answers. Under a root, as a
+    /// server with `--root` runs, whose requests carry it to where each file is opened.
+    #[tokio::test]
+    async fn drifts_and_diffs_share_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let data = root.join("t");
+        std::fs::create_dir_all(&data).unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            true,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64])) as arrow_array::ArrayRef],
+        )
+        .unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(data.join("a.parquet")).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let diffs = Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE));
+        let state = AppState {
+            engines: EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+            default_scan: 10,
+            token: None,
+            root: Some(Arc::new(root.clone())),
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: diffs.clone(),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            streaming: StreamLimits::default(),
+        };
+        // Each request's reads carry the root down to where files are opened.
+        assert_eq!(state.ctx().root(), Some(root.as_path()));
+        let uri = format!(
+            "/v1/drift?path={}",
+            data.display().to_string().replace('/', "%2F")
+        );
+        let ask = || {
+            let req = axum::http::Request::builder()
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(routes(state.clone()), req)
+        };
+        // Every place taken, as running diffs take them.
+        let running: Vec<_> = (0..DIFFS_AT_ONCE)
+            .map(|_| admit_diff(&diffs).expect("a place"))
+            .collect();
+        assert_eq!(ask().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        // The place is taken before the directory is resolved, which lists every file: with none
+        // free, a path that names nothing is refused for want of a place, not looked for.
+        let missing = format!(
+            "/v1/drift?path={}",
+            root.join("missing")
+                .display()
+                .to_string()
+                .replace('/', "%2F")
+        );
+        let req = axum::http::Request::builder()
+            .uri(&missing)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(routes(state.clone()), req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(running);
+        assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// An engine that answers `query` with eight batches of 50 000 rows, big enough that an
+    /// unread stream of them fills its channel: `columns` of them, each an `Int64` counting rows.
+    /// Whether it says it streams as it reads is the test's.
+    struct Answers {
+        incremental: bool,
+        columns: usize,
+    }
+
+    impl Answers {
+        fn rows(incremental: bool) -> Answers {
+            Answers {
+                incremental,
+                columns: 1,
+            }
+        }
+    }
+
+    impl Engine for Answers {
+        fn name(&self) -> &str {
+            "answers"
+        }
+        fn capabilities(&self) -> crate::Capabilities {
+            crate::Capabilities {
+                engine: "answers".into(),
+                formats: vec![],
+                sql: true,
+                profile: false,
+                remote: false,
+                scan: false,
+                filtered_stats: false,
+            }
+        }
+        fn schema(&self, _: &RequestContext, _: &Source) -> crate::Result<crate::TableSchema> {
+            unimplemented!("not exercised")
+        }
+        fn preview(&self, _: &RequestContext, _: &Source, _: usize) -> crate::Result<RowBatch> {
+            unimplemented!("not exercised")
+        }
+        fn profile(
+            &self,
+            _: &RequestContext,
+            _: &Source,
+            _: usize,
+        ) -> crate::Result<crate::TableProfile> {
+            unimplemented!("not exercised")
+        }
+        fn query(&self, _: &RequestContext, _: &str, _: &[NamedSource]) -> crate::Result<RowBatch> {
+            use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+            use arrow_schema::{DataType, Field, Schema};
+            let schema = Arc::new(Schema::new(
+                (0..self.columns)
+                    .map(|c| Field::new(format!("c{c}"), DataType::Int64, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let batches = (0..8)
+                .map(|b| {
+                    let ids: ArrayRef = Arc::new(Int64Array::from(
+                        (b * 50_000..(b + 1) * 50_000).collect::<Vec<_>>(),
+                    ));
+                    RecordBatch::try_new(schema.clone(), vec![ids; self.columns]).unwrap()
+                })
+                .collect();
+            Ok(RowBatch { schema, batches })
+        }
+        fn streams_incrementally(&self) -> bool {
+            self.incremental
+        }
+    }
+
+    /// The local reader, counting the scans asked of it.
+    struct CountsScans {
+        inner: crate::LocalReaderEngine,
+        scans: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Engine for CountsScans {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> crate::Capabilities {
+            self.inner.capabilities()
+        }
+        fn schema(&self, ctx: &RequestContext, s: &Source) -> crate::Result<crate::TableSchema> {
+            self.inner.schema(ctx, s)
+        }
+        fn preview(&self, ctx: &RequestContext, s: &Source, n: usize) -> crate::Result<RowBatch> {
+            self.inner.preview(ctx, s, n)
+        }
+        fn profile(
+            &self,
+            ctx: &RequestContext,
+            s: &Source,
+            n: usize,
+        ) -> crate::Result<crate::TableProfile> {
+            self.inner.profile(ctx, s, n)
+        }
+        fn query(
+            &self,
+            ctx: &RequestContext,
+            sql: &str,
+            t: &[NamedSource],
+        ) -> crate::Result<RowBatch> {
+            self.inner.query(ctx, sql, t)
+        }
+        fn scan(
+            &self,
+            ctx: &RequestContext,
+            s: &Source,
+            spec: &crate::engine::ScanSpec,
+        ) -> crate::Result<crate::engine::ScanResult> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.scan(ctx, s, spec)
+        }
+    }
+
+    /// A `HEAD` of an export answers with its headers at once, on a server whose every query place
+    /// is taken, and reads no row: a dashboard asks one before each refresh. Its `GET` still scans,
+    /// and waits for a place.
+    #[tokio::test]
+    async fn a_head_of_an_export_reads_no_row_and_takes_no_query_place() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n2\n").unwrap();
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = |places: usize| AppState {
+            engines: EngineRegistry::new(Arc::new(CountsScans {
+                inner: crate::LocalReaderEngine::default(),
+                scans: scans.clone(),
+            })),
+            default_scan: 10,
+            token: None,
+            root: None,
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(places)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            streaming: StreamLimits::default(),
+        };
+        let uri = format!(
+            "/v1/export?fmt=csv&path={}",
+            csv.display().to_string().replace('/', "%2F")
+        );
+        let ask = |method: &str, places: usize| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(routes(state(places)), req)
+        };
+
+        let started = Instant::now();
+        let head = ask("HEAD", 0).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for a query place: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(head.headers()[header::CONTENT_TYPE], "text/csv");
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a HEAD scanned"
+        );
+
+        let get = ask("GET", 1).await.unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // On the wire, where hyper adds what the router leaves out: no length, which an empty
+        // body of known size would claim (as `0`), and no chunked body either.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = routes(state(1));
+        tokio::spawn(async move { axum::serve(listener, server).await });
+        let request = format!("HEAD {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let got = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            conn.write_all(request.as_bytes()).unwrap();
+            let mut got = String::new();
+            conn.read_to_string(&mut got).unwrap();
+            got
+        })
+        .await
+        .unwrap()
+        .to_ascii_lowercase();
+        assert!(got.starts_with("http/1.1 200"), "{got}");
+        assert!(!got.contains("content-length"), "{got}");
+        assert!(!got.contains("transfer-encoding"), "{got}");
+    }
+
+    /// A stream from an engine that reads as it writes gives its query's place back once it is
+    /// open; one from an engine that answers whole keeps it while its answer is delivered. Either
+    /// way its delivery place is held until its client goes, and both come back then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_stream_read_as_it_is_written_gives_its_place_back_once_open() {
+        use std::time::{Duration, Instant};
+        for (incremental, held) in [(true, 0), (false, 1)] {
+            let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+            let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+            let resp = stream_query(
+                Arc::new(Answers::rows(incremental)),
+                RequestContext::detached(),
+                "SELECT id FROM t".into(),
+                Vec::new(),
+                1_000_000,
+                queries.clone().try_acquire_owned().unwrap(),
+                Delivery {
+                    place: streams.clone().try_acquire_owned().unwrap(),
+                    stall: STREAM_STALL,
+                    max_time: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.0));
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                QUERIES_AT_ONCE - queries.available_permits(),
+                held,
+                "incremental: {incremental}"
+            );
+            assert_eq!(STREAMS_AT_ONCE - streams.available_permits(), 1);
+            // The client goes: the writer's next send fails, and what it held comes back.
+            drop(resp);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while queries.available_permits() < QUERIES_AT_ONCE
+                || streams.available_permits() < STREAMS_AT_ONCE
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "incremental: {incremental}: not given back"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A stream of `answers` whose client waits `stall` at most, opened as the handler opens one:
+    /// with a query's place from `queries` and a delivery place from `streams`.
+    async fn open_stream(
+        answers: Answers,
+        stall: std::time::Duration,
+        queries: &Arc<tokio::sync::Semaphore>,
+        streams: &Arc<tokio::sync::Semaphore>,
+    ) -> Response {
+        open_stream_limited(answers, stall, None, queries, streams).await
+    }
+
+    /// [`open_stream`], with a most time.
+    async fn open_stream_limited(
+        answers: Answers,
+        stall: std::time::Duration,
+        max_time: Option<std::time::Duration>,
+        queries: &Arc<tokio::sync::Semaphore>,
+        streams: &Arc<tokio::sync::Semaphore>,
+    ) -> Response {
+        stream_query(
+            Arc::new(answers),
+            RequestContext::detached(),
+            "SELECT id FROM t".into(),
+            Vec::new(),
+            1_000_000,
+            queries.clone().try_acquire_owned().unwrap(),
+            Delivery {
+                place: streams.clone().try_acquire_owned().unwrap(),
+                stall,
+                max_time,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0))
+    }
+
+    /// A client that stays connected and reads nothing has its stream cut once the stall time is
+    /// up, and not before: its delivery place comes back, and its query's place too from an engine
+    /// that answers whole. What it reads then ends in an error, never as a whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_its_client_reads_nothing_of_is_cut_once_the_stall_time_is_up() {
+        use std::time::{Duration, Instant};
+        let stall = Duration::from_secs(2);
+        for incremental in [true, false] {
+            let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+            let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+            let opened = Instant::now();
+            let resp = open_stream(Answers::rows(incremental), stall, &queries, &streams).await;
+            // Nothing is read. Before the stall time is up, the stream keeps what it holds.
+            tokio::time::sleep(stall / 4).await;
+            assert_eq!(
+                STREAMS_AT_ONCE - streams.available_permits(),
+                1,
+                "incremental: {incremental}: its delivery place, before the stall time"
+            );
+            assert_eq!(
+                QUERIES_AT_ONCE - queries.available_permits(),
+                usize::from(!incremental),
+                "incremental: {incremental}: its query's place, before the stall time"
+            );
+            // Once it is up, both come back with the response still unread.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while queries.available_permits() < QUERIES_AT_ONCE
+                || streams.available_permits() < STREAMS_AT_ONCE
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "incremental: {incremental}: not given back"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                opened.elapsed() >= stall,
+                "incremental: {incremental}: given back before the stall time"
+            );
+            let err = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect_err("a cut stream ends in an error");
+            assert!(
+                err.to_string().contains("read none of this result"),
+                "incremental: {incremental}: {err}"
+            );
+        }
+    }
+
+    /// The stall time is per write, and a write is [`STREAM_CHUNK`] at most, however big the
+    /// batch: a client that takes a chunk every fifth of the stall time, for longer than it in
+    /// all, is never cut, and gets the whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_keeps_reading_slowly_is_never_cut() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+        let stall = Duration::from_secs(2);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        let resp = open_stream(Answers::rows(true), stall, &queries, &streams).await;
+        let mut chunks = resp.into_body().into_data_stream();
+        let mut bytes = Vec::new();
+        let started = Instant::now();
+        for _ in 0..6 {
+            tokio::time::sleep(stall / 5).await;
+            let chunk = chunks.next().await.expect("more to read").expect("not cut");
+            assert!(chunk.len() <= STREAM_CHUNK, "a chunk of {}", chunk.len());
+            bytes.extend_from_slice(&chunk);
+        }
+        assert!(
+            started.elapsed() > stall,
+            "read for longer than the stall time"
+        );
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.expect("not cut");
+            // A batch here is 400 000 bytes of values, which the IPC writer writes as one slice.
+            assert!(chunk.len() <= STREAM_CHUNK, "a chunk of {}", chunk.len());
+            bytes.extend_from_slice(&chunk);
+        }
+        let answer = crate::render::from_arrow_ipc(&bytes).expect("a whole IPC stream");
+        assert_eq!(answer.num_rows(), 400_000);
+        // The writer ends the stream as it goes, and its place goes with it a moment later, on
+        // another thread: the last chunk can be read before the place is back.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(
+                Instant::now() < deadline,
+                "its delivery place was not given back"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// With a most time, a client that keeps reading steadily, a chunk every tenth of a second and
+    /// never near the stall time, is still cut once its stream has been delivered that long: its
+    /// response ends in an error saying so, and its delivery place comes back. Without one it
+    /// would have read the whole answer, as the test above does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_slowly_is_cut_once_the_stream_has_had_its_most_time() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+        let most = Duration::from_secs(1);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        // From before the stream opens, so the cut can't seem to come before the most time.
+        let started = Instant::now();
+        let resp = open_stream_limited(
+            Answers::rows(true),
+            Duration::from_secs(60),
+            Some(most),
+            &queries,
+            &streams,
+        )
+        .await;
+        let mut chunks = resp.into_body().into_data_stream();
+        let mut read = 0usize;
+        let cut = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match chunks.next().await {
+                Some(Ok(chunk)) => read += chunk.len(),
+                Some(Err(e)) => break e.to_string(),
+                None => {
+                    panic!("the whole answer ({read} bytes) was read: the stream was never cut")
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "still reading after ten seconds: the stream was never cut"
+            );
+        };
+        assert!(cut.contains("the most a stream may take"), "{cut}");
+        assert!(
+            started.elapsed() >= most,
+            "cut after {:?}, before its most time",
+            started.elapsed()
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(
+                Instant::now() < deadline,
+                "its delivery place was not given back"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Over a real connection: a client that sends its query and reads nothing has its stream cut
+    /// once the stall time is up, its delivery place given back with the connection still open,
+    /// and what it then reads is a response cut off — the connection closes without the last
+    /// chunk, so it cannot pass for a finished one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_connection_is_cut_and_its_response_left_unfinished() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let stall = Duration::from_secs(2);
+        let streams = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
+        // 100 000 rows (the cap) of 20 `Int64` columns: 16 MB, far more than the sockets and the
+        // server's buffers hold between them.
+        let state = AppState {
+            engines: EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())).with_sql(
+                Arc::new(Answers {
+                    incremental: true,
+                    columns: 20,
+                }),
+            ),
+            default_scan: 10,
+            token: None,
+            root: None,
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: streams.clone(),
+            streaming: StreamLimits::default().with_stall(stall),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes(state)).await });
+
+        // A small receive buffer, so the server's writes back up soon. Blocking from here: the
+        // client only writes its request, then reads once the stream is cut.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut conn = socket.connect(addr).await.unwrap().into_std().unwrap();
+        conn.set_nonblocking(false).unwrap();
+        let body = serde_json::json!({
+            "sql": "SELECT * FROM t", "file": csv, "limit": QUERY_CAP, "stream": true
+        })
+        .to_string();
+        conn.write_all(
+            format!(
+                "POST /v1/query HTTP/1.1\r\nHost: {addr}\r\nAccept: {ARROW_STREAM_MIME}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.available_permits() == STREAMS_AT_ONCE {
+            assert!(Instant::now() < deadline, "the stream never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let started = Instant::now();
+        tokio::time::sleep(stall / 4).await;
+        assert_eq!(
+            STREAMS_AT_ONCE - streams.available_permits(),
+            1,
+            "held while its client reads nothing, before the stall time"
+        );
+        while streams.available_permits() < STREAMS_AT_ONCE {
+            assert!(Instant::now() < deadline, "not given back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            started.elapsed() >= stall / 2,
+            "given back long before the stall time"
+        );
+
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).map(|_| got)
+        })
+        .await
+        .unwrap()
+        .expect("the server closes the connection");
+        let head = String::from_utf8_lossy(&got[..got.len().min(300)]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        assert!(
+            !got.ends_with(b"\r\n0\r\n\r\n"),
+            "the response was finished, as if the answer were whole"
+        );
+        assert!(got.len() < 16_000_000, "the whole answer was sent");
+    }
+
+    /// The stall time a server is built with is the one it cuts by: one built as `serve` builds it,
+    /// with `--stream-stall 1`, cuts a client that reads nothing within seconds, where the default
+    /// would hold it for a minute. And the check `serve` makes first takes no stall time outside
+    /// its bounds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_cuts_a_stalled_stream_by_the_stall_time_it_was_given() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let app = router_from(
+            EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())).with_sql(Arc::new(
+                Answers {
+                    incremental: true,
+                    columns: 20,
+                },
+            )),
+            10,
+            None,
+            None,
+            true,
+            Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
+            None,
+            None,
+            StreamLimits::default().with_stall(Duration::from_secs(1)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut conn = socket.connect(addr).await.unwrap().into_std().unwrap();
+        conn.set_nonblocking(false).unwrap();
+        let body = serde_json::json!({
+            "sql": "SELECT * FROM t", "file": csv, "limit": QUERY_CAP, "stream": true
+        })
+        .to_string();
+        conn.write_all(
+            format!(
+                "POST /v1/query HTTP/1.1\r\nHost: {addr}\r\nAccept: {ARROW_STREAM_MIME}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // The client reads nothing for three seconds: three times the stall it was given, and a
+        // twentieth of the default's.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let started = Instant::now();
+        conn.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).map(|_| got)
+        })
+        .await
+        .unwrap()
+        .expect("the server cut the stream and closed the connection");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the stream ran on past the stall time it was given"
+        );
+        assert!(
+            !got.ends_with(b"\r\n0\r\n\r\n"),
+            "the response was finished, as if the answer were whole"
+        );
+        assert!(got.len() < 16_000_000, "the whole answer was sent");
+
+        for outside in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            STREAM_STALL_MAX + Duration::from_secs(1),
+        ] {
+            let limits = StreamLimits::default().with_stall(outside);
+            let refused = limits_within_bounds(&limits).unwrap_err().to_string();
+            assert!(refused.contains("stream stall"), "{refused}");
+        }
+        for within in [STREAM_STALL_MIN, STREAM_STALL, STREAM_STALL_MAX] {
+            let limits = StreamLimits::default().with_stall(within);
+            limits_within_bounds(&limits).unwrap();
+        }
+        // And the most time, when there is one: a second to a day.
+        for (most, ok) in [
+            (Duration::ZERO, false),
+            (Duration::from_millis(999), false),
+            (Duration::from_secs(1), true),
+            (STREAM_MAX_TIME_MAX, true),
+            (STREAM_MAX_TIME_MAX + Duration::from_secs(1), false),
+        ] {
+            let limits = StreamLimits::default().with_max_time(Some(most));
+            assert_eq!(limits_within_bounds(&limits).is_ok(), ok, "{most:?}");
+        }
+    }
+
+    /// At most [`QUERIES_AT_ONCE`] queries run. One more waits for a place and takes it as soon as
+    /// one ends; past its wait with none ending it is refused with 503, `Retry-After` and why.
+    #[tokio::test]
+    async fn queries_past_the_limit_wait_then_are_refused() {
+        use std::time::Duration;
+        let wait = Duration::from_millis(200);
+        let queries = Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE));
+        let mut running = Vec::new();
+        for _ in 0..QUERIES_AT_ONCE {
+            running.push(admit_within(&queries, wait).await.expect("a place"));
+        }
+        // A place that frees while one waits is taken.
+        let waiting = tokio::spawn({
+            let queries = queries.clone();
+            async move { admit_within(&queries, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(running.pop());
+        // Kept, so the place stays taken.
+        running.push(waiting.await.unwrap().expect("the freed place was taken"));
+        // None frees: refused once the wait is up.
+        let started = std::time::Instant::now();
+        assert!(admit_within(&queries, wait).await.is_none());
+        assert!(started.elapsed() >= wait);
+        let refused = too_many_queries();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], QUERY_RETRY_AFTER);
+        drop(running);
+        assert!(admit_within(&queries, wait).await.is_some());
+    }
+
     /// A server's export runs wait in a bounded queue: while the endpoint keeps the sender waiting,
     /// one more waits, and the next is dropped rather than held.
     #[cfg(feature = "openlineage")]
@@ -2593,6 +4270,9 @@ mod tests {
             ),
             lineage: None,
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            streaming: StreamLimits::default(),
         };
         let get = |root: Option<PathBuf>, uri: &str| {
             routes(state(root)).oneshot(

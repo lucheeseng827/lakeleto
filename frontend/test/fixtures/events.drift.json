@@ -1,0 +1,419 @@
+{
+  "format_version": 1,
+  "dataset": "events",
+  "scanned_rows": 0,
+  "variants": [
+    {
+      "columns": [
+        {
+          "name": "id",
+          "data_type": "Int64"
+        },
+        {
+          "name": "amount",
+          "data_type": "Float64"
+        },
+        {
+          "name": "name",
+          "data_type": "Utf8View"
+        }
+      ],
+      "files": 4,
+      "rows": 15,
+      "bytes": 3869,
+      "first_file": "year=2023/month=01/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "min": "2023",
+          "max": "2023",
+          "values": 1,
+          "files": 4
+        },
+        {
+          "key": "month",
+          "min": "01",
+          "max": "04",
+          "values": 4,
+          "files": 4
+        }
+      ],
+      "diff": {
+        "added": [],
+        "dropped": [],
+        "retyped": [],
+        "reordered": false
+      }
+    },
+    {
+      "columns": [
+        {
+          "name": "id",
+          "data_type": "Int64"
+        },
+        {
+          "name": "amount",
+          "data_type": "Float64"
+        },
+        {
+          "name": "name",
+          "data_type": "Utf8View"
+        },
+        {
+          "name": "note",
+          "data_type": "Utf8"
+        }
+      ],
+      "files": 1,
+      "rows": 7,
+      "bytes": 1406,
+      "first_file": "year=2024/month=01/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "min": "2024",
+          "max": "2024",
+          "values": 1,
+          "files": 1
+        },
+        {
+          "key": "month",
+          "min": "01",
+          "max": "01",
+          "values": 1,
+          "files": 1
+        }
+      ],
+      "diff": {
+        "added": [
+          {
+            "name": "note",
+            "data_type": "Utf8"
+          }
+        ],
+        "dropped": [],
+        "retyped": [],
+        "reordered": false
+      }
+    },
+    {
+      "columns": [
+        {
+          "name": "id",
+          "data_type": "Int64"
+        },
+        {
+          "name": "amount",
+          "data_type": "Float64"
+        }
+      ],
+      "files": 1,
+      "rows": 3,
+      "bytes": 837,
+      "first_file": "year=2024/month=02/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "min": "2024",
+          "max": "2024",
+          "values": 1,
+          "files": 1
+        },
+        {
+          "key": "month",
+          "min": "02",
+          "max": "02",
+          "values": 1,
+          "files": 1
+        }
+      ],
+      "diff": {
+        "added": [],
+        "dropped": [
+          {
+            "name": "name",
+            "data_type": "Utf8View"
+          }
+        ],
+        "retyped": [],
+        "reordered": false
+      }
+    },
+    {
+      "columns": [
+        {
+          "name": "id",
+          "data_type": "Int64"
+        },
+        {
+          "name": "amount",
+          "data_type": "Int32"
+        },
+        {
+          "name": "name",
+          "data_type": "Utf8View"
+        }
+      ],
+      "files": 1,
+      "rows": 2,
+      "bytes": 1027,
+      "first_file": "year=2024/month=05/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "min": "2024",
+          "max": "2024",
+          "values": 1,
+          "files": 1
+        },
+        {
+          "key": "month",
+          "min": "05",
+          "max": "05",
+          "values": 1,
+          "files": 1
+        }
+      ],
+      "diff": {
+        "added": [],
+        "dropped": [],
+        "retyped": [
+          {
+            "name": "amount",
+            "reference_type": "Float64",
+            "data_type": "Int32"
+          }
+        ],
+        "reordered": false
+      }
+    },
+    {
+      "columns": [
+        {
+          "name": "name",
+          "data_type": "Utf8View"
+        },
+        {
+          "name": "id",
+          "data_type": "Int64"
+        },
+        {
+          "name": "amount",
+          "data_type": "Float64"
+        }
+      ],
+      "files": 1,
+      "rows": 4,
+      "bytes": 1118,
+      "first_file": "year=2024/month=06/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "min": "2024",
+          "max": "2024",
+          "values": 1,
+          "files": 1
+        },
+        {
+          "key": "month",
+          "min": "06",
+          "max": "06",
+          "values": 1,
+          "files": 1
+        }
+      ],
+      "diff": {
+        "added": [],
+        "dropped": [],
+        "retyped": [],
+        "reordered": true
+      }
+    }
+  ],
+  "reference": {
+    "variant": 0,
+    "file": "year=2023/month=01/part-0.parquet",
+    "chosen": "most-files"
+  },
+  "conflicts": [
+    {
+      "column": "amount",
+      "types": [
+        {
+          "data_type": "Float64",
+          "files": 7,
+          "first_file": "year=2023/month=01/part-0.parquet"
+        },
+        {
+          "data_type": "Int32",
+          "files": 1,
+          "first_file": "year=2024/month=05/part-0.parquet"
+        }
+      ]
+    }
+  ],
+  "found": [
+    "added-column",
+    "removed-column",
+    "type-change",
+    "column-order",
+    "unreadable"
+  ],
+  "files": [
+    {
+      "path": "year=2023/month=01/part-0.parquet",
+      "variant": 0,
+      "rows": 5,
+      "bytes": 1134,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2023"
+        },
+        {
+          "key": "month",
+          "value": "01"
+        }
+      ]
+    },
+    {
+      "path": "year=2023/month=02/part-0.parquet",
+      "variant": 0,
+      "rows": 5,
+      "bytes": 1134,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2023"
+        },
+        {
+          "key": "month",
+          "value": "02"
+        }
+      ]
+    },
+    {
+      "path": "year=2023/month=03/part-0.parquet",
+      "variant": 0,
+      "rows": 5,
+      "bytes": 1134,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2023"
+        },
+        {
+          "key": "month",
+          "value": "03"
+        }
+      ]
+    },
+    {
+      "path": "year=2023/month=04/part-0.parquet",
+      "variant": 0,
+      "rows": 0,
+      "bytes": 467,
+      "row_groups": 0,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2023"
+        },
+        {
+          "key": "month",
+          "value": "04"
+        }
+      ]
+    },
+    {
+      "path": "year=2024/month=01/part-0.parquet",
+      "variant": 1,
+      "rows": 7,
+      "bytes": 1406,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2024"
+        },
+        {
+          "key": "month",
+          "value": "01"
+        }
+      ],
+      "not_null": [
+        "note"
+      ]
+    },
+    {
+      "path": "year=2024/month=02/part-0.parquet",
+      "variant": 2,
+      "rows": 3,
+      "bytes": 837,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2024"
+        },
+        {
+          "key": "month",
+          "value": "02"
+        }
+      ]
+    },
+    {
+      "path": "year=2024/month=05/part-0.parquet",
+      "variant": 3,
+      "rows": 2,
+      "bytes": 1027,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2024"
+        },
+        {
+          "key": "month",
+          "value": "05"
+        }
+      ]
+    },
+    {
+      "path": "year=2024/month=06/part-0.parquet",
+      "variant": 4,
+      "rows": 4,
+      "bytes": 1118,
+      "row_groups": 1,
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2024"
+        },
+        {
+          "key": "month",
+          "value": "06"
+        }
+      ]
+    }
+  ],
+  "unreadable": [
+    {
+      "path": "year=2024/month=07/part-0.parquet",
+      "partitions": [
+        {
+          "key": "year",
+          "value": "2024"
+        },
+        {
+          "key": "month",
+          "value": "07"
+        }
+      ],
+      "error": "parquet error: Parquet error: Invalid Parquet file. Corrupt footer"
+    }
+  ]
+}

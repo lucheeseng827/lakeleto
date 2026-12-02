@@ -111,6 +111,10 @@ pub struct DataFileEntry {
     /// Partition tuple (one slot per partition-spec field, in order; `None` where the value is
     /// null or an unhandled type). Used for transform-partition pruning.
     pub partition: Vec<Option<PartVal>>,
+    /// The file's bytes, when the plan holds them rather than a location: rows a catalog keeps in
+    /// its own database (DuckLake's inlined rows), written out as Parquet. `path` then only names
+    /// them in messages.
+    pub contents: Option<Bytes>,
 }
 
 /// One partition-spec field: which source column it partitions and by what transform.
@@ -213,6 +217,9 @@ pub struct IcebergField {
     pub name: String,
     pub required: bool,
     pub arrow_type: Option<DataType>,
+    /// The value a data file written before the column was added holds for it, as text
+    /// ([`array_from_text`] reads it). `None` reads such a file's rows as null.
+    pub initial_default: Option<String>,
 }
 
 /// The table's current schema, used to unify data files written under older schemas
@@ -257,6 +264,10 @@ pub struct TablePlan {
     /// the metadata, never a file's modification time, which a copy or a checkout resets. `None`
     /// when the metadata records neither.
     pub committed_ms: Option<i64>,
+    /// Is `schema` the table's whole schema, every type known, so a plan with no files reads as
+    /// no rows of it? A DuckLake catalog's is. An Iceberg plan leaves this `false`, and one with no
+    /// data files has no footer to take a schema from.
+    pub schema_complete: bool,
 }
 
 impl DataFileEntry {
@@ -275,6 +286,18 @@ impl TablePlan {
     /// reader takes the read-from-start filter path instead of the footer-skip fast path.
     pub fn has_deletes(&self) -> bool {
         !self.equality_deletes.is_empty() || self.files.iter().any(|f| !f.deletes.is_empty())
+    }
+
+    /// The schema a plan with no data files reads as, no rows of: its own, when that is complete
+    /// ([`Self::schema_complete`]). `None` when the plan has files or its schema is not complete,
+    /// and the schema is then a data file's to give.
+    pub fn empty_schema(&self) -> Result<Option<SchemaRef>> {
+        match &self.schema {
+            Some(schema) if self.files.is_empty() && self.schema_complete => {
+                target_schema(schema, &ArrowSchema::empty()).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -937,6 +960,7 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
                 seq,
                 stats,
                 partition,
+                contents: None,
             }
         })
         .collect();
@@ -998,6 +1022,7 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
         skipped_non_parquet,
         format_version,
         committed_ms,
+        schema_complete: false,
     })
 }
 
@@ -1088,6 +1113,7 @@ fn parse_schema(schema_obj: &serde_json::Value) -> Option<IcebergSchema> {
             name,
             required,
             arrow_type,
+            initial_default: None,
         });
     }
     (!fields.is_empty()).then_some(IcebergSchema { fields })
@@ -1161,6 +1187,99 @@ fn field_id_index(schema: &ArrowSchema) -> HashMap<i32, usize> {
 
 /// Build the fixed Arrow output schema for the current Iceberg schema. Types Iceberg marks as
 /// nested/unmapped are resolved from `sample` (a data file's Arrow schema) by field-id or name.
+/// The field metadata key [`target_schema`] records a column's initial default under, for
+/// [`project_batch`] to fill a file that predates the column with.
+pub(crate) const INITIAL_DEFAULT_KEY: &str = "lakeleto:initial-default";
+
+/// Values written as text (as a DuckLake catalog stores inlined rows and defaults), as an Arrow
+/// array of type `dt`. `None` is null. A value that is not one of `dt`'s is an error, never a null.
+pub(crate) fn array_from_text(values: &[Option<&str>], dt: &DataType) -> Result<ArrayRef> {
+    // A value from a table: quoted short, never whole.
+    let bad = |v: &str| EngineError::UnsupportedFormat {
+        detail: format!(
+            "`{}` is not a {dt} value",
+            v.chars().take(64).collect::<String>()
+        ),
+    };
+    match dt {
+        DataType::Boolean => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                out.push(match v.map(|s| s.trim().to_ascii_lowercase()) {
+                    None => None,
+                    Some(s) if matches!(s.as_str(), "true" | "t" | "1") => Some(true),
+                    Some(s) if matches!(s.as_str(), "false" | "f" | "0") => Some(false),
+                    Some(_) => return Err(bad(v.unwrap_or_default())),
+                });
+            }
+            Ok(Arc::new(arrow_array::BooleanArray::from(out)))
+        }
+        DataType::FixedSizeBinary(16) => {
+            let mut bytes: Vec<Option<[u8; 16]>> = Vec::with_capacity(values.len());
+            for v in values {
+                bytes.push(match v {
+                    None => None,
+                    Some(s) => Some(uuid_bytes(s).ok_or_else(|| bad(s))?),
+                });
+            }
+            arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(bytes.into_iter(), 16)
+                .map(|a| Arc::new(a) as ArrayRef)
+                .map_err(EngineError::arrow)
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
+            Err(EngineError::UnsupportedFormat {
+                detail: format!("a {dt} value written as text is not read"),
+            })
+        }
+        _ => {
+            // A zone written as `+00` (as Postgres and DuckDB print one) is `+00:00` to Arrow.
+            let tz = matches!(dt, DataType::Timestamp(_, Some(_)));
+            let text: StringArray = values
+                .iter()
+                .map(|v| {
+                    v.map(|s| match s.trim() {
+                        s if tz && has_hour_only_zone(s) => format!("{s}:00"),
+                        s => s.to_string(),
+                    })
+                })
+                .collect();
+            let options = arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            arrow_cast::cast_with_options(&text, dt, &options).map_err(|e| {
+                EngineError::UnsupportedFormat {
+                    detail: format!("a value written as text is not a {dt}: {e}"),
+                }
+            })
+        }
+    }
+}
+
+/// Does `s` end in a zone of hours alone, `+00` or `-05`?
+fn has_hour_only_zone(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 3
+        && matches!(b[b.len() - 3], b'+' | b'-')
+        && b[b.len() - 2..].iter().all(u8::is_ascii_digit)
+        && b[..b.len() - 3].contains(&b':')
+}
+
+/// A UUID written `8-4-4-4-12` (hyphens optional) as its 16 bytes.
+fn uuid_bytes(s: &str) -> Option<[u8; 16]> {
+    let hex: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
+    // Hex digits only: `from_str_radix` would take a sign.
+    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, pair) in hex.chunks(2).enumerate() {
+        let pair = std::str::from_utf8(pair).ok()?;
+        out[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
 pub fn target_schema(schema: &IcebergSchema, sample: &ArrowSchema) -> Result<SchemaRef> {
     let by_id = field_id_index(sample);
     let mut fields = Vec::with_capacity(schema.fields.len());
@@ -1187,6 +1306,9 @@ pub fn target_schema(schema: &IcebergSchema, sample: &ArrowSchema) -> Result<Sch
         };
         let mut md = HashMap::new();
         md.insert("PARQUET:field_id".to_string(), f.id.to_string());
+        if let Some(default) = &f.initial_default {
+            md.insert(INITIAL_DEFAULT_KEY.to_string(), default.clone());
+        }
         fields.push(Field::new(&f.name, dt, !f.required).with_metadata(md));
     }
     Ok(Arc::new(ArrowSchema::new(fields)))
@@ -1218,7 +1340,11 @@ pub fn project_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBa
                     arrow_cast::cast(&c, want).map_err(EngineError::arrow)?
                 }
             }
-            None => new_null_array(want, n),
+            // A column the file predates holds its initial default, when it has one.
+            None => match tf.metadata().get(INITIAL_DEFAULT_KEY) {
+                Some(default) => array_from_text(&vec![Some(default.as_str()); n], want)?,
+                None => new_null_array(want, n),
+            },
         };
         cols.push(col);
     }
@@ -2224,6 +2350,7 @@ pub fn prune(plan: &TablePlan, filters: &[FilterSpec]) -> (TablePlan, usize) {
             skipped_non_parquet: plan.skipped_non_parquet,
             format_version: plan.format_version,
             committed_ms: plan.committed_ms,
+            schema_complete: plan.schema_complete,
         },
         skipped,
     )

@@ -194,6 +194,12 @@ pub struct RequestContext {
     /// *carrier* costs nothing in a build with no database support, and gating it would mean the
     /// plane's context assembly changed shape with the OSS crate's feature flags.
     db_credentials: Option<Arc<DbCredentials>>,
+    /// Whether this caller may read a mart's unpromoted versions ([`crate::mart`]): the CLI's
+    /// `--unpromoted`, and nothing a server sets.
+    unpromoted: bool,
+    /// The directory this caller's reads are confined to: a server's `--root`. Each file a
+    /// directory read opens is checked against it as it is opened ([`crate::confine::open`]).
+    root: Option<Arc<std::path::Path>>,
 }
 
 impl RequestContext {
@@ -289,6 +295,30 @@ impl RequestContext {
     pub fn with_database_credentials(mut self, credentials: DbCredentials) -> Self {
         self.db_credentials = Some(Arc::new(credentials));
         self
+    }
+
+    /// Let this caller read a mart's unpromoted versions: what `--unpromoted` asks for, on the
+    /// machine that holds them. No server sets it.
+    pub fn with_unpromoted(mut self) -> Self {
+        self.unpromoted = true;
+        self
+    }
+
+    /// Whether this caller may read a mart's unpromoted versions.
+    pub fn unpromoted(&self) -> bool {
+        self.unpromoted
+    }
+
+    /// Confine the files this caller's directory reads open to `root`, a canonical directory: a
+    /// server's `--root`. `None` confines nothing, as a one-shot command reads.
+    pub fn with_root(mut self, root: Option<&std::path::Path>) -> Self {
+        self.root = root.map(Arc::from);
+        self
+    }
+
+    /// The directory this caller's reads are confined to, if any.
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
     }
 
     /// What this caller may connect to a database as, if the caller said.

@@ -46,7 +46,7 @@ publish in order.
      `docker.io/mancube/lakeleto:{vX.Y.Z,latest}`, cosign-signed + SLSA-attested.
 
 The binaries, the image and the installers are built with the workflow's
-`FEATURES` (`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression`;
+`FEATURES` (`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`;
 the installers add `desktop`). Confirm that the README and the guide advertise
 what it builds before tagging.
 

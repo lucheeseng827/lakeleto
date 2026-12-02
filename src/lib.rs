@@ -24,10 +24,15 @@
 //! one. Adding the hosted engine later is a new impl + a base-URL swap, not a rewrite. See
 //! `the design notes`.
 
+#[cfg(all(test, any(feature = "excel", feature = "xml")))]
+mod alloc_watch;
 #[cfg(feature = "serve")]
 pub mod api;
 pub mod catalog;
 pub mod check;
+/// `check` reports as the rows of a table: `create-table --check-report`.
+#[cfg(feature = "parquet-out")]
+pub mod check_table;
 pub mod cli;
 pub mod confine;
 pub mod context;
@@ -35,6 +40,8 @@ pub mod context;
 #[cfg(feature = "serve")]
 pub mod desktop;
 pub mod diff;
+/// `lakeleto drift`: the schema variants across the files of a Parquet dataset directory.
+pub mod drift;
 pub mod engine;
 pub mod error;
 /// `lakeleto flight`: the tables named on its command line, read-only, to Flight SQL clients.
@@ -49,6 +56,8 @@ pub mod icon;
 /// OpenLineage events: a run of `check`, `diff` or an export, sent where one is asked for.
 #[cfg(feature = "openlineage")]
 pub mod lineage;
+/// Marts: a table refreshed by versions, none replaced, read by `@latest`.
+pub mod mart;
 /// `lakeleto mcp`: the tables, read-only, to an AI agent over the Model Context Protocol.
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -56,6 +65,7 @@ pub mod mcp;
 pub mod objstore;
 pub mod protocol;
 pub mod render;
+pub mod shift;
 pub mod snapshot;
 pub mod source;
 pub mod table_out;

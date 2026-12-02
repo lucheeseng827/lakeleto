@@ -11,10 +11,10 @@ no account or server.
 > The prebuilt release binary already includes every optional engine (`serve`,
 > `sql`, `iceberg`, `object-store`, `catalog`, `delta`, the `sqlite`/`postgres`/`mysql`
 > database connectors, and `remote`, a client for another Lakeleto server) on top of the
-> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`) and the zstd,
-> bzip2, xz and Brotli decoders (`compression`), so the commands below are just `lakeleto …` — no
-> `--features` flag needed. If you build from source, add
-> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression`.
+> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), data contracts
+> (`contracts`, from 0.6) and the zstd, bzip2, xz and Brotli decoders (`compression`), so the commands below
+> are just `lakeleto …` — no `--features` flag needed. If you build from source, add
+> `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`.
 
 ---
 
@@ -167,6 +167,42 @@ statistics  (exact: every row of each side, sql engine)
   is refused for a database table (read by its own engine, which cannot join it to a file) and
   with `--engine local` (which runs no SQL).
 
+**How the values spread (`--distributions`).** A table can keep its columns, its row count, even
+its minimum and maximum, while its values move: more orders from one channel, prices drifting up.
+`--distributions` compares how each shared column spreads on the two sides:
+
+```bash
+lakeleto diff yesterday.parquet today.parquet --distributions
+```
+
+```text
+distributions  (exact: every row of each side, sql engine; a shift of 0.1 or more is a change)
+  column    shift
+  score     0.1314  changed
+  amount    0.0993
+  channel   0.0831           phone 9.9% → 18.2%, web 50% → 45.4%, store 30.1% → 27.4%
+  id        0
+  not compared: note (more than 50,000 distinct values on the left side: its most frequent are not known)
+```
+
+- **A shift is 0 to 1.** For a number, date or time it is the largest gap between the two sides'
+  cumulative shares, measured at 1,000 even steps across the range both sides cover: 0.13 means
+  that at some value, 13% more of one side's values lie at or below it than the other's. For text
+  and booleans it is the share of values that would have to change for one side to look like the
+  other, over each side's ten most frequent values and the rest counted as one.
+- **It is a lower bound.** Values between two steps, or among the rest, can differ in ways the
+  measure does not see, so 0 means no difference was seen, not that the two are the same.
+- **What is not known is not compared**, rather than given a number: a side with no value, a
+  column with more than 50,000 distinct values on a side (an id, free text), distinct values that
+  outgrow the 256 MiB a diff holds for them across all columns, two kinds of value, or a date
+  stored in two types.
+- **Where it reads.** With the SQL engine, every row of each side, read twice more, a batch at a
+  time, and checked against the rows the statistics counted; otherwise the rows `--scan` reads
+  (10,000 by default), and the report says so. Reading every row costs: on two 500,000-row,
+  12-column Parquet files a debug build's diff took 0.1 s, and 6.5 s with `--distributions`. `--fast`
+  and `@<snapshot>` read no values and refuse it. `-o json` adds each column's bins (the ones a
+  Profile histogram has, shared by the two sides) and its values with both sides' counts.
+
 **In CI.** `--fail-on` names the kinds of difference that fail the job; any other is reported and
 passes. It exits `3` when one is found, `0` when none is, and `1` on an error:
 
@@ -176,9 +212,17 @@ lakeleto diff baseline.parquet build/output.parquet --key id \
 ```
 
 The kinds are `added-column`, `removed-column`, `type-change`, `nullability`, `column-order`,
-`row-count`, `stats`, `added-rows`, `removed-rows` and `changed-rows`, and the groups `schema`
-(the first four: not the order, which a reader that finds columns by name never sees), `rows` (the
-three row kinds) and `any`; a row kind needs `--key`. `-o markdown` writes a
+`row-count`, `stats`, `distribution`, `added-rows`, `removed-rows` and `changed-rows`, and the
+groups `schema` (the first four: not the order, which a reader that finds columns by name never
+sees), `rows` (the three row kinds) and `any`; a row kind needs `--key`, and `distribution` needs
+`--distributions`. A column's distribution counts as changed at a shift of `--shift-threshold`
+or more (0.1, a tenth, unless given), and a value entering or leaving a side's ten most frequent
+does not, by itself, count: at the tenth place, a tie can swap them.
+
+```bash
+lakeleto diff baseline.parquet build/output.parquet --distributions --shift-threshold 0.2 \
+  --fail-on schema,distribution
+``` `-o markdown` writes a
 report for a pull request comment — every value, column name and path in it is inline code, so
 whatever a table holds (an `@mention`, a link, an image) shows as text and never renders. In the
 terminal and in Markdown, a control character a value holds is written as its escape (`\n`,
@@ -235,6 +279,82 @@ one, otherwise the latest time its log records.
   that is the error: the name is not read as a snapshot of another table on a guess. A database URI,
   a ref sent with `--remote-url`, and a store object named with another format (`--format csv`) are
   always taken whole.
+
+### Which files changed shape (`drift`)
+
+A folder of Parquet files written over months is read as one table only while every file agrees on
+its columns' types. When one file says `amount` is a whole number and the rest say a decimal, the
+read fails, and the error names the first pair of files it met. `lakeleto drift` reads every
+file's footer, and no row, and says what the files hold:
+
+```bash
+lakeleto drift orders
+```
+
+```text
+drift      orders  (7 files, 7,000 rows, from their footers: no row read)
+reference  variant 1, day=2026-07-01/part-0.parquet  (the one most files hold; --ref names another)
+variants   3
+
+variant 1 (reference)  5 files, 5,000 rows
+  columns     order_id Int64, amount Float64, status Utf8
+  partitions  day 2026-07-01–2026-07-05 (5 values)
+
+variant 2  1 file, 1,000 rows
+  added       channel Utf8
+  partitions  day=2026-07-06
+  files       day=2026-07-06/part-0.parquet
+
+variant 3  1 file, 1,000 rows
+  retyped     amount: Float64 in the reference, Int32 here
+  added       channel Utf8
+  partitions  day=2026-07-07
+  files       day=2026-07-07/part-0.parquet
+
+conflicts  1 column the files give more than one type, so a read of the directory fails:
+  amount: Float64 in 6 files (first day=2026-07-01/part-0.parquet); Int32 in 1 file (first day=2026-07-07/part-0.parquet)
+
+found      added-column, type-change
+```
+
+- **A variant** is a set of columns, of the same types, in the same order. A file's nullability is
+  not part of it: a read of the folder makes every column nullable.
+- **The reference** is the variant most files hold. `--ref day=2026-07-01/part-0.parquet` names
+  another, by its path below the folder or as a path to it.
+- **In CI**, `--fail-on` exits 3 on the kinds it names: `added-column`, `removed-column`,
+  `type-change` (a column the files give two types: the read would fail), `column-order`,
+  `unreadable` (a file whose footer could not be read), or `schema` and `any`. Without it, drift
+  reports and exits 0. Columns that have only been added over time are healthy. To gate on a
+  column going missing without failing on that, name the oldest file:
+
+  ```bash
+  lakeleto drift orders --ref day=2026-07-01/part-0.parquet --fail-on type-change,removed-column
+  ```
+
+  Against the oldest file, a new column reads as added, not as missing from every older file.
+- **`-o json`** writes the whole report, every file with its variant, rows, bytes and partition
+  values. It carries `format_version: 1`, so a tool that keeps reports to compare later can tell
+  one of another version.
+- **What it reads:** a local folder of Parquet files, the same files a read of it reads. A Delta or
+  Iceberg table's columns are its metadata's (`lakeleto diff t@1 t@2` compares two of its
+  versions), and an object-store prefix is not read yet.
+- **In the web app** (`lakeleto serve`, `lakeleto open`), the same report opens in a Drift tab of
+  its own:
+  - **From where:** a folder whose read fails because its files give a column two types offers
+    **≋ See which files differ** under the error. The sidebar's Files section has a ≋ for the
+    folder it lists, and one on each folder's row as you point at it; ⌘K offers "Schema drift of
+    this folder".
+  - **What it shows:** first each column the files give more than one type, with how many files
+    give each type, the first of them and its partitions (**All N** lists them, fifty at a time).
+    Then each variant: its files, rows, size, partitions, and how its columns differ from the
+    reference.
+    Its › lists its files, fifty at a time, with each file's rows, row groups, size and the
+    columns it declares required. Last, the files whose footers could not be read, and why.
+  - **Click a file's path** to open that file in a tab of its own. **Use as reference** on a file
+    compares every other file with it; **Compare with the most-held variant** goes back.
+  - It asks once when the tab opens, and again only when you press **Ask again** or choose a
+    reference. A busy server's `429` and a folder past its bound's `413` are shown as the server
+    words them.
 
 ### Is the table still what it was? (`check`)
 
@@ -376,7 +496,7 @@ That is an estimate on the high side — 2 million 36-character ids take some 24
 rest of the table is checked for every rule but uniqueness, duplicates already found still count,
 and the gate says from which data row `unique` stopped: it is **unknown** (exit `1`), not a pass,
 unless `--allow-unenforced` accepts it as partial. It needs the `contracts` feature, which builds
-the SQL engine with it; the release binaries do not have it yet. A database table's contract is
+the SQL engine with it; the release binaries have it from 0.6. A database table's contract is
 refused for now.
 
 ### Into your lineage graph (`--openlineage`)
@@ -399,6 +519,53 @@ assertion, and the row count and null counts as metrics. No row or value is sent
 unless an endpoint is given, and an endpoint that is down costs a warning, never the command's
 result. [OpenLineage events](CONFIG.md#openlineage-events) has what each event holds and how
 tables are named.
+
+### Open data: ZIP downloads, `.data` files, ARFF and spreadsheets
+
+Datasets from the UCI Machine Learning Repository, and many from other portals, come as a ZIP
+holding a header-less `.data` file, a `;`-separated CSV, a Weka `.arff` or a spreadsheet
+(`ops/open_data_oracle.py` checks 28 files from 22 popular UCI datasets against pandas and
+scipy). Each opens as it is downloaded:
+
+```bash
+lakeleto open phishing+websites.zip                # its one table: Training Dataset.arff
+lakeleto schema iris.zip                           # iris.zip holds 2 tables: open one by its path …
+lakeleto head iris.zip/iris.data                   # header-less: columns column_1 … column_5
+lakeleto head bank+marketing.zip/bank.zip/bank-full.csv   # a ZIP inside a ZIP, `;`-separated
+lakeleto query 'SELECT "Result", count(*) FROM t GROUP BY 1' --table t=phishing+websites.zip
+lakeleto open "default of credit card clients.xls" # a spreadsheet's first sheet
+```
+
+- **A ZIP** opens as its one table. A `.txt`, `.dat` or `.test` in it counts only when nothing
+  else does, since a dataset often ships its notes as `.txt`. With more than one, Lakeleto lists
+  them with the path to open each by: the archive's path, then the table's inside it. The browser
+  shows an archive as a folder. Nothing is extracted to disk.
+- **Plain-text tables** (`.data`, `.test`, `.txt`, `.dat`) are sniffed:
+  - the separator, including runs of spaces;
+  - whether the first row is a header;
+  - lines before the table, such as `adult.test`'s `|1x3 Cross validator`;
+  - the spaces after each comma;
+  - `?`, which the UCI repository writes for a missing value.
+
+  `schema` says what it found, on its `read as:` line. A first row is a header when it is text
+  over columns of numbers, or names of another length than a column whose values all share one.
+  A file whose every column is text of varying length cannot show its header that way: it reads
+  as having none, its first row data, and `read as:` says `with no header`. Column names are in
+  the dataset's `.names` file, which is prose, so a table without a header is `column_1`,
+  `column_2`… (rename in SQL: `SELECT column_1 AS sepal_length …`). The browser and MCP's `list`
+  show a `.txt` or `.dat` only in a folder that holds no other table, since it is so often the
+  notes beside one; it opens by its path either way.
+- **A CSV split on `;`**, as Excel writes it in much of Europe, is read on its `;`. Text in
+  Windows-1252 rather than UTF-8 is read as such, told by its first 64 KiB.
+- **ARFF** reads as its header declares. Nominal values that look like numbers (`{-1,1}`) stay the
+  labels they are; `CAST` them in SQL to compute with them.
+- **Spreadsheets** read their first sheet with cells: `read as:` names it and the workbook's other
+  sheets. The header is the widest row of text above the data: a title above it is skipped, and a
+  row of text below it is data. A column of numbers, dates or booleans is typed so; a column that
+  mixes kinds is text.
+- A column the first rows read as whole numbers, which turns out to hold `77.5` further down, is
+  read as numbers with a fraction: the whole file's types are used once a value does not fit.
+- Reading a URL (`https://…zip`) is not supported yet: download the file first.
 
 ### Compressed files, and Arrow files from Python
 
@@ -450,14 +617,21 @@ Once a file is open:
   it, a row's number for the full **Row detail** panel.
 - **Schema** — every column, its type, nullability, and the exact row count.
 - **Profile** — per-column null %, distinct count, min/max, and sample values —
-  a fast data-quality read on any file.
+  a fast data-quality read on any file — and each column's **distribution**: a histogram
+  for a number, date or time, the most frequent values for text and booleans, drawn beside
+  its type. Open a column (its `›`) to draw it large; hover a bar for its range or value and
+  count. A distribution is over the rows the profile scanned, as the header says, and a
+  footer-only profile (`--fast`) has none.
 - **Diff** — what changed between this table and another, or one of its own snapshots
   (type `@41` for version 41): the columns, the row count, each column's nulls, min and max, and
   with a **key** the rows added, removed and changed. The same report as
   [`lakeleto diff`](#what-changed-since-yesterday-diff). It reads nothing until you press
   **Compare**; exact statistics read both tables whole, so on a large table pick footers or a
   sample. Offered only by a server that answers it, as `lakeleto serve` does.
-- **SQL** — read-only `SELECT … FROM t`. Results render in the same grid.
+- **SQL** — read-only `SELECT … FROM t`. Results render in the same grid, or as a chart:
+  press **Chart** above them ([Chart an answer](#chart-an-answer)). On a server started with
+  `--write-dir`, **Save as table…** beside **Run** keeps the query's whole answer as a table
+  ([Keep an answer as a table](#keep-an-answer-as-a-table)).
 - **Download view** — save the *current* (filtered + sorted) view as CSV, JSON,
   or Parquet.
 
@@ -526,8 +700,156 @@ lakeleto create-table marts/revenue_by_city --write-dir ./tables \
 
 That writes `./tables/marts/revenue_by_city.parquet`. Lakeleto never replaces a table: run it
 again and it refuses, so pick a new name (`marts/revenue_by_city_2026_07`). `--sql-file
-mart.sql` reads the SQL from a file. In the browser, start the server with
-`lakeleto serve --write-dir ./tables` and a cached result gets a **Save as table…** button.
+mart.sql` reads the SQL from a file.
+
+### Refresh a table every day: a mart
+
+An answer a dashboard reads every morning is a **mart**: each run writes a new version, and
+`@latest` names the newest one that passed its checks.
+
+```bash
+lakeleto create-table marts/revenue --version --write-dir ./tables \
+  --table orders=./orders.parquet --sql-file revenue.sql
+```
+
+The first run writes `./tables/marts/revenue/v<UTC timestamp>.parquet` and promotes it. Each run
+after that checks its version against the one before: no column removed or changed, and no more
+than a tenth of the rows gone (`--max-row-drop 25` allows a quarter). With `--contract
+orders.yaml`, every row is also held to that data contract, as `lakeleto check --contract` holds a
+table (the release binaries have the `contracts` feature this needs from 0.6). A version that
+passes moves
+`@latest`; one that fails stays where it is, unpromoted, the command exits `3`, and dashboards
+keep showing the last good one. Each promotion leaves a record in
+`./tables/marts/revenue/promoted/`, saying which version it promoted, against which, and the
+checks it passed, the contract among them by name.
+
+```bash
+lakeleto head ./tables/marts/revenue@latest
+lakeleto head --unpromoted ./tables/marts/revenue/v20261130T040000Z.parquet   # why did it fail?
+lakeleto create-table marts/revenue --write-dir ./tables --withdraw v20261130T040000Z
+```
+
+A server reads it the same way: `/v1/export?path=./tables/marts/revenue@latest` is always the
+latest good version, and its `lakeleto-mart` header says which. A version that failed its checks
+is never served. In the browser (`lakeleto serve`), the mart shows in the file list with ◈:
+click it for its versions, newest first, with which is `@latest`, which failed or was withdrawn,
+and the checks each one passed. **Open @latest** opens what dashboards show, **Diff** on a
+version compares it with the one it was checked against, and **◫ Open in dagpane** downloads a
+dashboard of `@latest` ([below](#open-a-mart-in-dagpane)). CONFIG's "Marts" has the rest.
+
+In the browser, start the server with `lakeleto serve --write-dir ./tables`, and **Save as
+table…** appears in two places:
+
+- **The SQL tab**, beside **Run**. It runs the query whose result is shown again on the server
+  (the SQL that ran, not an edit made since) and writes its whole answer, not the 200 rows the
+  tab shows, read as that run read it (**Flatten structs**, JSON **Records**), so the table has
+  the columns the tab showed. The server holds that
+  answer in memory, so past 1,000,000 rows or 512 MiB it is refused, never shortened: use
+  `create-table`, which streams.
+- **A cached run** in the history, when the run is known to be whole.
+
+Either way the new table opens in a tab of its own.
+
+### Keep a history of checks: a data-quality mart
+
+`check` says whether a table is still what it was tonight. Its reports, kept, say how it has
+been: `create-table --check-report` makes them a table, a row for each gate of each check, and
+as a mart, the history a dashboard shows.
+
+```bash
+lakeleto check ./tables/orders.parquet --baseline checks/orders.json --update -o json \
+  > reports/orders-20261130.json
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+lakeleto query "SELECT checked_at, table_name, gate, reason FROM t WHERE gate_status = 'fail'" \
+  --file ./tables/dq/checks@latest
+```
+
+Keep every report, a failed check's above all: each version of `dq/checks` is made from all of
+them, and one made from fewer rows than the version before it is not promoted, so a report left
+out cannot drop out of the history unnoticed. A check that could not run (exit 1: the table
+missing, say) prints no report. CONFIG's "Check reports as a table" has the columns, and a
+nightly step that keeps only the reports that were printed.
+
+### Chart an answer
+
+A SQL result, and a run's cached result, can be drawn instead of listed: press **Chart** above
+it, and **Table** to go back. The app picks a first chart from the result's columns, the first
+column that isn't a number along x and the first number up y, and the selects above the chart
+change it:
+
+- **Bar** — a bar per row, in the result's order, standing on zero. The chart for
+  `SELECT city, sum(amount) AS revenue FROM t GROUP BY city ORDER BY revenue DESC`.
+- **Line** — a number over a date, a time or a number, joined in x's order.
+- **Scatter** — a point per row: a number against a number, a date or a time.
+- **Histogram** — one number, date or time column binned as the Profile tab bins it: round
+  widths for a number, even ones for a date or a time.
+
+Over a text column, a line or scatter puts a row at each step, in the result's order. y is
+always a number column, and only the kinds the result's columns can draw are offered.
+Hover a bar or a point for its row's values.
+
+- **It draws the rows the tab holds:** the first 200 of a SQL result, the first 500 of a cached
+  run. The caption says how many it drew, how many it left out for having no value to draw, and
+  when those rows are not the whole answer (`the first 200 of 5,000 rows`, or that the query
+  stopped at its row cap). To chart a big table, aggregate in the SQL, so each row is a bar or a
+  point.
+- **Kept with the query.** The chart belongs to the tab, and **Save query** keeps it, so the
+  query reopens as its chart. If the query's columns change so the chart no longer fits, the
+  first chart that fits is drawn, with a note that says so.
+- **Drawn by the app.** No chart library and nothing fetched: the chart is SVG, in the page's
+  colours.
+
+### Open a saved query in dagpane
+
+A chart answers once. To keep answering — a dashboard that shows the query's answer as it is now,
+whenever someone looks — open the saved query in dagpane, the dashboard server: hover its row
+under **Saved queries** and press **◫**. Lakeleto downloads `<name>.dagpane.toml`, a dashboard
+with one pane, the query's chart as dagpane draws it:
+
+```bash
+dagpane check revenue-by-city.dagpane.toml    # reads the query once and says what is wrong
+dagpane run revenue-by-city.dagpane.toml      # serves the dashboard at http://127.0.0.1:8787
+```
+
+- **Live.** The dashboard reads the query from this Lakeleto, which runs it again each time —
+  every 5 minutes while someone is viewing it (`refresh_secs` in the file). An edit to the saved
+  query reaches the dashboard without a new file; Lakeleto must be running for it to read.
+- **The query needs a connection**, so the dashboard knows which table it reads: **★ Save
+  source** first, open the source from **Connections**, and save the query from that tab. Its
+  `{{variables}}` are the workspace's, put in by the server.
+- **Its chart, as dagpane draws it:** a bar is a bar; a line over numbers, dates or times is a
+  line, its points in x's order; a line over text is bars. dagpane draws no scatter or histogram,
+  so those, and a query with no chart, are the result as a table. The file says which, and why.
+- **A token is named, never written.** On a server started with `--token`, set `LAKELETO_TOKEN`
+  to it before running dagpane; dagpane sends it in a header, and over a network only over
+  `https`.
+- **dagpane reads URLs only when built with `--features http`.**
+- **Whole or refused.** A result past 1,000,000 rows is refused, never cut: aggregate in the SQL.
+
+### Open a mart in dagpane
+
+A [mart](#refresh-a-table-every-day-a-mart) is already the answer a dashboard reads. On its tab,
+**◫ Open in dagpane** downloads `<mart>.dagpane.toml`, a dashboard of the mart's `@latest`:
+
+```bash
+dagpane check revenue.dagpane.toml    # reads the mart once and says what is wrong
+dagpane run revenue.dagpane.toml      # serves the dashboard at http://127.0.0.1:8787
+```
+
+- **It follows `@latest`.** The dashboard reads `/v1/export?path=<mart>@latest`, which the server
+  resolves on each read. Every 5 minutes while someone is viewing it, dagpane asks whether it
+  moved (a `HEAD`, which reads no row) and reads the mart only when it did. A refresh that is
+  promoted reaches the dashboard with no new file; one that fails its checks leaves it on the
+  last good version. To show one version for good, as a pack does, put the version's file in the URL in
+  place of `@latest`.
+- **Nothing promoted, nothing offered.** While `@latest` names no version the button is off.
+- **A table, to start.** A mart has no chart of its own, so the pane is the mart as a table; the
+  file says how to make it a bar or a line.
+- **Whole or refused.** An export holds at most 1,000,000 rows and says nothing when a table has
+  more, so the dashboard's source takes one row fewer (`max_rows = 999999`): dagpane refuses an
+  export that may have been cut rather than show part of the mart as all of it. A mart is meant
+  to be aggregated well under that.
+- **A token is named, never written**, and dagpane needs `--features http`, as for a saved query.
 
 ---
 
@@ -890,7 +1212,7 @@ most orders?"* — and the agent picks the tools:
 | `list` | What's in a directory: its subdirectories and tables. Also an object-store prefix, a database's tables, or a catalog namespace. |
 | `describe` | What's in a table, without reading its rows: columns and types, the row count, and for a Parquet file each column's null count, min and max from its footer. A CSV or JSON file stores neither, so its types are inferred from its first rows. |
 | `preview` | Rows, from any `offset`, optionally only some `columns`. |
-| `profile` | For each column: null count and fraction, distinct values, min, max and samples, from a scan of up to `scan` rows. |
+| `profile` | For each column: null count and fraction, distinct values, min, max and samples, from a scan of up to `scan` rows. A column's distribution is left out, so a wide table's columns fit the reply. |
 | `query` | One read-only SQL statement over the tables it names (`path` is the table `t`). Anything that writes is refused. |
 | `catalog_ls` | The configured Iceberg REST catalogs, their namespaces and their tables. |
 

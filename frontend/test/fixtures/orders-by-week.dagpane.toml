@@ -1,0 +1,34 @@
+# A dagpane dashboard of the Lakeleto saved query "orders by week", written by Lakeleto.
+#
+# It reads the query's result from Lakeleto, which runs the query again each time: every
+# 5 minutes while someone is viewing it (refresh_secs), so the dashboard stays live,
+# and an edit to the saved query reaches it without a new file. Lakeleto must be running.
+#
+#   dagpane check orders-by-week.dagpane.toml    reads the query once and says what is wrong
+#   dagpane run orders-by-week.dagpane.toml      serves the dashboard at http://127.0.0.1:8787
+#
+# dagpane needs the `http` feature to read a URL (cargo build --features http).
+#
+# This Lakeleto wants a token: set LAKELETO_TOKEN to it before either command. dagpane sends
+# it in an Authorization header; it is never written here. Over a network, dagpane sends a
+# token only over https.
+
+[app]
+title = "orders by week"
+subtitle = "Lakeleto saved query, live"
+
+[[source]]
+name = "query"
+http = { url = "http://127.0.0.1:7979/v1/workspaces/ws-1/queries/q-weekly/export?fmt=parquet", format = "parquet", bearer_env = "LAKELETO_TOKEN" }
+refresh_secs = 300
+
+[[cell]]
+name = "result"
+from = "query"
+[[cell.step]]
+sort = { column = "week" }
+
+[[pane]]
+cell = "result"
+title = "orders by week"
+line = { x_column = "week", y_column = "orders" }

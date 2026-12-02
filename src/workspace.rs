@@ -41,13 +41,14 @@ pub struct Workspace {
     pub saved_queries: Vec<SavedQuery>,
     #[serde(default)]
     pub tabs: Vec<Tab>,
-    /// Environment variables (`{{key}}`) the SPA substitutes into SQL and source paths before a
-    /// request. Client-resolved (like Postman variables), so the backend contract is unchanged.
+    /// Environment variables (`{{key}}`) substituted into SQL and source paths. The SPA resolves
+    /// them before a request it sends (like Postman variables); the server resolves them, with
+    /// [`resolve_vars`], only where it runs a saved query itself, for a saved query's export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<Variable>,
 }
 
-/// A workspace variable — `{{key}}` in SQL/paths resolves to `value` client-side.
+/// A workspace variable — `{{key}}` in SQL/paths resolves to `value` (see [`resolve_vars`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Variable {
     pub key: String,
@@ -94,6 +95,12 @@ pub struct SavedQuery {
     /// for the same reason as `flatten`: it decides the rows and columns the SQL is written against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_path: Option<String>,
+    /// How the query's result is shown (the web app's chart settings: which view, and the chart's
+    /// kind and columns). Opaque to the server, like a tab's `view`: kept and round-tripped
+    /// verbatim, so a saved query reopens with its chart and the app can change the shape without
+    /// a server release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viz: Option<serde_json::Value>,
 }
 
 /// serde `skip_serializing_if` helper: keep the JSON clean by omitting `false` bools.
@@ -469,6 +476,51 @@ impl WorkspaceStore for LocalStore {
 
 // ---- helpers --------------------------------------------------------------------------
 
+/// `text` with each `{{key}}` replaced by its variable's value, as the web app replaces them: the
+/// key is letters, digits, `_`, `.` and `-`, with spaces allowed inside the braces (`{{ city }}`),
+/// and a value is put in as it is, never resolved again. A `{{` that does not open such a key is
+/// text. `Err` names every key no variable sets, once each, in order: the server runs a saved
+/// query only as its author would have, never with a `{{key}}` left in it.
+pub fn resolve_vars(text: &str, vars: &[Variable]) -> std::result::Result<String, Vec<String>> {
+    let mut out = String::with_capacity(text.len());
+    let mut unknown: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("{{") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        // Space as the web app's `\s` reads it: any Unicode white space, a no-break space too.
+        let inner = after.trim_start();
+        let key_len = inner
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
+            .unwrap_or(inner.len());
+        let tail = inner[key_len..].trim_start();
+        if key_len > 0 && tail.starts_with("}}") {
+            let key = &inner[..key_len];
+            // The last variable of a key wins, as it does in the web app's map.
+            match vars.iter().rev().find(|v| v.key == key) {
+                Some(v) => out.push_str(&v.value),
+                None => {
+                    if !unknown.iter().any(|k| k == key) {
+                        unknown.push(key.to_string());
+                    }
+                }
+            }
+            rest = &tail[2..];
+        } else {
+            // Not a variable: keep the first brace and look again from the next character, so
+            // `{{{x}}` is a brace and then `{{x}}`, as the web app's pattern reads it.
+            out.push('{');
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    if unknown.is_empty() {
+        Ok(out)
+    } else {
+        Err(unknown)
+    }
+}
+
 /// Reject ids that aren't safe to use as a path component (defends the store against traversal via
 /// caller-supplied workspace/run ids).
 fn safe_id(id: &str) -> Result<&str> {
@@ -575,6 +627,52 @@ fn collect_parquet_window<T: parquet::file::reader::ChunkReader + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<Variable> {
+        pairs
+            .iter()
+            .map(|(k, v)| Variable {
+                key: k.to_string(),
+                value: v.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resolve_vars_replaces_keys_as_the_web_app_does() {
+        let v = vars(&[("city", "Oslo"), ("db.host", "h-1"), ("n", "{{city}}")]);
+        assert_eq!(
+            resolve_vars("WHERE city = '{{city}}' AND x = '{{ city }}'", &v).unwrap(),
+            "WHERE city = 'Oslo' AND x = 'Oslo'"
+        );
+        assert_eq!(
+            resolve_vars("pg://{{db.host}}/t", &v).unwrap(),
+            "pg://h-1/t"
+        );
+        // A value goes in as it is: never resolved a second time.
+        assert_eq!(resolve_vars("{{n}}", &v).unwrap(), "{{city}}");
+        // Not a key: text, kept.
+        assert_eq!(
+            resolve_vars("{ {city}} {{}} {{a b}} {{city", &v).unwrap(),
+            "{ {city}} {{}} {{a b}} {{city"
+        );
+        assert_eq!(resolve_vars("{{{city}}}", &v).unwrap(), "{Oslo}");
+        assert_eq!(resolve_vars("no braces", &[]).unwrap(), "no braces");
+        // Two variables of one key: the last, as the web app's map keeps the last it is given.
+        let twice = vars(&[("city", "Oslo"), ("city", "Lima")]);
+        assert_eq!(resolve_vars("{{city}}", &twice).unwrap(), "Lima");
+        // Any white space inside the braces, as `\s` matches it: a no-break space, a form feed.
+        assert_eq!(resolve_vars("{{\u{a0}city\u{c} }}", &v).unwrap(), "Oslo");
+    }
+
+    #[test]
+    fn resolve_vars_names_every_key_no_variable_sets_once() {
+        let v = vars(&[("city", "Oslo")]);
+        assert_eq!(
+            resolve_vars("{{from}} {{city}} {{to}} {{from}}", &v).unwrap_err(),
+            vec!["from".to_string(), "to".to_string()]
+        );
+    }
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -623,6 +721,7 @@ mod tests {
             pinned: false,
             flatten: None,
             json_path: None,
+            viz: Some(serde_json::json!({ "view": "chart", "chart": { "kind": "bar", "x": "city", "y": "n" } })),
         });
         ws.variables.push(Variable {
             key: "city".into(),
@@ -633,6 +732,11 @@ mod tests {
         assert!(saved.updated_at_ms >= saved.created_at_ms);
         // The new organizational fields round-trip through a reload.
         let reloaded = s.get(&ws.id).unwrap();
+        // A saved query's chart settings come back as they went in.
+        assert_eq!(
+            reloaded.saved_queries[0].viz.as_ref().unwrap()["chart"]["kind"],
+            "bar"
+        );
         assert_eq!(reloaded.connections[0].label, "events");
         assert!(reloaded.connections[0].pinned);
         assert_eq!(

@@ -3,9 +3,11 @@
 // file tree), and the run-history panel. The client tab model round-trips through the backend
 // `Tab.view` (opaque grid state), so open tabs + their sort/filter/sql survive a reload.
 import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode, type SyntheticEvent } from "react";
-import type { Conn, DiffReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
-import { Button, Chip, filterRows, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
+import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
+import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath, isDatabaseUri } from "./api";
+import { answerNote, ResultPane } from "./chart";
+import { asChart, type ChartSpec, type ResultMode } from "./chartmath";
 
 const VAR_RE = /\{\{\s*([\w.-]+)\s*\}\}/g;
 /** Substitute `{{key}}` with the workspace variable's value (client-side, Postman-style). Unknown
@@ -29,7 +31,9 @@ export type SubView = "Grid" | "Schema" | "Profile" | "Diff" | "SQL";
 
 export interface OpenTab {
   id: string;
-  kind: "data" | "result" | "compare" | "launcher";
+  /** `mart`: a mart's versions (`path` is its directory), never persisted. `drift`: the schema
+   *  variants across a directory of Parquet files (`path` is the directory), never persisted. */
+  kind: "data" | "result" | "compare" | "launcher" | "mart" | "drift";
   title: string;
   path: string;
   sub: SubView;
@@ -42,6 +46,10 @@ export interface OpenTab {
   /** The JSON records path the tab reads its source at (`/data`; `""` = the whole document), for
    *  the grid and the tab's SQL. Absent: the reader detects the records, as it does for any file. */
   jsonPath?: string;
+  /** How the SQL tab's result shows (a result tab's too), and the chart's settings. Kept with the
+   *  tab, and with a query saved from it. */
+  resultMode?: ResultMode;
+  chart?: ChartSpec;
   // transient (never persisted)
   sqlOut?: RunResponse | null;
   sqlErr?: string | null;
@@ -60,6 +68,15 @@ export interface OpenTab {
    *  leaves the last report as it was. */
   diffFor?: string;
   diffErrFor?: string;
+  /** The Drift tab's: the file last asked to be the reference (its path below the directory; null
+   *  for the variant the most files hold), the last report, the last error, and how long the last
+   *  report took to come. Never persisted: a drift is asked again when its tab is. */
+  driftRef?: string | null;
+  driftOut?: DriftReport | null;
+  driftErr?: string | null;
+  driftMs?: number;
+  /** A drift request is out for the tab: no other is asked until it answers. */
+  driftBusy?: boolean;
   // result tab (opened from history)
   runId?: string;
   run?: RunRecord;
@@ -92,11 +109,13 @@ export function agoStr(ms: number): string {
 }
 
 const DEFAULT_SQL = "SELECT * FROM t LIMIT 20";
-export function newDataTab(path: string, o: { connId?: string | null; sub?: SubView; sql?: string; title?: string; flatten?: boolean; jsonPath?: string | null } = {}): OpenTab {
+export function newDataTab(path: string, o: { connId?: string | null; sub?: SubView; sql?: string; title?: string; flatten?: boolean; jsonPath?: string | null;
+  resultMode?: ResultMode; chart?: ChartSpec } = {}): OpenTab {
   return {
     id: newTabId(), kind: "data", title: o.title || basename(path), path,
     sub: o.sub || "Grid", sort: null, filters: {}, sql: o.sql || DEFAULT_SQL, connId: o.connId ?? null,
     flatten: o.flatten || undefined, jsonPath: o.jsonPath ?? undefined,
+    resultMode: o.resultMode, chart: o.chart,
   };
 }
 
@@ -110,7 +129,8 @@ export function newLauncherTab(): OpenTab {
 }
 
 // ---- persistence: open tabs <-> backend Workspace.tabs (opaque view state) ----
-interface TabView { v: 1; path: string; sub: SubView; sort: Sort | null; filters: Filters; sql: string; title: string; flatten?: boolean; jsonPath?: string; }
+interface TabView { v: 1; path: string; sub: SubView; sort: Sort | null; filters: Filters; sql: string; title: string; flatten?: boolean; jsonPath?: string;
+  resultMode?: ResultMode; chart?: ChartSpec; }
 
 export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
   const persistable = tabs.filter((t) => t.kind === "data");
@@ -120,7 +140,8 @@ export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
       id: t.id, kind: "connection", ref_id: t.connId || "",
       // A diff is not kept, so a tab saved on it reopens on its grid — also on a server, or in an
       // older app, that has no Diff view.
-      view: { v: 1, path: t.path, sub: t.sub === "Diff" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath } satisfies TabView,
+      view: { v: 1, path: t.path, sub: t.sub === "Diff" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath,
+        resultMode: t.resultMode, chart: t.chart } satisfies TabView,
     })),
   };
 }
@@ -136,6 +157,8 @@ export function docToTabs(ws: Workspace): OpenTab[] {
       connId: t.ref_id || null, flatten: v.flatten === true,
       // `""` is a path (the whole document), so only a missing one means detected.
       jsonPath: typeof v.jsonPath === "string" ? v.jsonPath : undefined,
+      resultMode: v.resultMode === "chart" ? "chart" : undefined,
+      chart: asChart(v.chart),
     });
   }
   return out;
@@ -144,12 +167,16 @@ export function docToTabs(ws: Workspace): OpenTab[] {
 // ======================================================================
 // Workspace bar — title, switcher, and workspace-level actions
 // ======================================================================
-export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy }: {
+export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy, editing, onRenameDone, onDeleteDone }: {
   conn: Conn; engineName: string; sqlAvailable: boolean;
   workspaces: WsMeta[]; wsId: string | null;
   onSelect: (id: string) => void; onNew: () => void; onRename: () => void; onDelete: () => void;
   onExport: () => void; onImport: (file: File) => void; busy?: boolean;
+  /** The workspace's name being typed where the switcher was, or its deletion being asked. */
+  editing?: "name" | "delete" | null;
+  onRenameDone?: (typed: string | null) => void; onDeleteDone?: (yes: boolean) => void;
 }) {
+  const current = workspaces.find((w) => w.id === wsId);
   const header: CSSProperties = { display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap", padding: "var(--pad-chrome)", borderBottom: "var(--border-hairline)", background: "var(--panel)", flex: "0 0 auto" };
   return (
     <header style={header}>
@@ -165,8 +192,10 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
         </div>
       </div>
       <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>workspace</span>
-      <Select value={wsId || ""} onChange={onSelect} options={workspaces.map((w) => ({ value: w.id, label: w.name }))} title="switch workspace" style={{ minWidth: 160 }} />
-      <Button size="sm" onClick={onNew} title="new workspace">＋ New</Button>
+      {editing === "name" && current && onRenameDone
+        ? <InlineEdit key={current.id} value={current.name} label="workspace name" width={180} onDone={onRenameDone} />
+        : <Select value={wsId || ""} onChange={onSelect} options={workspaces.map((w) => ({ value: w.id, label: w.name }))} title="switch workspace" style={{ minWidth: 160 }} />}
+      <Button size="sm" onClick={onNew} title="new workspace: made at once, its name ready to type">＋ New</Button>
       <Button size="sm" onClick={onRename} disabled={!wsId} title="rename this workspace">Rename</Button>
       <Button size="sm" onClick={onExport} disabled={!wsId} title="download this workspace as a portable bundle">Export</Button>
       <label style={{ display: "inline-flex" }} title="import a workspace bundle">
@@ -174,7 +203,9 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
         <input type="file" accept=".json,application/json" style={{ display: "none" }}
           onChange={(e) => { const f = e.target.files && e.target.files[0]; if (f) onImport(f); e.currentTarget.value = ""; }} />
       </label>
-      <Button size="sm" onClick={onDelete} disabled={!wsId} title="delete this workspace">Delete</Button>
+      {editing === "delete" && current && onDeleteDone
+        ? <InlineConfirm question={`Delete "${current.name}", with its history and cached results?`} yes="Delete" onDone={onDeleteDone} />
+        : <Button size="sm" onClick={onDelete} disabled={!wsId} title="delete this workspace">Delete</Button>}
       <span style={{ flex: 1 }} />
       {busy && <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>saving…</span>}
       <ThemeToggle />
@@ -190,9 +221,11 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
 // ======================================================================
 // Tab strip — the open-tab bar
 // ======================================================================
-export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, onReorder }: {
+export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, onReorder, renamingId, onRenameDone }: {
   tabs: OpenTab[]; activeId: string | null; onSelect: (id: string) => void; onClose: (id: string) => void; onNew: () => void; onRename?: (id: string) => void;
   onReorder?: (fromId: string, toId: string) => void;
+  /** The tab whose title is being typed in place, and where the typing goes. */
+  renamingId?: string | null; onRenameDone?: (id: string, typed: string | null) => void;
 }) {
   const bar: CSSProperties = { display: "flex", alignItems: "stretch", gap: 0, borderBottom: "var(--border-hairline)", background: "var(--panel)", overflowX: "auto", flex: "0 0 auto" };
   const [dragId, setDragId] = useState<string | null>(null);
@@ -204,7 +237,7 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
         const isOver = onReorder && overId === t.id && dragId != null && dragId !== t.id;
         return (
           <div key={t.id} onClick={() => onSelect(t.id)} title={displayPath(t.path)}
-            draggable={!!onReorder}
+            draggable={!!onReorder && renamingId !== t.id}
             onDragStart={() => onReorder && setDragId(t.id)}
             onDragEnd={() => { setDragId(null); setOverId(null); }}
             onDragOver={(e) => { if (onReorder && dragId && dragId !== t.id) { e.preventDefault(); if (overId !== t.id) setOverId(t.id); } }}
@@ -214,8 +247,10 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
               boxShadow: isOver ? "inset 2px 0 0 0 var(--accent)" : undefined,
               opacity: dragId === t.id ? 0.5 : 1,
               background: active ? "var(--bg)" : "transparent", color: active ? "var(--fg)" : "var(--muted)", fontSize: "var(--text-12)", maxWidth: 220 }}>
-            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.sub === "SQL" ? "λ" : "▦"}</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>
+            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.kind === "mart" ? "◈" : t.kind === "drift" ? "≋" : t.sub === "SQL" ? "λ" : "▦"}</span>
+            {renamingId === t.id && onRenameDone
+              ? <InlineEdit value={t.title} label="tab title" width={150} onDone={(typed) => onRenameDone(t.id, typed)} />
+              : <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>}
             <span role="button" tabIndex={0} aria-label="close tab"
               onClick={(e) => { e.stopPropagation(); onClose(t.id); }}
               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onClose(t.id); } }}
@@ -229,9 +264,13 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
 }
 
 // ---- a hoverable sidebar row with optional pin / edit / delete actions ----
-function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, title, indent }: {
+function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, editing, title, indent, extra }: {
   icon: string; label: string; sub?: string; onClick: () => void; onDelete?: () => void;
   onPin?: () => void; pinned?: boolean; onEdit?: () => void; title?: string; indent?: boolean;
+  /** The description being typed in place, under the label. */
+  editing?: { value: string; onDone: (typed: string | null) => void };
+  /** One more action, shown on hover beside the others. */
+  extra?: { glyph: string; lbl: string; on: () => void };
 }) {
   const [hover, setHover] = useState(false);
   const act = (fn?: () => void) => (e: SyntheticEvent) => { e.stopPropagation(); fn && fn(); };
@@ -247,10 +286,13 @@ function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, t
       <span style={{ width: 14, textAlign: "center", color: "var(--muted)", flex: "0 0 auto" }}>{icon}</span>
       <span style={{ display: "flex", flexDirection: "column", overflow: "hidden", flex: 1 }}>
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
-        {sub && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub}</span>}
+        {editing
+          ? <InlineEdit value={editing.value} label="description" width="100%" onDone={editing.onDone} />
+          : sub && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub}</span>}
       </span>
       {(pinned || hover) && <IconBtn on={onPin} glyph={pinned ? "★" : "☆"} lbl={pinned ? "unpin" : "pin"} active={pinned} />}
       {hover && <IconBtn on={onEdit} glyph="✎" lbl="edit description" />}
+      {hover && extra && <IconBtn on={extra.on} glyph={extra.glyph} lbl={extra.lbl} />}
       {hover && <IconBtn on={onDelete} glyph="×" lbl="remove" />}
     </div>
   );
@@ -422,13 +464,21 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, ee, dbConnectionLimit }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, ee, dbConnectionLimit, onOpenInDagpane }: {
   ws: Workspace | null;
-  listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null }[] } | null;
+  listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
   onOpenConnection: (c: WsConnection) => void; onOpenQuery: (q: WsSavedQuery) => void;
   onRunFolder: (folder: string) => void;
+  /** Write a dagpane dashboard for a saved query; absent when the server cannot serve one. */
+  onOpenInDagpane?: (q: WsSavedQuery) => void;
   onOpenFile: (p: string) => void; onOpenDir: (d: string) => void;
+  /** Open a mart's versions. Absent when the server lists none (before protocol 1.6, or offline):
+   *  a mart's directory is then a folder, as any other. */
+  onOpenMart?: (d: string) => void;
+  /** Open the schema drift across a directory's Parquet files. Absent when the server answers no
+   *  `GET /v1/drift` (before protocol 1.8, or offline). */
+  onOpenDrift?: (d: string) => void;
   ee?: boolean;   // Lakeleto Cloud edition — lifts the open-source DB-connection cap
   /** Simultaneous DB connections the server allows; `null` = unlimited, `undefined` = not reported. */
   dbConnectionLimit?: number | null;
@@ -462,8 +512,11 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const queries = ws?.saved_queries || [];
   const variables = ws?.variables || [];
 
-  const editDesc = (kind: "conn" | "query", id: string, cur?: string | null) => {
-    const d = window.prompt("Description", cur || ""); if (d == null) return;
+  // The row whose description is being typed in place.
+  const [editingDesc, setEditingDesc] = useState<string | null>(null);
+  const editDesc = (kind: "conn" | "query", id: string, d: string | null) => {
+    setEditingDesc(null);
+    if (d == null) return;
     const val = d.trim() || null;
     if (kind === "conn") mutate((w) => ({ ...w, connections: w.connections.map((c) => (c.id === id ? { ...c, description: val } : c)) }));
     else mutate((w) => ({ ...w, saved_queries: w.saved_queries.map((q) => (q.id === id ? { ...q, description: val } : q)) }));
@@ -527,22 +580,34 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const queryRow = (q: WsSavedQuery, indent?: boolean) => (
     <SideRow key={q.id} icon="λ" label={q.name} sub={q.description || undefined} indent={indent}
       onClick={() => onOpenQuery(q)} onDelete={() => delQuery(q.id)} onPin={() => pinQuery(q.id)} pinned={q.pinned}
-      onEdit={() => editDesc("query", q.id, q.description)} title={q.sql} />
+      onEdit={() => setEditingDesc(q.id)} title={q.sql}
+      editing={editingDesc === q.id ? { value: q.description || "", onDone: (d) => editDesc("query", q.id, d) } : undefined}
+      extra={onOpenInDagpane ? { glyph: "◫", lbl: "open in dagpane: download a dashboard that reads this query live", on: () => onOpenInDagpane(q) } : undefined} />
   );
 
   // Each section rendered by id, so the order can be reordered + persisted.
   const sections: Record<string, { title: string; body: ReactNode; action?: ReactNode }> = {
     files: {
       title: `Files${listing ? ` · ${listing.entries.filter((e) => e.kind === "dir").length} dirs / ${listing.entries.filter((e) => e.kind === "file").length} files` : ""}`,
+      action: listing && onOpenDrift ? (
+        <span role="button" tabIndex={0} aria-label="schema drift of this folder"
+          title="Schema drift: the columns each of this folder's Parquet files holds, from their footers, and which ones differ"
+          onClick={(e) => { e.stopPropagation(); onOpenDrift(listing.dir); }}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onOpenDrift(listing.dir); } }}
+          style={{ cursor: "pointer", color: "var(--muted)", fontSize: "var(--text-ui)", lineHeight: 1, padding: "0 2px" }}>≋</span>
+      ) : undefined,
       body: listing ? (
         <div>
           {listing.parent != null && (
             <SideRow icon="↑" label=".. (up a folder)" onClick={() => onOpenDir(listing.parent!)} title={listing.parent} />
           )}
-          {listing.entries.map((e) => (
-            <SideRow key={e.path} icon={e.kind === "dir" ? "▸" : "▦"} label={e.name}
-              sub={e.kind === "dir" ? "folder — click to open" : undefined}
-              onClick={() => (e.kind === "dir" ? onOpenDir(e.path) : onOpenFile(e.path))} title={displayPath(e.path)} />
+          {listing.entries.map((e) => (e.kind === "dir" && e.format === "mart" && onOpenMart
+            ? <SideRow key={e.path} icon="◈" label={e.name} sub="mart — click for its versions"
+                onClick={() => onOpenMart(e.path)} title={displayPath(e.path)} />
+            : <SideRow key={e.path} icon={e.kind === "dir" ? "▸" : "▦"} label={e.name}
+                sub={e.kind === "dir" ? "folder — click to open" : undefined}
+                onClick={() => (e.kind === "dir" ? onOpenDir(e.path) : onOpenFile(e.path))} title={displayPath(e.path)}
+                extra={e.kind === "dir" && onOpenDrift ? { glyph: "≋", lbl: "schema drift: the columns each of this folder's Parquet files holds, from their footers", on: () => onOpenDrift(e.path) } : undefined} />
           ))}
           {listing.entries.length === 0 && listing.parent == null && <div style={hint}>Empty folder.</div>}
         </div>
@@ -751,10 +816,14 @@ export function HistoryPanel({ history, onOpenRun, onCompare, compareId, onRefre
 // ======================================================================
 // ResultView — a read-only grid over a cached run result (opened from history)
 // ======================================================================
-export function ResultView({ tab, onOpenRow, onSaveAsTable }: { tab: OpenTab; onOpenRow: (r: Row) => void;
-  /** Present when the server writes new tables; the button shows only for a run known to be whole. */
-  onSaveAsTable?: () => void }) {
+export function ResultView({ tab, onOpenRow, onSaveAsTable, tableName, tableHint, onPatch }: { tab: OpenTab; onOpenRow: (r: Row) => void;
+  /** Present when the server writes new tables; the button shows only for a run known to be whole.
+   * It is given the name typed in place, offered as `tableName`. */
+  onSaveAsTable?: (name: string) => void; tableName?: string; tableHint?: string;
+  /** Keeps the tab's table-or-chart choice and the chart's settings. */
+  onPatch: (p: Partial<OpenTab>) => void }) {
   const [search, setSearch] = useState("");
+  const [naming, setNaming] = useState(false);
   const pane: CSSProperties = { flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" };
   const meta: CSSProperties = { padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", color: "var(--muted)", fontSize: "var(--text-12)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
   const r = tab.run;
@@ -769,8 +838,10 @@ export function ResultView({ tab, onOpenRow, onSaveAsTable }: { tab: OpenTab; on
         <span style={{ flex: 1 }} />
         {tab.result && <div style={{ width: 180 }}><TextInput value={search} onChange={setSearch} placeholder="search…" size="sm" /></div>}
         {r && <span>{fmtInt(r.row_count)} rows · {r.duration_ms}ms · {agoStr(r.at_ms)}</span>}
-        {onSaveAsTable && r?.cached && r.truncated === false && (
-          <Button size="sm" onClick={onSaveAsTable} title="write this result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
+        {onSaveAsTable && r?.cached && r.truncated === false && (naming
+          ? <InlineEdit value={tableName ?? "results/result"} label="new table name" mono width={220} action="Save table" hint={tableHint}
+              onDone={(name) => { setNaming(false); if (name != null) onSaveAsTable(name); }} />
+          : <Button size="sm" onClick={() => setNaming(true)} title="write this result as a new Parquet table under the server's --write-dir (never replaces one)">Save as table…</Button>
         )}
         {onSaveAsTable && r?.cached && r.truncated === true && (
           <span title="the run stopped at its row cap, so its result is not the whole answer — run it again with a higher limit to save it">first {fmtInt(r.row_count)} rows only · not saveable</span>
@@ -779,8 +850,13 @@ export function ResultView({ tab, onOpenRow, onSaveAsTable }: { tab: OpenTab; on
       {tab.resultErr && <div style={{ padding: "var(--gutter)", color: "var(--err-fg)", fontSize: "var(--text-base)" }}>{tab.resultErr}</div>}
       {!tab.resultErr && tab.result && (
         <div style={{ overflow: "auto", minHeight: 0, padding: "var(--gutter)" }}>
-          <StatTable columns={tab.result.columns.map((c) => ({ key: c.name, label: c.name }))} rows={rows} onRowClick={onOpenRow} />
-          {search.trim() !== "" && <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", marginTop: 6 }}>{fmtInt(rows.length)} of {fmtInt(tab.result.rows.length)} rows match “{search}”</div>}
+          <ResultPane columns={tab.result.columns} rows={tab.result.rows} mode={tab.resultMode ?? "table"} chart={tab.chart}
+            onMode={(m) => onPatch({ resultMode: m })} onChart={(c) => onPatch({ chart: c })}
+            note={answerNote(tab.result.rows.length, r?.row_count, r?.truncated)}
+            table={<>
+              <StatTable columns={tab.result.columns.map((c) => ({ key: c.name, label: c.name }))} rows={rows} onRowClick={onOpenRow} />
+              {search.trim() !== "" && <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", marginTop: 6 }}>{fmtInt(rows.length)} of {fmtInt(tab.result.rows.length)} rows match “{search}”</div>}
+            </>} />
         </div>
       )}
       {!tab.resultErr && !tab.result && <div style={{ padding: "var(--gutter)", color: "var(--muted)" }}>loading cached result…</div>}

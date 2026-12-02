@@ -23,9 +23,53 @@
 //!   Parquet. Sent only when the table carries provenance; a client must not require it.
 //! - `1.3` — `GET /v1/diff`: what changed between two tables, as `lakeleto diff -o json` prints
 //!   it. A client shows it only when `GET /v1/engines` lists it in `endpoints`.
+//! - `1.4` — a column's distribution on `GET /v1/profile` and `GET /v1/stats`: `histogram` for a
+//!   numeric or temporal column, `top_values` for a text or boolean one
+//!   ([`crate::engine::distribution`]), and `values`, the count of non-null values a share of the
+//!   column is over. All three are absent when a profile has none to give, so a client must not
+//!   require them. And `viz` on a saved query: the web app's chart settings, kept verbatim and
+//!   absent from a query saved without a chart. And `GET /v1/workspaces/{id}/queries/{query_id}/
+//!   export`: a saved query's result, run on each request; listed in `endpoints` only where SQL
+//!   runs. And `distributions=false` on `GET /v1/profile`, which leaves them out (a remote
+//!   `diff` asks for it); a server from before ignores it and sends them. And `distributions=`
+//!   and `shift_threshold=` on `GET /v1/diff`: the report's `distributions`, absent without them,
+//!   and `distribution` among the kinds `found` lists.
+//! - `1.5` — marts ([`crate::mart`]): a path ending in `@latest` names a mart's latest promoted
+//!   version, on every route that takes a path, and a mart's unpromoted version is refused with
+//!   `403`. And the [`MART_HEADER`] on `GET /v1/export` of a mart's version. A name ending in
+//!   `@latest` that is not a mart's is refused, where a server before read a file by that name.
+//! - `1.6` — `GET /v1/mart?path=&limit=`: a mart's versions, newest first, each with its state
+//!   (`promoted`, `withdrawn`, `unpromoted`) and the record that promoted it, the checks it passed
+//!   among them, and what `@latest` resolves to. And `format: "mart"` on a mart's directory in
+//!   `GET /v1/list`, which is read as no table: a client opens `<mart>@latest`, or a version by
+//!   its path, and lists the versions with `GET /v1/mart`. A client shows versions only when
+//!   `GET /v1/engines` lists the endpoint in `endpoints`.
+//! - `1.7` — `HEAD /v1/export`: the headers and refusals of the `GET` with the same query, without
+//!   reading a row or taking a query place (before, a `HEAD` ran the whole export). And a weak
+//!   `ETag` on the export of a mart's version, `GET` and `HEAD` alike, that changes when what the
+//!   URL reads does and never comes back to a value it had: a dashboard reading `<mart>@latest`
+//!   asks a `HEAD` before each refresh and reads the rows only when it moved. Sent for a mart's
+//!   version only, and only when it can be made; a client must not require it.
+//! - `1.8` — `GET /v1/drift?path=&ref=`: the schema variants across a directory of Parquet files,
+//!   read from their footers, as `lakeleto drift -o json` prints them ([`crate::drift`]). A client
+//!   shows it only when `GET /v1/engines` lists it in `endpoints`.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.3";
+pub const PROTOCOL_VERSION: &str = "1.8";
+
+/// The response header `GET /v1/export` adds when the exported view is a version of a mart
+/// (`Lakeleto-Mart`): which version, and where it stands, as an
+/// [RFC 8941](https://www.rfc-editor.org/rfc/rfc8941) dictionary —
+///
+/// ```text
+/// lakeleto-mart: version="v20261130T040000Z", state="promoted"
+/// ```
+///
+/// `state` is `promoted`, or `withdrawn` for a version read by its name after it was withdrawn
+/// (`@latest` never resolves to one). It names what was read, so a dashboard reading
+/// `marts/revenue@latest` can say which version it shows. Members may be added; a client ignores
+/// members it does not know, and must not require the header.
+pub const MART_HEADER: &str = "lakeleto-mart";
 
 /// The response header `GET /v1/export` adds when the exported view is one table Lakeleto wrote
 /// (`Lakeleto-Provenance`): a summary of the provenance in the table's footer, as an
@@ -224,7 +268,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 3)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 8)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

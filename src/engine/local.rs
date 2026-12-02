@@ -19,9 +19,9 @@ use parquet::arrow::ProjectionMask;
 
 use super::flatten::{flatten_rows, flatten_schema};
 use super::{
-    apply_scan, build_table_schema, filter_batches, profile_columns, project_rows,
-    truncate_batches, Capabilities, ColumnProfile, Engine, FilterSpec, RowBatch, ScanResult,
-    ScanSpec, TableFiles, TableProfile, TableSchema,
+    apply_scan, build_table_schema, filter_batches, profile_columns, profile_columns_with,
+    project_rows, truncate_batches, Capabilities, ColumnProfile, Engine, FilterSpec,
+    ProfileOptions, RowBatch, ScanResult, ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -292,40 +292,66 @@ impl LocalReaderEngine {
     }
 
     /// Plan a table a catalog serves: load it through the catalog, as the call, and plan from the
-    /// metadata the catalog handed over. Also says whose credentials read the files, for a table in
-    /// an object store: `vended`, `catalog` or `ambient`.
+    /// metadata the catalog handed over, or through the catalog's own planner (a DuckLake's). Also
+    /// says whose credentials read the files, for a table in an object store: `vended`, `catalog`
+    /// or `ambient`, and the format the table is in.
     ///
-    /// A table whose metadata is in an object store is read through stores built from the
-    /// credentials the catalog decided on. One whose metadata is on this machine, which a catalog
+    /// A table whose files are in an object store is read through stores built from the
+    /// credentials the catalog decided on. One whose files are on this machine, which a catalog
     /// serving its own disk hands out, is planned from disk.
     #[cfg(feature = "catalog")]
     fn catalog_plan(
         &self,
         ctx: &RequestContext,
         source: &Source,
-    ) -> Result<(crate::iceberg::TablePlan, DataFiles, Option<&'static str>)> {
+    ) -> Result<(crate::iceberg::TablePlan, DataFiles, CatalogRead)> {
         let loaded = self.catalog_table(ctx, source)?;
-        match loaded.place {
-            CatalogPlace::Store(stores, credentials) => {
-                let plan = crate::iceberg::plan_metadata_in_store(
-                    &loaded.table,
-                    &loaded.metadata,
-                    &stores,
-                    ctx,
-                )
-                .map_err(|e| read_with(e, &loaded.reference, credentials))?;
-                Ok((plan, DataFiles::Store(stores), Some(credentials)))
+        let format = loaded.format();
+        match (loaded.how, loaded.place) {
+            (Planned::By(planner), CatalogPlace::Store(stores, credentials)) => {
+                let read = |path: &std::path::Path| stores.get(&path.to_string_lossy());
+                let plan = planner
+                    .plan(ctx, &read)
+                    .map_err(|e| read_with(e, &loaded.reference, credentials))?;
+                Ok((
+                    plan,
+                    DataFiles::Store(stores),
+                    CatalogRead::new(Some(credentials), format),
+                ))
             }
-            CatalogPlace::Local(dir) => Ok((
-                crate::iceberg::plan_metadata_local(&dir, &loaded.metadata)?,
+            (Planned::By(planner), CatalogPlace::Local(_)) => {
+                let read = |path: &std::path::Path| {
+                    std::fs::read(path)
+                        .map(bytes::Bytes::from)
+                        .map_err(EngineError::Io)
+                };
+                Ok((
+                    planner.plan(ctx, &read)?,
+                    DataFiles::Local,
+                    CatalogRead::new(None, format),
+                ))
+            }
+            (Planned::Metadata(metadata), CatalogPlace::Store(stores, credentials)) => {
+                let plan =
+                    crate::iceberg::plan_metadata_in_store(&loaded.table, &metadata, &stores, ctx)
+                        .map_err(|e| read_with(e, &loaded.reference, credentials))?;
+                Ok((
+                    plan,
+                    DataFiles::Store(stores),
+                    CatalogRead::new(Some(credentials), format),
+                ))
+            }
+            (Planned::Metadata(metadata), CatalogPlace::Local(dir)) => Ok((
+                crate::iceberg::plan_metadata_local(&dir, &metadata)?,
                 DataFiles::Local,
-                None,
+                CatalogRead::new(None, format),
             )),
         }
     }
 
     /// A table a catalog serves, described by its metadata at snapshot `at`: loaded as
-    /// [`Self::catalog_plan`] loads it, with the same credentials.
+    /// [`Self::catalog_plan`] loads it, with the same credentials. A table its catalog plans
+    /// itself is described from the catalog's database alone, so no file is read.
     #[cfg(feature = "catalog")]
     fn catalog_describe(
         &self,
@@ -333,34 +359,59 @@ impl LocalReaderEngine {
         source: &Source,
         at: Option<&crate::snapshot::SnapshotRef>,
     ) -> Result<crate::snapshot::TableMetadata> {
-        let loaded = self.catalog_table(ctx, source)?;
+        let reference = crate::catalog::CatalogRef::parse(&source.path.to_string_lossy())?;
+        let handle = self.catalogs.load_table(ctx, &reference)?;
+        if let Some(planner) = &handle.planner {
+            return planner.describe(ctx, at);
+        }
+        let loaded = self.catalog_handle(ctx, reference, handle)?;
+        let Planned::Metadata(metadata) = &loaded.how else {
+            unreachable!("a handle with no planner is planned from its metadata")
+        };
         match loaded.place {
             CatalogPlace::Store(stores, credentials) => crate::iceberg::describe_metadata_in_store(
                 &loaded.table,
-                &loaded.metadata,
+                metadata,
                 &stores,
                 ctx,
                 at,
             )
             .map_err(|e| read_with(e, &loaded.reference, credentials)),
-            CatalogPlace::Local(dir) => {
-                crate::iceberg::describe_metadata_local(&dir, &loaded.metadata, at)
-            }
+            CatalogPlace::Local(dir) => crate::iceberg::describe_metadata_local(&dir, metadata, at),
         }
     }
 
-    /// Load a table through the catalog that serves it, as the call: its current metadata, its
-    /// root, and where its files are read from, with whose credentials.
+    /// Load a table through the catalog that serves it, as the call: its current metadata (or
+    /// its catalog's planner), its root, and where its files are read from, with whose
+    /// credentials.
     #[cfg(feature = "catalog")]
     fn catalog_table(&self, ctx: &RequestContext, source: &Source) -> Result<CatalogTable> {
-        use crate::catalog::TableStorage;
         let reference = crate::catalog::CatalogRef::parse(&source.path.to_string_lossy())?;
         let handle = self.catalogs.load_table(ctx, &reference)?;
-        let metadata = handle.metadata.clone().ok_or_else(|| {
-            EngineError::Other(format!("{reference}: the catalog handed over no metadata"))
-        })?;
+        self.catalog_handle(ctx, reference, handle)
+    }
+
+    /// [`Self::catalog_table`] for the handle its catalog returned.
+    #[cfg(feature = "catalog")]
+    fn catalog_handle(
+        &self,
+        ctx: &RequestContext,
+        reference: crate::catalog::CatalogRef,
+        handle: crate::catalog::TableHandle,
+    ) -> Result<CatalogTable> {
+        use crate::catalog::TableStorage;
         let location = handle.location.to_string_lossy().into_owned();
-        let table = table_root(&metadata, &location);
+        let (how, table) = match &handle.planner {
+            // The catalog plans the table, and its location is the table's directory.
+            Some(planner) => (Planned::By(planner.clone()), location.clone()),
+            None => {
+                let metadata = handle.metadata.clone().ok_or_else(|| {
+                    EngineError::Other(format!("{reference}: the catalog handed over no metadata"))
+                })?;
+                let table = table_root(&metadata, &location);
+                (Planned::Metadata(metadata), table)
+            }
+        };
         if crate::source::is_object_uri(&location) {
             let options: std::borrow::Cow<'_, crate::objstore::StoreOptions> = match &handle.storage
             {
@@ -381,7 +432,7 @@ impl LocalReaderEngine {
             let stores = crate::objstore::Stores::new(&options);
             return Ok(CatalogTable {
                 reference,
-                metadata,
+                how,
                 table,
                 place: CatalogPlace::Store(stores, credentials),
             });
@@ -394,7 +445,7 @@ impl LocalReaderEngine {
         })?;
         Ok(CatalogTable {
             reference,
-            metadata,
+            how,
             table,
             place: CatalogPlace::Local(dir),
         })
@@ -459,6 +510,10 @@ impl LocalReaderEngine {
         f: impl FnOnce(Input<'_>) -> Result<T>,
     ) -> Result<T> {
         source.require_decodable()?;
+        // A table in a ZIP archive: the member's bytes, inflated as they are read.
+        if let Some(member) = &source.member {
+            return crate::format::archive::with_member(&source.path, member, f);
+        }
         if let Some(codec) = source.codec {
             let stored = if source.is_remote() {
                 Stored::Object(Arc::from(self.remote_object(ctx, source)?))
@@ -518,7 +573,7 @@ impl LocalReaderEngine {
             return self.remote_schema(ctx, source);
         }
         if is_parquet_dataset(source) {
-            return self.dataset_schema(source);
+            return self.dataset_schema(ctx, source);
         }
         match source.format {
             Format::Parquet => {
@@ -680,8 +735,12 @@ impl LocalReaderEngine {
     /// union of every file's columns in first-seen order (all nullable, since a file may omit a
     /// column), plus the summed row count. A column that appears with **conflicting types** across
     /// files is a schema mismatch and errors — the cross-file schema diff.
-    fn dataset_schema(&self, source: &Source) -> Result<(SchemaRef, Option<u64>)> {
-        let layout = self.dataset_layout(source)?;
+    fn dataset_schema(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> Result<(SchemaRef, Option<u64>)> {
+        let layout = self.dataset_layout(ctx, source)?;
         Ok((layout.full, layout.rows))
     }
 
@@ -690,7 +749,9 @@ impl LocalReaderEngine {
     /// `key=value` directory names (as `Utf8`, appended after the data columns). Conflicting types
     /// for a data column across files is an error. A partition key that collides with a real data
     /// column is dropped (the file's own column wins), so partition names never shadow data.
-    fn dataset_layout(&self, source: &Source) -> Result<DatasetLayout> {
+    /// Each file is opened through [`crate::confine::open`], confined to `ctx`'s root as it is
+    /// opened.
+    fn dataset_layout(&self, ctx: &RequestContext, source: &Source) -> Result<DatasetLayout> {
         let files = crate::source::list_parquet_files(&source.path);
         if files.is_empty() {
             return Err(EngineError::UnsupportedFormat {
@@ -702,8 +763,9 @@ impl LocalReaderEngine {
         let mut part_keys: Vec<String> = Vec::new();
         let mut total: i64 = 0;
         for f in &files {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)
-                .map_err(EngineError::parquet)?;
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
+                    .map_err(EngineError::parquet)?;
             total += builder.metadata().file_metadata().num_rows().max(0);
             for field in builder.schema().fields() {
                 match index.get(field.name()) {
@@ -755,7 +817,7 @@ impl LocalReaderEngine {
         offset: usize,
         limit: usize,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let layout = self.dataset_layout(source)?;
+        let layout = self.dataset_layout(ctx, source)?;
         let files = crate::source::list_parquet_files(&source.path);
         let mut batches = Vec::new();
         let mut to_skip = offset;
@@ -767,8 +829,9 @@ impl LocalReaderEngine {
             // Per file, not per row: a dataset can be thousands of files, and this is the
             // boundary at which abandoning the read costs nothing already read.
             ctx.check()?;
-            let mut builder = ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)
-                .map_err(EngineError::parquet)?;
+            let mut builder =
+                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
+                    .map_err(EngineError::parquet)?;
             let frows = builder.metadata().file_metadata().num_rows().max(0) as usize;
             if to_skip >= frows {
                 to_skip -= frows; // whole file precedes the window
@@ -816,6 +879,9 @@ impl LocalReaderEngine {
         limit: usize,
         filters: Option<&[FilterSpec]>,
     ) -> Result<(SchemaRef, Vec<arrow_array::RecordBatch>)> {
+        if let Some(schema) = plan.empty_schema()? {
+            return Ok((schema, Vec::new()));
+        }
         // Deletes shift positions so they take the slower read-from-start path; delete-free
         // tables keep the footer-skip fast path (with row-group skipping when filtered).
         let (base_schema, batches) = if plan.has_deletes() {
@@ -881,6 +947,9 @@ impl LocalReaderEngine {
                     min: None,
                     max: None,
                     sample: Vec::new(),
+                    values: None,
+                    histogram: None,
+                    top_values: None,
                 });
                 continue;
             }
@@ -919,6 +988,9 @@ impl LocalReaderEngine {
                 min,
                 max,
                 sample: Vec::new(),
+                values: None,
+                histogram: None,
+                top_values: None,
             });
         }
         if !any_stats {
@@ -979,6 +1051,9 @@ impl LocalReaderEngine {
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
     ) -> Result<(SchemaRef, Option<u64>)> {
+        if let Some(schema) = plan.empty_schema()? {
+            return Ok((schema, Some(0)));
+        }
         if plan.files.is_empty() {
             return Err(EngineError::UnsupportedFormat {
                 detail: format!("iceberg table {} has no data files", source.display()),
@@ -995,6 +1070,9 @@ impl LocalReaderEngine {
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
     ) -> Result<SchemaRef> {
+        if let Some(schema) = plan.empty_schema()? {
+            return Ok(schema);
+        }
         let first = plan
             .files
             .first()
@@ -1370,14 +1448,16 @@ fn table_files(
     if source.format == Format::Iceberg {
         let (plan, _) = engine.iceberg_plan(ctx, source)?;
         // A data file the reader skips (ORC, Avro) is still the table's, of a size not known.
+        // Rows a catalog keeps in its own database are in no file.
         let skipped = plan.skipped_non_parquet as u64;
+        let stored = || plan.files.iter().filter(|f| f.contents.is_none());
         let bytes = if skipped > 0 {
             None
         } else {
-            plan.files.iter().map(|f| f.size).sum()
+            stored().map(|f| f.size).sum()
         };
         return Ok(TableFiles {
-            files: Some(plan.files.len() as u64 + skipped),
+            files: Some(stored().count() as u64 + skipped),
             bytes,
             updated_ms: plan.committed_ms,
         });
@@ -1596,10 +1676,47 @@ fn read_with(
 #[cfg(feature = "catalog")]
 struct CatalogTable {
     reference: crate::catalog::CatalogRef,
-    metadata: bytes::Bytes,
+    how: Planned,
     /// The table's root, which relative paths in its metadata resolve against.
     table: String,
     place: CatalogPlace,
+}
+
+#[cfg(feature = "catalog")]
+impl CatalogTable {
+    /// The format the table is in, as reads report it.
+    fn format(&self) -> &'static str {
+        match &self.how {
+            Planned::Metadata(_) => Format::Iceberg.as_str(),
+            Planned::By(planner) => planner.format(),
+        }
+    }
+}
+
+/// How a catalog's table is planned: from the Iceberg metadata its catalog handed over, or by its
+/// catalog (a DuckLake's).
+#[cfg(feature = "catalog")]
+enum Planned {
+    Metadata(bytes::Bytes),
+    By(std::sync::Arc<dyn crate::catalog::PlanTable>),
+}
+
+/// What a read of a catalog's table reports beside its rows: whose credentials read its files,
+/// when they are in an object store, and the format it is in.
+#[cfg(feature = "catalog")]
+struct CatalogRead {
+    credentials: Option<&'static str>,
+    format: &'static str,
+}
+
+#[cfg(feature = "catalog")]
+impl CatalogRead {
+    fn new(credentials: Option<&'static str>, format: &'static str) -> CatalogRead {
+        CatalogRead {
+            credentials,
+            format,
+        }
+    }
 }
 
 /// Where a catalog's table is read from: an object store, with whose credentials (`vended`,
@@ -1621,9 +1738,16 @@ enum DataFiles {
 
 #[cfg(any(feature = "iceberg", feature = "delta"))]
 impl DataFiles {
-    /// Open one of an Iceberg plan's data files: its footer is read, its rows are not yet.
+    /// Open one of an Iceberg plan's data files: its footer is read, its rows are not yet. A file
+    /// the plan holds the bytes of (rows a catalog keeps itself) is read from them.
     #[cfg(feature = "iceberg")]
     fn open(&self, file: &crate::iceberg::DataFileEntry) -> Result<ParquetFile> {
+        if let Some(bytes) = &file.contents {
+            return Ok(ParquetFile::Memory(
+                ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                    .map_err(EngineError::parquet)?,
+            ));
+        }
         self.open_at(&file.path, file.size)
     }
 
@@ -1650,6 +1774,9 @@ impl DataFiles {
 #[cfg(any(feature = "iceberg", feature = "delta"))]
 enum ParquetFile {
     Local(ParquetRecordBatchReaderBuilder<File>),
+    /// A file whose bytes the plan holds: rows a DuckLake catalog keeps in its own database.
+    #[cfg(feature = "iceberg")]
+    Memory(ParquetRecordBatchReaderBuilder<bytes::Bytes>),
     #[cfg(feature = "object-store")]
     Remote(
         parquet::arrow::ParquetRecordBatchStreamBuilder<
@@ -1694,6 +1821,7 @@ impl ParquetFile {
     fn schema(&self) -> &SchemaRef {
         match self {
             ParquetFile::Local(builder) => builder.schema(),
+            ParquetFile::Memory(builder) => builder.schema(),
             #[cfg(feature = "object-store")]
             ParquetFile::Remote(builder) => builder.schema(),
         }
@@ -1702,6 +1830,8 @@ impl ParquetFile {
     fn metadata(&self) -> &Arc<parquet::file::metadata::ParquetMetaData> {
         match self {
             ParquetFile::Local(builder) => builder.metadata(),
+            #[cfg(feature = "iceberg")]
+            ParquetFile::Memory(builder) => builder.metadata(),
             #[cfg(feature = "object-store")]
             ParquetFile::Remote(builder) => builder.metadata(),
         }
@@ -1720,6 +1850,15 @@ impl ParquetFile {
     ) -> Result<()> {
         match self {
             ParquetFile::Local(builder) => {
+                for batch in rows.apply(builder).build().map_err(EngineError::parquet)? {
+                    ctx.check()?;
+                    if !each(batch.map_err(EngineError::arrow)?)? {
+                        break;
+                    }
+                }
+            }
+            #[cfg(feature = "iceberg")]
+            ParquetFile::Memory(builder) => {
                 for batch in rows.apply(builder).build().map_err(EngineError::parquet)? {
                     ctx.check()?;
                     if !each(batch.map_err(EngineError::arrow)?)? {
@@ -1854,7 +1993,10 @@ impl Engine for LocalReaderEngine {
         };
         let mut described = described?;
         described.source = source.display();
-        described.format = source.format.as_str().to_string();
+        // A catalog that plans its tables itself says what format they are in.
+        if described.format.is_empty() {
+            described.format = source.format.as_str().to_string();
+        }
         described.engine = self.name().to_string();
         Ok(described)
     }
@@ -1887,17 +2029,19 @@ impl Engine for LocalReaderEngine {
             let row_count = self.row_count(ctx, source)?;
             let mut ts = build_table_schema(source, self.name(), row_count, &schema);
             ts.records_path = file.records_path;
+            ts.read_as = file.read_as;
             return Ok(ts);
         }
         #[cfg(feature = "catalog")]
         if source.is_catalog() {
-            // Through the catalog, which also says whose credentials read the files: every read
-            // of a catalog table reports it.
-            let (plan, files, credentials) = self.catalog_plan(ctx, source)?;
+            // Through the catalog, which also says whose credentials read the files (every read
+            // of a catalog table reports it) and the format the table is in.
+            let (plan, files, read) = self.catalog_plan(ctx, source)?;
             let (schema, row_count) = self.iceberg_schema_and_count(ctx, source, &plan, &files)?;
             let schema = flatten_schema(&schema, source.flatten)?;
             let mut ts = build_table_schema(source, self.name(), row_count, &schema);
-            ts.credentials = credentials.map(str::to_string);
+            ts.credentials = read.credentials.map(str::to_string);
+            ts.format = read.format.to_string();
             return Ok(ts);
         }
         let (schema, row_count) = self.open_schema(ctx, source)?;
@@ -1918,6 +2062,16 @@ impl Engine for LocalReaderEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
+        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
+    }
+
+    fn profile_with(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        scan_limit: usize,
+        with: ProfileOptions,
+    ) -> Result<TableProfile> {
         ctx.check()?;
         // `scan_limit == 0` selects the near-instant footer-statistics path (Parquet only):
         // exact whole-file row count / null counts / min / max, no row scan (distinct + samples
@@ -1929,7 +2083,7 @@ impl Engine for LocalReaderEngine {
         let (schema, batches) = self.read_batches(ctx, source, Some(scan_limit))?;
         let (schema, batches) = flatten_rows(schema, batches, source.flatten)?;
         let scanned_rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let columns = profile_columns(&schema, &batches)?;
+        let columns = profile_columns_with(&schema, &batches, with)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),
