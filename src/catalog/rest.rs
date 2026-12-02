@@ -14,14 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use object_store::aws::{AwsAuthorizer, AwsCredentialProvider};
-use object_store::client::{HttpRequest, HttpRequestBody};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use url::Url;
 
-use super::config::{CatalogConfig, SigV4};
+use super::config::CatalogConfig;
 use crate::context::RequestContext;
 use crate::error::{CancelReason, EngineError, Result};
 
@@ -71,59 +69,12 @@ enum Login {
         server: Url,
         scope: String,
     },
-    /// Every request signed with AWS SigV4 (`rest.sigv4-enabled`), as AWS Glue's and S3 Tables'
-    /// Iceberg REST endpoints require. `keys` are the catalog's own, when configured; without
-    /// them each call signs as its own identity, or, when it carries none and `machine` is set
-    /// (`rest.signing-identity = "machine"`), as this machine.
-    SigV4 {
-        region: String,
-        service: String,
-        keys: Option<AwsCredentialProvider>,
-        machine: bool,
-    },
 }
 
 #[derive(Default)]
 struct State {
     server: Option<Arc<ServerConfig>>,
     token: Option<Token>,
-    /// This process's AWS credentials, for a SigV4 catalog called with no identity of its own
-    /// when the catalog lets this machine sign: built once, so a provider that caches (instance
-    /// metadata, web identity) is asked once.
-    ambient_aws: Option<AwsCredentialProvider>,
-}
-
-/// `url` with its query in AWS's strict encoding: every byte but `A-Z a-z 0-9 - _ . ~` as
-/// `%XX`, a space as `%20` and never `+`. SigV4 signs the query as it is sent, and readings of a
-/// form-encoded one differ: object_store's signer decodes `+` to a space, AWS's own SDKs sign it as
-/// written, and `*` and `~` are encoded the other way round. Sent strictly encoded, the query is
-/// the same under every reading, so the signature is too.
-fn strict_query(mut url: Url) -> Url {
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    if pairs.is_empty() {
-        return url;
-    }
-    let encode = |text: &str| -> String {
-        let mut out = String::with_capacity(text.len());
-        for &b in text.as_bytes() {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                out.push(b as char);
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-        out
-    };
-    let query = pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    url.set_query(Some(&query));
-    url
 }
 
 /// A bearer token from the client-credentials flow, and when to fetch the next one.
@@ -168,7 +119,6 @@ pub(crate) struct StorageCredential {
 }
 
 /// One listing: at most [`LIST_CAP`] names, and whether the catalog had more.
-#[derive(Default)]
 pub(crate) struct Names {
     pub(crate) names: Vec<String>,
     pub(crate) truncated: bool,
@@ -194,58 +144,34 @@ impl RestCatalog {
             .ok_or_else(|| invalid("no `uri`".into()))?
             .trim_end_matches('/');
         let base = Url::parse(uri).map_err(|e| invalid(format!("`uri` `{uri}`: {e}")))?;
-        let sigv4 = config.sigv4().map_err(invalid)?;
-        let login = if let Some(SigV4 {
-            region,
-            service,
-            keys,
-            machine,
-        }) = sigv4
-        {
-            Login::SigV4 {
-                region,
-                service,
-                machine,
-                keys: keys.map(|(key_id, secret_key, token)| {
-                    Arc::new(object_store::StaticCredentialProvider::new(
-                        object_store::aws::AwsCredential {
-                            key_id,
-                            secret_key,
-                            token,
-                        },
-                    )) as AwsCredentialProvider
-                }),
-            }
-        } else {
-            match (config.get("token"), config.get("credential")) {
-                (Some(token), _) => Login::Token(token.to_string()),
-                (None, Some(credential)) => {
-                    let (id, secret) = match credential.split_once(':') {
-                        Some((id, secret)) => (Some(id.to_string()), secret.to_string()),
-                        None => (None, credential.to_string()),
-                    };
-                    let server = match config.get("oauth2-server-uri") {
-                        Some(server) => Url::parse(server)
-                            .map_err(|e| invalid(format!("`oauth2-server-uri` `{server}`: {e}")))?,
-                        None => {
-                            eprintln!(
+        let login = match (config.get("token"), config.get("credential")) {
+            (Some(token), _) => Login::Token(token.to_string()),
+            (None, Some(credential)) => {
+                let (id, secret) = match credential.split_once(':') {
+                    Some((id, secret)) => (Some(id.to_string()), secret.to_string()),
+                    None => (None, credential.to_string()),
+                };
+                let server = match config.get("oauth2-server-uri") {
+                    Some(server) => Url::parse(server)
+                        .map_err(|e| invalid(format!("`oauth2-server-uri` `{server}`: {e}")))?,
+                    None => {
+                        eprintln!(
                             "lakeleto: catalog `{name}` has no `oauth2-server-uri`, so it logs in \
                              at the catalog's own /v1/oauth/tokens, which the Iceberg REST spec \
                              deprecates for removal. Set `oauth2-server-uri` to your identity \
                              provider's token endpoint."
                         );
-                            join(&base, &["v1", "oauth", "tokens"])
-                        }
-                    };
-                    Login::Client {
-                        id,
-                        secret,
-                        server,
-                        scope: config.get("scope").unwrap_or("catalog").to_string(),
+                        join(&base, &["v1", "oauth", "tokens"])
                     }
+                };
+                Login::Client {
+                    id,
+                    secret,
+                    server,
+                    scope: config.get("scope").unwrap_or("catalog").to_string(),
                 }
-                (None, None) => Login::None,
             }
+            (None, None) => Login::None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -446,20 +372,12 @@ impl RestCatalog {
 
     /// Fresh credentials for the table, for a store whose vended ones are about to expire: from
     /// the credentials endpoint when the catalog advertises one, else by loading the table again.
-    /// Asked as `identity`, the identity of the call that loaded the table, so a catalog that
-    /// signs as its caller renews as that caller.
     pub(crate) async fn refresh_credentials(
         &self,
         namespace: &[String],
         table: &str,
-        identity: Option<&crate::objstore::StoreOptions>,
     ) -> Result<(Vec<StorageCredential>, BTreeMap<String, String>)> {
-        let ctx = match identity {
-            Some(identity) => RequestContext::detached().with_store_options(identity.clone()),
-            None => RequestContext::detached(),
-        };
-        let ctx = Some(&ctx);
-        let server = self.server_config(ctx).await?;
+        let server = self.server_config(None).await?;
         if server.supports(CREDENTIALS_ENDPOINT) {
             let url = server.url(
                 &self.base,
@@ -471,12 +389,12 @@ impl RestCatalog {
                     "credentials",
                 ],
             );
-            let body = self.get_json(ctx, url.clone(), true).await?;
+            let body = self.get_json(None, url.clone(), true).await?;
             let creds = storage_credentials(&body).map_err(|e| self.bad_response(&url, e))?;
             return Ok((creds, BTreeMap::new()));
         }
         let loaded = self
-            .load_table_async(ctx, namespace, table)
+            .load_table_async(None, namespace, table)
             .await?
             .ok_or_else(|| {
                 EngineError::Io(std::io::Error::new(
@@ -553,10 +471,6 @@ impl RestCatalog {
         url: Url,
         delegate: bool,
     ) -> Result<(StatusCode, Bytes)> {
-        let url = match self.login {
-            Login::SigV4 { .. } => strict_query(url),
-            _ => url,
-        };
         let mut renewed = false;
         loop {
             let bearer = self.bearer(ctx).await?;
@@ -569,19 +483,6 @@ impl RestCatalog {
                     .map_err(|_| self.refused("its token is not a valid header value"))?;
                 value.set_sensitive(true);
                 headers.insert(AUTHORIZATION, value);
-            }
-            // Signed last, over exactly the headers sent, and again on every attempt: a signature
-            // carries its time, and the catalog refuses one more than five minutes old.
-            if let Login::SigV4 {
-                region,
-                service,
-                keys,
-                ..
-            } = &self.login
-            {
-                headers = self
-                    .sign(ctx, &method, &url, headers, region, service, keys.as_ref())
-                    .await?;
             }
             let request = self
                 .http
@@ -599,162 +500,11 @@ impl RestCatalog {
         }
     }
 
-    /// `headers` with an AWS SigV4 signature for `method` `url` and an empty body added, as the
-    /// catalog's own keys or, without them, [`Self::signing_identity`]. The credentials are
-    /// fetched within the call's deadline.
-    ///
-    /// The empty body is the request's own: [`Self::send`] takes no body and attaches none, so
-    /// every catalog request is a read. A request that ever carried one would have to be signed
-    /// over it, its hash in `x-amz-content-sha256`.
-    #[allow(clippy::too_many_arguments)]
-    async fn sign(
-        &self,
-        ctx: Option<&RequestContext>,
-        method: &Method,
-        url: &Url,
-        headers: HeaderMap,
-        region: &str,
-        service: &str,
-        keys: Option<&AwsCredentialProvider>,
-    ) -> Result<HeaderMap> {
-        // A call already cancelled asks for no credentials.
-        if let Some(ctx) = ctx {
-            ctx.check()?;
-        }
-        let provider = match keys {
-            Some(keys) => keys.clone(),
-            None => self.signing_identity(ctx, region)?,
-        };
-        let deadline = ctx.and_then(RequestContext::remaining);
-        let budget = deadline.map_or(REQUEST_TIMEOUT, |left| left.min(REQUEST_TIMEOUT));
-        let credential = match tokio::time::timeout(budget, provider.get_credential()).await {
-            Ok(Ok(credential)) => credential,
-            // Not a refusal: the catalog was never asked. A missing credential is this machine's
-            // to fix, and says so rather than reading as a 403 from the catalog.
-            Ok(Err(e)) => {
-                return Err(EngineError::Other(format!(
-                    "catalog `{}`: Lakeleto has no AWS credentials to sign its requests with \
-                     ({e}). Set `client.access-key-id` and `client.secret-access-key` for the \
-                     catalog, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run where web \
-                     identity, the container credentials endpoint or instance metadata provides \
-                     them",
-                    self.name()
-                )))
-            }
-            Err(_) if deadline.is_some_and(|left| left <= budget) => {
-                return Err(EngineError::Cancelled(CancelReason::Deadline))
-            }
-            Err(_) => {
-                return Err(EngineError::Other(format!(
-                    "catalog `{}`: no AWS credentials arrived within {} s to sign its requests \
-                     with",
-                    self.name(),
-                    budget.as_secs()
-                )))
-            }
-        };
-        // The key id and session token go into headers, and object_store panics on one that
-        // cannot. The catalog's own keys were checked at load; a provider's arrive only now.
-        let sendable =
-            |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic());
-        if !sendable(&credential.key_id)
-            || credential.token.as_deref().is_some_and(|t| !sendable(t))
-        {
-            return Err(EngineError::Other(format!(
-                "catalog `{}`: the AWS credentials to sign with hold a space or a character that \
-                 cannot go in a request header",
-                self.name()
-            )));
-        }
-        let mut request = HttpRequest::new(HttpRequestBody::from(Bytes::new()));
-        *request.method_mut() = method.clone();
-        *request.uri_mut() = url
-            .as_str()
-            .parse()
-            .map_err(|e| self.refused(&format!("cannot sign {}: {e}", self.show(url))))?;
-        *request.headers_mut() = headers;
-        AwsAuthorizer::new(&credential, service, region).authorize(&mut request, None);
-        let mut signed = std::mem::take(request.headers_mut());
-        // The session token is a credential, and goes wherever `uri` points: kept out of logs.
-        for name in [AUTHORIZATION.as_str(), "x-amz-security-token"] {
-            if let Some(value) = signed.get_mut(name) {
-                value.set_sensitive(true);
-            }
-        }
-        Ok(signed)
-    }
-
-    /// Whose AWS credentials sign for a call with no catalog keys.
-    ///
-    /// - **The call's identity**, when it names a credential source of its own: a provider, keys,
-    ///   web identity, a container credentials endpoint.
-    /// - **This machine's**, only when the catalog says so (`rest.signing-identity = "machine"`):
-    ///   for a call that carries no identity, or one whose identity names nothing of its own but
-    ///   reads this process's environment. Renewing a table's credentials follows the same rule,
-    ///   as the call that loaded it.
-    ///
-    /// Anything else is declined before a request is sent: an identity for another cloud, one that
-    /// names part of a source (environment or not), one that names nothing and reads no
-    /// environment (object_store would sign either as the host's instance role), and this
-    /// machine's credentials where the catalog has not opted in. With the opt-in, an identity that
-    /// reads this machine's environment and names nothing of a source signs as whatever this
-    /// machine's chain finds, the host's role included.
-    fn signing_identity(
-        &self,
-        ctx: Option<&RequestContext>,
-        region: &str,
-    ) -> Result<AwsCredentialProvider> {
-        use crate::objstore::{aws_signer, aws_signs_as_machine, AwsSigner, StoreOptions};
-        let machine = matches!(self.login, Login::SigV4 { machine: true, .. });
-        // An identity that cannot sign for AWS is declined; keys that do not make a credential
-        // (an id with no secret) are a local error. Either way the catalog was never asked.
-        let local = |whose: &str, e: EngineError| match e {
-            EngineError::Forbidden(why) => {
-                self.not_signed(&format!("cannot sign with {whose} identity: {why}"))
-            }
-            other => EngineError::Other(format!(
-                "catalog `{}`: cannot sign with {whose} identity: {other}",
-                self.name()
-            )),
-        };
-        if let Some(options) = ctx.and_then(RequestContext::store_options) {
-            // Decided before anything is built, so a broken `AWS_*` variable on this machine
-            // cannot speak for a catalog that would not have used it.
-            if !machine && aws_signs_as_machine(options).map_err(|e| local("the call's", e))? {
-                return Err(self.not_signed(
-                    "the call's identity names no AWS credential of its own and reads this \
-                     machine's environment, and this catalog does not sign as this machine. Set \
-                     `rest.signing-identity = \"machine\"` for the catalog to allow it",
-                ));
-            }
-            let (AwsSigner::Own(provider) | AwsSigner::Machine(provider)) =
-                aws_signer(options, region).map_err(|e| local("the call's", e))?;
-            return Ok(provider);
-        }
-        if !machine {
-            return Err(self.not_signed(
-                "the call carries no AWS identity, and this catalog does not sign as this \
-                 machine. Set `rest.signing-identity = \"machine\"` to sign with this machine's \
-                 AWS credentials, or `client.access-key-id` and `client.secret-access-key` for \
-                 the catalog",
-            ));
-        }
-        let mut state = self.lock();
-        if let Some(provider) = &state.ambient_aws {
-            return Ok(provider.clone());
-        }
-        let (AwsSigner::Own(provider) | AwsSigner::Machine(provider)) =
-            aws_signer(&StoreOptions::from_env(), region)
-                .map_err(|e| local("this machine's", e))?;
-        state.ambient_aws = Some(provider.clone());
-        Ok(provider)
-    }
-
     /// The bearer token to send, if the catalog takes one: the configured token, or one from the
     /// client-credentials flow, fetched again before it expires.
     async fn bearer(&self, ctx: Option<&RequestContext>) -> Result<Option<String>> {
         let (id, secret, server, scope) = match &self.login {
-            Login::None | Login::SigV4 { .. } => return Ok(None),
+            Login::None => return Ok(None),
             Login::Token(token) => return Ok(Some(token.clone())),
             Login::Client {
                 id,
@@ -889,14 +639,6 @@ impl RestCatalog {
             )),
             _ => EngineError::Remote(format!("catalog `{name}`: {what}: {status}: {reason}")),
         }
-    }
-
-    /// A request Lakeleto declined to sign. Nothing was sent, so this is not the catalog's refusal.
-    fn not_signed(&self, detail: &str) -> EngineError {
-        EngineError::Forbidden(format!(
-            "catalog `{}`: Lakeleto did not sign the request: {detail}",
-            self.name()
-        ))
     }
 
     fn refused(&self, detail: &str) -> EngineError {
@@ -1168,49 +910,6 @@ fn dotted(namespace: &[String], table: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A call cancelled by the time a request is signed (between pages, say) asks for no
-    /// credentials: here fetching them would fail, a web identity token file that is not there,
-    /// and the call reports its cancellation instead.
-    #[test]
-    fn a_call_cancelled_before_signing_asks_for_no_credentials() {
-        let catalog = RestCatalog::new(
-            CatalogConfig::new("lab")
-                .unwrap()
-                .with("uri", "https://glue.us-east-1.amazonaws.com/iceberg")
-                .with("warehouse", "111122223333")
-                .with("rest.sigv4-enabled", "true")
-                .with("rest.signing-region", "us-east-1")
-                .with("rest.signing-name", "glue"),
-        )
-        .unwrap();
-        let token = crate::CancelToken::new();
-        token.cancel();
-        let ctx = RequestContext::detached()
-            .with_cancel(token)
-            .with_store_options(
-                crate::objstore::StoreOptions::empty()
-                    .with_config("aws_web_identity_token_file", "/nonexistent/lakeleto-token")
-                    .with_config("aws_role_arn", "arn:aws:iam::111122223333:role/tenant"),
-            );
-        let url = Url::parse("https://glue.us-east-1.amazonaws.com/iceberg/v1/config").unwrap();
-        let signed = crate::objstore::block_on(catalog.sign(
-            Some(&ctx),
-            &Method::GET,
-            &url,
-            HeaderMap::new(),
-            "us-east-1",
-            "glue",
-            None,
-        ));
-        let Err(err) = signed else {
-            panic!("a cancelled call is not signed");
-        };
-        assert!(
-            matches!(err, EngineError::Cancelled(CancelReason::Requested)),
-            "{err}"
-        );
-    }
 
     fn server(body: Value) -> ServerConfig {
         let config = CatalogConfig::new("prod")

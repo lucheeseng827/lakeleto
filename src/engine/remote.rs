@@ -35,7 +35,7 @@
 //! | trait method | request | response |
 //! |---|---|---|
 //! | `schema` | `GET /v1/schema?path=&format=` | JSON [`TableSchema`] |
-//! | `profile` | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON [`TableProfile`] |
+//! | `profile` | `GET /v1/profile?path=&format=&scan=` | JSON [`TableProfile`] |
 //! | `preview` | `GET /v1/preview?path=&format=&limit=` | **Arrow IPC stream** |
 //! | `query` / `query_capped` | `POST /v1/query` `{sql, tables[], limit?}` | **Arrow IPC stream** |
 //!
@@ -52,9 +52,7 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use super::{
-    Capabilities, Engine, NamedSource, ProfileOptions, RowBatch, TableProfile, TableSchema,
-};
+use super::{Capabilities, Engine, NamedSource, RowBatch, TableProfile, TableSchema};
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::source::{is_database_uri, Format, Source};
@@ -456,33 +454,14 @@ impl Engine for RemoteEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
-        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
-    }
-
-    fn profile_with(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        scan_limit: usize,
-        with: ProfileOptions,
-    ) -> Result<TableProfile> {
         // Forward the scan limit so `--fast` (scan=0, footer-stats) and `--scan N` reach the
         // server instead of silently falling back to the server's default scan.
-        let mut params = vec![("scan", scan_limit.to_string())];
-        // Asked for only when declined, so a default profile is the request it always was. A
-        // peer from before protocol 1.4 ignores the parameter and computes them anyway; they
-        // are dropped here, so the answer is the same whichever peer gave it.
-        if !with.distributions {
-            params.push(("distributions", "false".to_string()));
-        }
-        let mut profile: TableProfile = self.get_json(ctx, "v1/profile", source, &params)?;
-        if !with.distributions {
-            for column in &mut profile.columns {
-                column.histogram = None;
-                column.top_values = None;
-            }
-        }
-        Ok(profile)
+        self.get_json(
+            ctx,
+            "v1/profile",
+            source,
+            &[("scan", scan_limit.to_string())],
+        )
     }
 
     fn query(&self, ctx: &RequestContext, sql: &str, tables: &[NamedSource]) -> Result<RowBatch> {

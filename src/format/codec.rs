@@ -279,7 +279,7 @@ pub(crate) fn undecodable(what: &str, codec: Codec) -> EngineError {
 }
 
 /// The message for a read that went past `cap`.
-pub(crate) fn too_large(uri: &str, cap: u64) -> String {
+fn too_large(uri: &str, cap: u64) -> String {
     format!(
         "{uri} decompresses to more than {cap} bytes, the most Lakeleto decompresses a file to \
          (`--max-decompressed`)"

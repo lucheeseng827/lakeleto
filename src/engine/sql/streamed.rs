@@ -159,10 +159,6 @@ pub(super) enum At {
     /// A compressed file or object, its bytes the decompressed ones, at most `--max-decompressed`
     /// of them a pass.
     Decompressed(Arc<Decompressed>),
-    /// A table inside a ZIP archive, its bytes the member's, inflated, at most
-    /// `--max-decompressed` of them a pass.
-    #[cfg(feature = "zip")]
-    Member(Arc<crate::format::archive::Member>),
 }
 
 impl At {
@@ -172,8 +168,6 @@ impl At {
             At::File(path) => Input::File(path),
             At::Object(object) => Input::Object(object.as_ref()),
             At::Decompressed(file) => Input::Object(file.as_ref()),
-            #[cfg(feature = "zip")]
-            At::Member(member) => Input::Object(member.as_ref()),
         }
     }
 
@@ -181,8 +175,6 @@ impl At {
     fn or_too_large(&self, e: EngineError) -> EngineError {
         match self {
             At::Decompressed(file) => file.or_too_large(e),
-            #[cfg(feature = "zip")]
-            At::Member(member) => member.or_too_large(e),
             At::File(_) | At::Object(_) => e,
         }
     }
@@ -195,8 +187,6 @@ impl std::fmt::Display for At {
             At::File(path) => write!(f, "{}", path.display()),
             At::Object(object) => f.write_str(object.uri()),
             At::Decompressed(file) => f.write_str(file.uri()),
-            #[cfg(feature = "zip")]
-            At::Member(member) => f.write_str(crate::format::RemoteObject::uri(member.as_ref())),
         }
     }
 }

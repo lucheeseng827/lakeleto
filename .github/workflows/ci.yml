@@ -9,8 +9,7 @@
 #                      `flight`, and on the database drivers without `sql`; the Flight SQL server
 #                      under Python's ADBC driver (pinned).
 #   frontend-dist-gate the committed SPA bundle (frontend/dist, embedded by rust-embed) must match
-#                      a fresh `npm ci && npm run build` of frontend/src; `npm test` runs the SPA's
-#                      pure-module tests (frontend/test) first.
+#                      a fresh `npm ci && npm run build` of frontend/src.
 #
 # The release feature set is read from release.yml's `FEATURES`, the set the binaries, the image
 # and the installers are built with, so what is tested here cannot drift from what ships.
@@ -161,11 +160,6 @@ jobs:
 
       - name: Install (locked)
         run: npm ci
-
-      # Node's test runner over the SPA's pure modules (frontend/test), as TypeScript with its
-      # types stripped (Node 22.18+): no build and no package.
-      - name: Unit tests (pure modules)
-        run: npm test
 
       # `npm run build` is `tsc -b && vite build`, so a type error fails here first.
       - name: Build the SPA

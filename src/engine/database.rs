@@ -66,9 +66,8 @@ use sqlx::Executor;
 use sqlx::{Column, Row, TypeInfo};
 
 use super::{
-    build_table_schema, profile_columns_with, truncate_batches, Capabilities, Engine, FilterOp,
-    FilterSpec, NamedSource, ProfileOptions, RowBatch, ScanResult, ScanSpec, TableProfile,
-    TableSchema,
+    build_table_schema, profile_columns, truncate_batches, Capabilities, Engine, FilterOp,
+    FilterSpec, NamedSource, RowBatch, ScanResult, ScanSpec, TableProfile, TableSchema,
 };
 use crate::context::{DbCredentials, RequestContext};
 use crate::error::{EngineError, Result};
@@ -296,35 +295,20 @@ fn pg_pools() -> &'static Mutex<HashMap<String, (PgPool, Instant)>> {
 /// pool-level guarantee SQLite gets from `read_only(true)`.
 #[cfg(feature = "postgres")]
 fn get_pg_pool(conn_url: &str) -> Result<PgPool> {
-    cached_pg_pool(conn_url, conn_url, || pg_options(conn_url))
-}
-
-/// The connection options `conn_url` gives, as sqlx reads them (its `PG*` variables included).
-#[cfg(feature = "postgres")]
-fn pg_options(conn_url: &str) -> Result<PgConnectOptions> {
-    PgConnectOptions::from_str(conn_url).map_err(|e| {
-        EngineError::Query(format!(
-            "invalid postgres connection url `{}`: {e}",
-            safe(conn_url)
-        ))
-    })
-}
-
-/// The read-only pool cached under `key`, opened from the options `options` makes for
-/// `conn_url` when there is none. As [`get_pg_pool`], whose pools are keyed by their URL.
-#[cfg(feature = "postgres")]
-fn cached_pg_pool(
-    key: &str,
-    conn_url: &str,
-    options: impl FnOnce() -> Result<PgConnectOptions>,
-) -> Result<PgPool> {
     let mut guard = pg_pools()
         .lock()
         .map_err(|e| EngineError::Other(format!("database pool cache poisoned: {e}")))?;
-    cached_pool(&mut guard, key, || {
-        // Startup `options` are applied by the server before the first query runs, so every
-        // statement on every connection from this pool is read-only at the source.
-        let opts = options()?.options([("default_transaction_read_only", "on")]);
+    cached_pool(&mut guard, conn_url, || {
+        let opts = PgConnectOptions::from_str(conn_url)
+            .map_err(|e| {
+                EngineError::Query(format!(
+                    "invalid postgres connection url `{}`: {e}",
+                    safe(conn_url)
+                ))
+            })?
+            // Startup `options` are applied by the server before the first query runs, so every
+            // statement on every connection from this pool is read-only at the source.
+            .options([("default_transaction_read_only", "on")]);
         let pool = runtime()
             .block_on(async {
                 PgPoolOptions::new()
@@ -1079,16 +1063,6 @@ impl Engine for DatabaseEngine {
         source: &Source,
         scan_limit: usize,
     ) -> Result<TableProfile> {
-        self.profile_with(ctx, source, scan_limit, ProfileOptions::default())
-    }
-
-    fn profile_with(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        scan_limit: usize,
-        with: ProfileOptions,
-    ) -> Result<TableProfile> {
         // Pre-flight only. sqlx's `fetch_all` is one opaque await inside the shared
         // runtime's `block_on`, so a context that fires mid-query is not observed until it
         // returns — unlike the local reader, which checks per file and per batch. Bounding
@@ -1106,7 +1080,7 @@ impl Engine for DatabaseEngine {
         );
         let rb = fetch_batch(&uri, &sql, &[])?;
         let scanned_rows = rb.num_rows() as u64;
-        let columns = profile_columns_with(&rb.schema, &rb.batches, with)?;
+        let columns = profile_columns(&rb.schema, &rb.batches)?;
         Ok(TableProfile {
             source: source.display(),
             engine: self.name().to_string(),
@@ -2407,240 +2381,6 @@ fn mysql_count_value(rows: &[MySqlRow]) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
-// A database that holds another format's metadata
-// ---------------------------------------------------------------------------------------
-
-/// A read-only connection to a SQLite or Postgres database that holds a table format's metadata:
-/// a DuckLake catalog. It reuses this module's pools, so it is read-only the same way a database
-/// source is (SQLite opened `read_only`, Postgres sessions `default_transaction_read_only`), and
-/// every message names the URL with its password redacted.
-#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
-pub(crate) enum MetaDb {
-    #[cfg(feature = "sqlite")]
-    Sqlite(SqlitePool),
-    #[cfg(feature = "postgres")]
-    Postgres(PgPool),
-}
-
-/// The pool for the Postgres a DuckLake catalog is in, its connections made with
-/// [`metadata_pg_options`]. Cached apart from a database source's pools (every other caller of
-/// [`get_pg_pool`]), which connect as their URL asks: the same URL named by both is reached each
-/// one's way.
-#[cfg(all(feature = "catalog", feature = "postgres"))]
-fn metadata_pg_pool(url: &str) -> Result<PgPool> {
-    cached_pg_pool(&format!("metadata\u{1f}{url}"), url, || {
-        metadata_pg_options(url)
-    })
-}
-
-/// The connection options for the Postgres a DuckLake catalog is in. One on this machine (see
-/// [`pg_on_this_machine`]) is reached as `url` asks. One off it is held to verified TLS
-/// (`verify-full`) whatever `url` or `PGSSLMODE` asks: never `prefer`, sqlx's default, which goes
-/// on in plaintext when the server offers no TLS, and so sends the login to whatever answers.
-/// The server's certificate is checked for the host `url` names (or its `hostaddr`, which sqlx
-/// connects to in the host's place), against Mozilla's roots and the certificates in
-/// `sslrootcert` (or `PGSSLROOTCERT`), when given.
-///
-/// # Errors
-///
-/// [`EngineError::Forbidden`] when `url` (or `PGSSLMODE`) asks `sslmode=disable` for a server off
-/// this machine; [`EngineError::Query`] for a URL sqlx cannot read.
-#[cfg(all(feature = "catalog", feature = "postgres"))]
-pub(crate) fn metadata_pg_options(url: &str) -> Result<PgConnectOptions> {
-    let options = pg_options(url)?;
-    if pg_on_this_machine(&options) {
-        return Ok(options);
-    }
-    if matches!(options.get_ssl_mode(), sqlx::postgres::PgSslMode::Disable) {
-        return Err(EngineError::Forbidden(format!(
-            "`sslmode=disable` (in `{}` or `PGSSLMODE`) is refused for a Postgres off this \
-             machine: a catalog's connections to one are held to verified TLS. Only a Unix socket \
-             or a loopback address (`127.0.0.1`, `::1`) is reached without it",
-            safe(url)
-        )));
-    }
-    Ok(options.ssl_mode(sqlx::postgres::PgSslMode::VerifyFull))
-}
-
-/// Whether a connection made with `options` stays on this machine: over a Unix socket, or to a
-/// literal loopback address (`127.0.0.1`, `[::1]`). Not the name `localhost`, which a resolver
-/// decides. `hostaddr`, which sqlx connects to in place of the host, counts as the host.
-#[cfg(all(feature = "catalog", feature = "postgres"))]
-fn pg_on_this_machine(options: &PgConnectOptions) -> bool {
-    let host = options.get_host();
-    // A host that is a directory is the socket's, as sqlx reads it.
-    if options.get_socket().is_some() || host.starts_with('/') {
-        return true;
-    }
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// One value a [`MetaDb`] query returned.
-#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum MetaVal {
-    Null,
-    Int(i64),
-    Float(f64),
-    /// Postgres's `boolean`; SQLite has none.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    Bool(bool),
-    Text(String),
-    Bytes(Vec<u8>),
-}
-
-#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
-impl MetaVal {
-    pub(crate) fn int(&self) -> Option<i64> {
-        match self {
-            MetaVal::Int(v) => Some(*v),
-            MetaVal::Bool(b) => Some(i64::from(*b)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn text(&self) -> Option<&str> {
-        match self {
-            MetaVal::Text(v) => Some(v),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
-impl MetaDb {
-    /// Open (or reuse) the database at `url`: `sqlite:///path/to/file` or `postgres://…`. Nothing
-    /// is created: a SQLite file that does not exist is an error.
-    pub(crate) fn open(url: &str) -> Result<MetaDb> {
-        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-        match scheme.as_deref() {
-            #[cfg(feature = "sqlite")]
-            Some("sqlite") => Ok(MetaDb::Sqlite(get_pool(url)?)),
-            #[cfg(feature = "postgres")]
-            Some("postgres" | "postgresql") => Ok(MetaDb::Postgres(metadata_pg_pool(url)?)),
-            #[cfg(not(feature = "sqlite"))]
-            Some("sqlite") => Err(dialect_not_built("sqlite", "sqlite")),
-            #[cfg(not(feature = "postgres"))]
-            Some("postgres" | "postgresql") => Err(dialect_not_built("postgres", "postgres")),
-            _ => Err(EngineError::Other(format!(
-                "`{}` is not a SQLite or Postgres URL",
-                safe(url)
-            ))),
-        }
-    }
-
-    /// Whether this is Postgres, whose SQL differs from SQLite's in places.
-    pub(crate) fn is_postgres(&self) -> bool {
-        match self {
-            #[cfg(feature = "sqlite")]
-            MetaDb::Sqlite(_) => false,
-            #[cfg(feature = "postgres")]
-            MetaDb::Postgres(_) => true,
-        }
-    }
-
-    /// Run `sql`, whose parameters are written `?` and bound in order, and return every row.
-    pub(crate) fn rows(&self, sql: &str, params: &[MetaParam]) -> Result<Vec<Vec<MetaVal>>> {
-        let bound: Vec<Bound> = params
-            .iter()
-            .map(|p| match p {
-                MetaParam::Int(v) => Bound::Int(*v),
-                MetaParam::Text(v) => Bound::Text(v.clone()),
-            })
-            .collect();
-        match self {
-            #[cfg(feature = "sqlite")]
-            MetaDb::Sqlite(pool) => fetch_all(pool, sql, &bound)?
-                .iter()
-                .map(|row| (0..row.len()).map(|i| sqlite_meta_val(row, i)).collect())
-                .collect(),
-            #[cfg(feature = "postgres")]
-            MetaDb::Postgres(pool) => pg_fetch_all(pool, &numbered_params(sql), &bound)?
-                .iter()
-                .map(|row| (0..row.len()).map(|i| pg_meta_val(row, i)).collect())
-                .collect(),
-        }
-    }
-}
-
-/// A value bound to a [`MetaDb`] query.
-#[cfg(all(feature = "catalog", any(feature = "sqlite", feature = "postgres")))]
-#[derive(Debug, Clone)]
-pub(crate) enum MetaParam {
-    Int(i64),
-    Text(String),
-}
-
-/// `?` placeholders as Postgres writes them: `$1`, `$2`, …. The SQL this is given is this crate's
-/// own, with no `?` inside a literal.
-#[cfg(all(feature = "catalog", feature = "postgres"))]
-fn numbered_params(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len() + 8);
-    let mut n = 0;
-    for c in sql.chars() {
-        if c == '?' {
-            n += 1;
-            out.push_str(&format!("${n}"));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-#[cfg(all(feature = "catalog", feature = "sqlite"))]
-fn sqlite_meta_val(row: &SqliteRow, i: usize) -> Result<MetaVal> {
-    use sqlx::ValueRef;
-    let raw = row
-        .try_get_raw(i)
-        .map_err(|e| EngineError::Query(e.to_string()))?;
-    if raw.is_null() {
-        return Ok(MetaVal::Null);
-    }
-    let kind = raw.type_info().name().to_ascii_uppercase();
-    let err = |e: sqlx::Error| EngineError::Query(e.to_string());
-    Ok(match kind.as_str() {
-        "INTEGER" | "BOOLEAN" | "INT" | "BIGINT" => MetaVal::Int(row.try_get(i).map_err(err)?),
-        "REAL" | "FLOAT" | "DOUBLE" => MetaVal::Float(row.try_get(i).map_err(err)?),
-        "BLOB" => MetaVal::Bytes(row.try_get(i).map_err(err)?),
-        _ => MetaVal::Text(row.try_get(i).map_err(err)?),
-    })
-}
-
-#[cfg(all(feature = "catalog", feature = "postgres"))]
-fn pg_meta_val(row: &PgRow, i: usize) -> Result<MetaVal> {
-    use sqlx::ValueRef;
-    let raw = row
-        .try_get_raw(i)
-        .map_err(|e| EngineError::Query(e.to_string()))?;
-    if raw.is_null() {
-        return Ok(MetaVal::Null);
-    }
-    let kind = raw.type_info().name().to_ascii_uppercase();
-    let err = |e: sqlx::Error| EngineError::Query(e.to_string());
-    Ok(match kind.as_str() {
-        "INT8" => MetaVal::Int(row.try_get(i).map_err(err)?),
-        "INT4" => MetaVal::Int(row.try_get::<i32, _>(i).map_err(err)?.into()),
-        "INT2" => MetaVal::Int(row.try_get::<i16, _>(i).map_err(err)?.into()),
-        "FLOAT8" => MetaVal::Float(row.try_get(i).map_err(err)?),
-        "FLOAT4" => MetaVal::Float(row.try_get::<f32, _>(i).map_err(err)?.into()),
-        "BOOL" => MetaVal::Bool(row.try_get(i).map_err(err)?),
-        "BYTEA" => MetaVal::Bytes(row.try_get(i).map_err(err)?),
-        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => MetaVal::Text(row.try_get(i).map_err(err)?),
-        other => {
-            return Err(EngineError::Query(format!(
-                "a metadata column of Postgres type {other} is not read: cast it to text"
-            )))
-        }
-    })
-}
-
-// ---------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------
 
@@ -3337,70 +3077,5 @@ mod pool_cache_tests {
             "the continuously used pool must survive eviction"
         );
         assert_eq!(cache.len(), MAX_CACHED_POOLS);
-    }
-}
-
-/// sqlx reads its `PG*` variables into every connection's options, so these run without
-/// `PGSSLMODE` or `PGHOST` set.
-#[cfg(all(test, feature = "catalog", feature = "postgres"))]
-mod metadata_tls_tests {
-    use super::{metadata_pg_options, pg_on_this_machine, pg_options};
-    use sqlx::postgres::PgSslMode;
-
-    /// A catalog's Postgres off this machine is reached over TLS checked for its name, whatever
-    /// the URL asks; one on it, as the URL asks. `localhost` is a name, which a resolver decides.
-    #[test]
-    fn a_catalogs_postgres_off_this_machine_is_held_to_verify_full() {
-        for url in [
-            "postgres://u:p@db.example.com/lake",
-            "postgres://u:p@db.example.com/lake?sslmode=prefer",
-            "postgres://u:p@db.example.com/lake?sslmode=allow",
-            "postgres://u:p@db.example.com/lake?sslmode=require",
-            "postgres://u:p@db.example.com/lake?sslmode=verify-ca",
-            "postgres://u:p@localhost/lake",
-            "postgres://u:p@10.1.2.3:6432/lake",
-            "postgres://u:p@[2001:db8::1]/lake",
-            // `hostaddr` is where sqlx connects, in place of the host.
-            "postgres://u:p@localhost/lake?hostaddr=192.0.2.7",
-        ] {
-            let options = metadata_pg_options(url).unwrap();
-            assert!(!pg_on_this_machine(&options), "{url}");
-            assert!(
-                matches!(options.get_ssl_mode(), PgSslMode::VerifyFull),
-                "{url}: {:?}",
-                options.get_ssl_mode()
-            );
-        }
-        for url in [
-            "postgres://u:p@127.0.0.1/lake",
-            "postgres://u:p@127.8.9.10:5433/lake",
-            "postgres://u:p@[::1]/lake",
-            "postgres://u:p@db.example.com/lake?hostaddr=127.0.0.1",
-            "postgres://u:p@localhost/lake?host=/var/run/postgresql",
-            "postgres://u:p@%2Fvar%2Frun%2Fpostgresql/lake",
-        ] {
-            let asked = pg_options(url).unwrap();
-            let options = metadata_pg_options(url).unwrap();
-            assert!(pg_on_this_machine(&options), "{url}");
-            assert_eq!(
-                format!("{:?}", options.get_ssl_mode()),
-                format!("{:?}", asked.get_ssl_mode()),
-                "{url}: as asked"
-            );
-        }
-    }
-
-    /// `sslmode=disable` is refused off this machine, and the refusal never repeats the password.
-    #[test]
-    fn sslmode_disable_is_refused_off_this_machine_only() {
-        let err = metadata_pg_options("postgres://u:hunter2@db.example.com/lake?sslmode=disable")
-            .unwrap_err()
-            .to_string();
-        assert!(err.starts_with("forbidden:"), "{err}");
-        assert!(err.contains("held to verified TLS"), "{err}");
-        assert!(!err.contains("hunter2"), "{err}");
-        let options =
-            metadata_pg_options("postgres://u:hunter2@127.0.0.1/lake?sslmode=disable").unwrap();
-        assert!(matches!(options.get_ssl_mode(), PgSslMode::Disable));
     }
 }

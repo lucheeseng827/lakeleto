@@ -15,9 +15,7 @@ use lakeleto::objstore::StoreOptions;
 
 /// A stand-in for S3 over objects held in memory: path-style `HEAD` and `GET` of `/bucket/key`,
 /// ranged `GET`s and `If-Match`, as `object_store`'s S3 client sends them unsigned. It logs the
-/// requests made, and counts the body bytes it sent. A clone is another handle on the same server,
-/// for a request hook to change what it serves.
-#[derive(Clone)]
+/// requests made, and counts the body bytes it sent.
 pub struct FakeS3 {
     addr: SocketAddr,
     state: Arc<State>,
@@ -38,8 +36,6 @@ struct State {
     cut: Mutex<Vec<String>>,
     /// Key prefixes answered `403 Forbidden`, listings of them included.
     refused: Mutex<Vec<String>>,
-    /// Key prefixes whose `GET`s alone are answered `403 Forbidden`.
-    refused_gets: Mutex<Vec<String>>,
 }
 
 /// An object's bytes, and the ETag a request names them by.
@@ -147,17 +143,6 @@ impl FakeS3 {
         self.state.refused.lock().unwrap().push(prefix.to_string());
     }
 
-    /// Answer each `GET` of a key under `prefix` `403 Forbidden`, and its `HEAD` as before: as S3
-    /// does for an SSE-KMS object once the credential loses `kms:Decrypt`, which only a `GET` asks
-    /// for.
-    pub fn refuse_gets(&self, prefix: &str) {
-        self.state
-            .refused_gets
-            .lock()
-            .unwrap()
-            .push(prefix.to_string());
-    }
-
     /// Forget the requests and bytes counted so far.
     pub fn reset(&self) {
         self.state.requests.lock().unwrap().clear();
@@ -248,14 +233,7 @@ fn serve(stream: TcpStream, state: &State) {
             hook(&logged);
         }
         state.requests.lock().unwrap().push(logged);
-        let get_refused = method == "GET"
-            && state
-                .refused_gets
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|prefix| key.starts_with(prefix.as_str()));
-        if get_refused || refused(state, &key) {
+        if refused(state, &key) {
             if respond(&mut out, "403 Forbidden", &[], &[], None).is_err() {
                 return;
             }
