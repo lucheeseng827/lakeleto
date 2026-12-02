@@ -2,17 +2,20 @@
 // folder" runner, and a two-run compare (diff) view. Kept together since they're all overlays or
 // full-pane views composed from the design-system primitives.
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import type { QueryResp, RunRecord, RunResponse, Row, WsConnection } from "./api";
+import type { Listing, QueryResp, RunRecord, RunResponse, Row, WsConnection } from "./api";
 import { displayPath } from "./api";
-import { Button, cellText, Chip, TextInput, Textarea } from "./components";
+import { Button, cellText, Chip, Textarea } from "./components";
+import { PathInput } from "./PathInput";
 import { type OpenTab } from "./workspace";
 
 /** The `+` "new tab" start page: open a data source, or start a query on a saved connection. */
-export function LauncherView({ connections, onOpenPath, onNewQuery, onBrowse }: {
+export function LauncherView({ connections, onOpenPath, onNewQuery, onBrowse, list }: {
   connections: WsConnection[];
   onOpenPath: (path: string) => void;
   onNewQuery: (conn: WsConnection) => void;
   onBrowse: () => void;
+  /** Lists a folder, for the path box's suggestions; without it the box takes typed paths only. */
+  list?: (dir: string) => Promise<Listing>;
 }) {
   const [path, setPath] = useState("");
   const open = () => { const p = path.trim(); if (p) onOpenPath(p); };
@@ -32,13 +35,14 @@ export function LauncherView({ connections, onOpenPath, onNewQuery, onBrowse }: 
           <label style={label}>Open a source</label>
           <div style={{ display: "flex", gap: 8 }}>
             <div style={{ flex: 1 }}>
-              <TextInput value={path} onChange={setPath} placeholder="C:\path\to\data.parquet   ·   s3://bucket/events.parquet"
-                onKeyDown={(e) => { if (e.key === "Enter") open(); }} />
+              <PathInput value={path} onChange={setPath} onSubmit={(p) => onOpenPath(p)} list={list}
+                placeholder="C:\path\to\data.parquet   ·   s3://bucket/events.parquet" />
             </div>
             <Button variant="primary" disabled={!path.trim()} onClick={open}>Open</Button>
           </div>
           <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", marginTop: 6 }}>
             Parquet / CSV / TSV / JSON / Iceberg — a local path or an <code>s3://</code> · <code>gs://</code> · <code>az://</code> URI.{" "}
+            {list ? <>Type a folder to see what is in it; ↑ ↓ to choose, Tab to complete.{" "}</> : null}
             Or <button style={linkBtn} onClick={onBrowse}>browse files (⌘K)</button>.
           </div>
         </section>

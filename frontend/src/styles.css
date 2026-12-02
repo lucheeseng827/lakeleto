@@ -109,3 +109,6 @@ code { font-family: var(--font-mono); }
   background-clip: padding-box;
 }
 *::-webkit-scrollbar-corner { background: transparent; }
+
+/* A grid header's resize edge: a line where it can be dragged, shown on hover and on focus. */
+.col-resize:hover, .col-resize:focus-visible { background: var(--accent); opacity: 0.6; outline: none; }

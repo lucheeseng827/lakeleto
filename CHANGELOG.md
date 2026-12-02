@@ -50,6 +50,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with each of the folder's files, and sharing the two places a diff takes. A folder of more than
   100,000 Parquet files is refused with `413`. A file whose footer reader panics is listed as
   unreadable.
+- **The web app's "Open a source" box lists the folder typed so far.** Click into it for the
+  server's own folder; type a folder ending in `/` or `\` for its folders and data files, with
+  each file's format and size, then a name to narrow them (names that start with it first, then
+  names that contain it). ↑ and ↓ choose, Tab completes, Enter or a click goes into a folder or
+  opens a file. The list comes from `GET /v1/list`, so a folder outside `--root` lists nothing
+  and says so. A URI (`s3://`, `postgres://`) is not listed.
+- **Grid columns resize.** Drag a header's right edge, or double-click it to fit the column to
+  its header and the widest value in the rows on screen; from the keyboard, ← and → on the edge
+  resize and Enter fits. Widths last while the tab shows the same columns, and are not saved.
 - **Open data opens as it is downloaded.** A UCI Machine Learning Repository download (its
   phishing websites dataset among them), or another portal's file shaped like one: a ZIP holding a
   header-less `.data`, a `;`-separated CSV, a Weka `.arff` or a spreadsheet. Checked against

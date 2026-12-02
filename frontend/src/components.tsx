@@ -1,6 +1,6 @@
 // Lakeleto design-system components — TSX ports of the Lakeleto Design System export.
 // Faithful to the shipped SPA: 1px hairlines, one accent, monospace data, CSS-var tokens.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type KeyboardEvent, type InputHTMLAttributes, type PointerEvent as ReactPointerEvent } from "react";
 import type { Column, Filters, Sort, Row } from "./api";
 
 /** The Strata mark: a rounded tile of lake water with sediment bands — the table's rows.
@@ -92,9 +92,12 @@ export function Select({ value, onChange, options = [], disabled = false, title,
 }
 
 /* ---------- TextInput ---------- */
-export function TextInput({ value, onChange, placeholder, mono = true, size = "md", title, spellCheck = false, onKeyDown, disabled = false, style }: {
+export function TextInput({ value, onChange, placeholder, mono = true, size = "md", title, spellCheck = false, onKeyDown, disabled = false, style, onFocus, onBlur, inputProps }: {
   value: string; onChange?: (v: string) => void; placeholder?: string; mono?: boolean; size?: "md" | "sm";
   title?: string; spellCheck?: boolean; onKeyDown?: (e: KeyboardEvent<HTMLInputElement>) => void; disabled?: boolean; style?: CSSProperties;
+  onFocus?: () => void; onBlur?: () => void;
+  /** Further attributes for the input, such as a combobox's ARIA ones. */
+  inputProps?: InputHTMLAttributes<HTMLInputElement>;
 }) {
   const sm = size === "sm";
   const s: CSSProperties = {
@@ -103,8 +106,8 @@ export function TextInput({ value, onChange, placeholder, mono = true, size = "m
     border: "var(--border-hairline)", borderRadius: sm ? "var(--radius-sm)" : "var(--radius-md)",
     background: "var(--bg)", color: "var(--fg)", opacity: disabled ? 0.5 : 1, ...style,
   };
-  return <input value={value} placeholder={placeholder} title={title} spellCheck={spellCheck} disabled={disabled}
-    onChange={(e) => onChange && onChange(e.target.value)} onKeyDown={onKeyDown} style={s} />;
+  return <input {...inputProps} value={value} placeholder={placeholder} title={title} spellCheck={spellCheck} disabled={disabled}
+    onChange={(e) => onChange && onChange(e.target.value)} onKeyDown={onKeyDown} onFocus={onFocus} onBlur={onBlur} style={s} />;
 }
 
 /* ---------- InlineEdit ---------- */
@@ -331,6 +334,8 @@ const MAX_SCROLL_PX = 8_000_000;
 const OVERSCAN = 8;
 /** The row-number column's width. */
 const GUTTER = 72;
+/** The narrowest and widest a column can be dragged or fitted to. */
+const MIN_COL = 48, MAX_COL = 1200;
 
 /** A table of `count` rows, of which only those in view are drawn. Its rows come from `row`, and
  *  `onRange` says which are in view, so the caller can read them. */
@@ -365,8 +370,44 @@ export function DataGrid({ columns = [], count, row, onRange, sort = null, onSor
   const expected = useRef<number | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [hoverRow, setHoverRow] = useState<number | null>(null);
-  const width = (c: Column) => colWidth(c);
+  // Widths the user has dragged a column to, by its name. A table with other columns starts again
+  // from the widths its headers give.
+  const [widths, setWidths] = useState<Record<string, number>>({});
+  const colKey = columns.map((c) => c.name).join("\u0000");
+  useEffect(() => { setWidths({}); }, [colKey]);
+  const width = (c: Column) => widths[c.name] ?? colWidth(c);
   const totalWidth = GUTTER + columns.reduce((a, c) => a + width(c), 0);
+  const setWidth = (name: string, w: number) =>
+    setWidths((m) => ({ ...m, [name]: Math.round(Math.min(MAX_COL, Math.max(MIN_COL, w))) }));
+  /** Drag a header's right edge to resize its column. Pointer capture keeps the drag going when the
+   *  pointer leaves the edge, and the header under it is not sorted by the click that ends it. */
+  const startResize = (e: ReactPointerEvent<HTMLDivElement>, c: Column) => {
+    e.preventDefault(); e.stopPropagation();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const x0 = e.clientX, w0 = width(c);
+    const move = (ev: PointerEvent) => setWidth(c.name, w0 + ev.clientX - x0);
+    const up = () => { el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", up); el.removeEventListener("pointercancel", up); };
+    el.addEventListener("pointermove", move); el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
+  };
+  /** Double-click a header's edge: the column fits its header and the widest of the rows drawn. */
+  const fitColumn = (c: Column) => {
+    const sc = scroller.current;
+    const cell = sc?.querySelector<HTMLElement>(`[data-col="${CSS.escape(c.name)}"]`);
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return;
+    let most = 0;
+    if (cell) {
+      ctx.font = getComputedStyle(cell).font;
+      for (let i = start; i < end; i++) {
+        const r = row(i);
+        if (r) { const v = r[c.name]; most = Math.max(most, ctx.measureText(v == null ? "·" : cellText(v)).width); }
+      }
+    }
+    const h = sc?.querySelector<HTMLElement>(`[data-head="${CSS.escape(c.name)}"]`);
+    if (h) { ctx.font = getComputedStyle(h).font; most = Math.max(most, ctx.measureText(c.name + " ▼").width); }
+    setWidth(c.name, most + 24);
+  };
 
   const contentH = count * rowH;
   const spacerH = Math.min(contentH, MAX_SCROLL_PX);
@@ -502,7 +543,7 @@ export function DataGrid({ columns = [], count, row, onRange, sort = null, onSor
           const key = i + ":" + c.name;
           const isCopied = copied === key;
           return (
-            <div key={c.name} role="button" tabIndex={0} onClick={() => copyCell(key, v)}
+            <div key={c.name} data-col={c.name} role="button" tabIndex={0} onClick={() => copyCell(key, v)}
               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyCell(key, v); } }}
               title="click to copy"
               style={{
@@ -533,12 +574,25 @@ export function DataGrid({ columns = [], count, row, onRange, sort = null, onSor
             {columns.map((c) => {
               const arrow = sort && sort.col === c.name ? (sort.desc ? " ▼" : " ▲") : "";
               return (
-                <div key={c.name} role="button" tabIndex={0} onClick={() => onSort && onSort(c.name)}
+                <div key={c.name} data-head={c.name} role="button" tabIndex={0} onClick={() => onSort && onSort(c.name)}
                   onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSort && onSort(c.name); } }}
                   title="click to sort"
                   style={{ ...gcell, width: width(c), background: "var(--panel)", fontWeight: "var(--weight-semibold)", cursor: "pointer", userSelect: "none", fontFamily: "var(--font-sans)" }}>
                   {c.name}<span style={{ color: "var(--accent)" }}>{arrow}</span>
                   <div style={{ color: "var(--muted)", fontSize: "var(--text-xs)", fontWeight: "var(--weight-normal)" }}>{c.data_type}</div>
+                  <div role="separator" aria-orientation="vertical" aria-label={`resize ${c.name}`} aria-valuenow={width(c)}
+                    tabIndex={0} title="drag to resize · double-click to fit"
+                    onPointerDown={(e) => startResize(e, c)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => { e.stopPropagation(); fitColumn(c); }}
+                    onKeyDown={(e) => {
+                      // ← and → resize from the keyboard; Enter fits. None of them sorts the column.
+                      const step = e.shiftKey ? 64 : 16;
+                      if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); e.stopPropagation(); setWidth(c.name, width(c) + (e.key === "ArrowRight" ? step : -step)); }
+                      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); fitColumn(c); }
+                    }}
+                    className="col-resize"
+                    style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: 7, cursor: "col-resize", touchAction: "none", zIndex: 1 }} />
                 </div>
               );
             })}

@@ -686,7 +686,7 @@ export function App() {
             <LauncherView connections={ws?.connections || []}
               onOpenPath={(p) => launcherOpenPath(active.id, p)}
               onNewQuery={(c) => launcherNewQuery(active.id, c)}
-              onBrowse={() => setPaletteOpen(true)} />
+              onBrowse={() => setPaletteOpen(true)} list={backend ? (d) => backend.list(d) : undefined} />
           ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
               onOpen={(p, title) => openMartVersion(p, title)} onDiff={(p, title, baseline) => openMartVersion(p, title, baseline)}
               onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />

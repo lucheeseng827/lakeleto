@@ -242,7 +242,7 @@ tar xzf lakeleto-x86_64-unknown-linux-musl.tar.gz    # -> ./lakeleto
 
 Point at a file or a folder and you get, with no setup:
 
-- **Grid** — scroll the rows, all of them: the grid reads them from the server a window at a time as you scroll; type in a column's **filter** box (substring by default, or prefix `>` `<` `>=` `<=` `=` `!=` for comparisons); click a header to **sort**; click a cell to copy it; click a row's number for full **Row detail**.
+- **Grid** — scroll the rows, all of them: the grid reads them from the server a window at a time as you scroll; type in a column's **filter** box (substring by default, or prefix `>` `<` `>=` `<=` `=` `!=` for comparisons); click a header to **sort**, or drag its right edge to **resize** the column (double-click the edge to fit it); click a cell to copy it; click a row's number for full **Row detail**.
 - **Schema** — every column, its type, nullability, and the exact row count.
 - **Profile** — per-column null %, distinct count, min/max, sample values, and each column's
   distribution: a histogram for numbers, dates and times, the most frequent values for the rest.
