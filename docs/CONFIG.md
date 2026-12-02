@@ -38,8 +38,9 @@ Available on every subcommand (clap `global = true`).
 | `profile <path>` | `path` | `--scan <N>` (default `10000`), `--fast` | Per-column null %, distinct, min/max, samples from a bounded scan of `--scan` rows. `--fast` uses the Parquet footer statistics (no row scan; exact nulls/min/max over the whole file, distinct/samples not computed). |
 | `info <path>` | `path` | — | Quick source info: path, format, engine, size (a table directory: the files under it), row count, column count. |
 | `engines` | — | — | List the engine backends compiled into this binary and their capabilities. |
+| `drift <dir>` | `dir` | `--ref <file>`, `--fail-on <kinds>`, `-o table\|json` | The schema variants across a directory of Parquet files, read from their footers with no row read: which files and partitions hold each, how each differs from a reference, and every column the files give more than one type. Exits 3 on a kind `--fail-on` names. See [Schema drift across a directory](#schema-drift-across-a-directory). |
 | `query <sql>` | `sql` | `--file <path>`, `--table <NAME=PATH>` (repeatable) | Run read-only SQL over one or more tables. Needs `--engine sql` (`--features sql`) or `--engine remote`. `--file` registers the source as table `t`; `--table name=path` registers a named table. Rejects non-`SELECT`/`WITH`/`EXPLAIN`. |
-| `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable) | Write a query's result, or a copy of one table, as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
+| `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable), or `--check-report <file>…` | Write a query's result, a copy of one table, or `check -o json` reports as rows ([Check reports as a table](#check-reports-as-a-table)), as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
 | `serve` | — | see [`serve` flags](#serve-flags) | Serve the HTTP/JSON API + embedded SPA. **Needs `--features serve`.** |
 | `open <path>` | `path` | `--addr`, `--default-scan`, `--token`, `--root` | Start the server and launch a browser tab deep-linked to `path` (`?path=`). **Needs `--features serve`.** |
 | `mcp` | — | see [`mcp` flags](#mcp-flags) | Serve the tables to an AI agent over the Model Context Protocol, on stdin and stdout: the read-only tools in [`mcp` tools](#mcp-tools). An MCP client starts it. **Needs `--features mcp`.** |
@@ -57,10 +58,12 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
 | `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
-| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. |
+| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened (its schema, its rows, SQL over it and its drift): the path it resolves to must be under the root and is the one opened, and on Linux the opened file's own path is checked too. Off Linux, or with no `/proc`, a link swapped in at the instant between that check and the open is still followed. |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
+| `--stream-max-time <SECONDS>` | `LAKELETO_STREAM_MAX_TIME` | unset (**no limit**) | How long a streamed query may take to deliver in all, its client reading or not, before it is cut as a stalled one is: 1 to 86400. Unset, a client that keeps reading, however slowly, keeps its stream's place for as long as its answer takes. See [the query limits](#serve-httpjson-endpoints). |
+| `--stream-stall <SECONDS>` | `LAKELETO_STREAM_STALL` | `60` | How long a streamed query waits for a client that stays connected and reads none of it, before the stream is cut and its place given back: 1 to 3600. There is no "never": a stalled reader holds one of the 16 stream places until it is up. See [the query limits](#serve-httpjson-endpoints). |
 
 `open` takes the same `--addr`/`--default-scan`/`--token`/`--root` flags as `serve`
 (no workspace-remote flags).
@@ -114,7 +117,7 @@ and a `note`.
 | `list` | `path` (default: the root, else the working directory) | `dir`, `parent`, `entries` (`name`, `path`, `kind`: `dir`\|`file`, `format`, `size`). A database URI lists its tables; a `catalog://` reference, a namespace. |
 | `describe` | `path`; `format`, `json_path` | `source`, `format`, `engine`, `row_count` (`null` when the table doesn't record one), `size_bytes`, `statistics`, `columns` (`name`, `data_type`, `nullable`, and from a local Parquet file's footer `null_count`, `min`, `max`). Reads no rows. |
 | `preview` | `path`; `rows` (default 20), `offset`, `columns`; `format`, `json_path` | `offset`, `row_count` (when known), `columns`, `rows`. |
-| `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …). |
+| `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …), without a column's distribution, so the reply's byte cap is spent on columns. |
 | `query` | `sql`; `path` (the table `t`) and/or `tables` (`[{name, path, format?, json_path?}]`); `rows` (default 100) | `columns`, `rows`. One `SELECT`, `WITH` or `EXPLAIN` statement; a database URI's SQL runs on the database. |
 | `catalog_ls` | `reference` (default `catalog://`) | At `catalog://`, `catalogs` (`name`, `type`, `uri`, `reference`), from configuration with no network call; below it, `entries` (`name`, `kind`: `namespace`\|`table`, `reference`). |
 
@@ -130,19 +133,29 @@ method is a JSON-RPC error instead (`-32602`, `-32601`).
 Format detection order (`src/source.rs`): **object-store URI → directory shape →
 extension → magic bytes**. Override with `--format` / `?format=` (accepts
 `parquet`/`pq`, `csv`, `tsv`, `json`/`ndjson`/`jsonl`/`geojson`, `arrow`/`arrows`/`feather`/`ipc`,
-`iceberg`).
+`text`/`txt`/`data`/`dat`, `arff`, `excel`/`xlsx`/`xls`/`ods`, `xml`, `iceberg`).
+
+When Lakeleto chooses how to read a file — a separator it sniffed, a header it found or did not,
+lines it skipped, the sheet it read — `schema` says so on a `read as:` line, and `/v1/schema`
+(and MCP's `describe`) carries it as `read_as`. A file read in its format's own dialect (a comma CSV with a
+header) has none.
 
 | Input | How it's recognized | Read by |
 |---|---|---|
 | `.parquet` / `.pq` file | extension, or `PAR1` magic bytes when the extension is unknown | local (default): pages compressed with Snappy, gzip or LZ4 in every build, zstd (Polars' default) and Brotli with `--features compression`, and zstd with `iceberg` too; a codec the build lacks is refused, naming the feature. `schema`, `info` and `profile --fast` read only the footer, so they read any codec. |
-| `.csv` file | extension | local (default) |
+| `.csv` file | extension. Comma-separated under a header; when commas do not split its lines and `;`, a tab or `|` does, that is the separator (Europe's CSV, `winequality-red.csv`), and a row whose every field is empty is skipped (a comma CSV keeps it, as nulls). Text whose first 64 KiB is not UTF-8 is read as Windows-1252; a byte past them that is not UTF-8, in a file whose first 64 KiB are, fails the read. | local (default); `sql` natively for a comma CSV, through the local reader otherwise |
 | `.tsv` file | extension (read tab-delimited); `--format tsv` forces tab for any name | local (default) |
+| Plain-text table: `.data`, `.test`, `.txt`, `.dat` | extension; the separator (`,` `;` tab `\|`, or runs of spaces and tabs), the header (text over columns of numbers; `column_1`… when there is none), lines before the table, spaces after each separator and `?` as missing are sniffed from the first 64 KiB, as the UCI repository writes its files. Text that splits into no table is refused. A row whose every field is empty or `?` is skipped, as the UCI files' trailing `;;;;` rows are. A listing (the browser, `/v1/list`, MCP's `list`) shows a `.txt` or `.dat` only in a folder that holds no other table. | local (default); `sql` through the local reader |
+| Weka ARFF: `.arff` | extension; the header declares each column: `numeric`/`real` → Float64, `integer` → Int64, nominal (`{a,b}`) and `string` → text, `date` in ARFF's default form → Timestamp. Dense and sparse rows, `?` missing. | local (default); `sql` through the local reader |
+| Spreadsheet: `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | extension; the first sheet with cells, its header the widest row of text above the typed rows (a title above it is skipped; a row of text below it is data; of two as wide, the first), or the first row when text runs past ten rows or makes up the sheet, each column typed by its cells (whole numbers Int64, numbers Float64, dates Timestamp, booleans, mixed → text). Read whole: a file over 512 MiB is refused, and so is a `.xlsx`, `.xlsm`, `.xlsb` or `.ods` whose ZIP directory declares more than 512 MiB inflated. A member that inflates past the size it declares is refused as it is read, so a file cannot understate its way past the limit. A sheet is held as a grid of every cell from its first value to its last (and an `.xls` or `.ods` as all its sheets at once, with a grid of formulas each): grids over 256 MiB are built only when at least one cell in four holds a value, so a sheet of a few values far apart is refused before its grid is built, naming its cells and values. In an `.xls`, `.xlsx`, `.xlsm` or `.xlsb`, a cell is counted once however often the file writes it (a formula's string value, or a record or `<c>` written again to the same cell), as calamine builds it once, and a sheet spanning more cells than calamine builds (100,000,000 cells in calamine 0.39) is refused as too large; an `.ods` writes each cell once, in order. The text the cells hold counts toward the 256 MiB, and past it they may hold at most four times the sum of the text the file writes and 32 bytes (a cell, on 64-bit) for each cell it writes a string into: a long shared string copied into many cells, or a run of spaces an `.ods` makes from a count, is refused before it is copied. The text of an `.xls`'s formulas, which calamine renders from their tokens when it opens one, is not counted yet. A file is read as the format its bytes are, whatever its extension. A workbook file is parsed once a version: its schema, the grid's windows and SQL's passes read the sheet parsed the first time, and requests that arrive together wait for the one parse. Up to 256 MiB of parsed sheets are kept, the least recently used dropped first; a sheet heavier than that is parsed for each read. A workbook on an object store is fetched whole, by its version, and kept as a file is; one the store reports larger than 512 MiB is refused before it is fetched. A read of a kept workbook asks the store for its version and fetches its first byte, so a credential that can no longer fetch the object (an S3 `GET` refused, say, while its `HEAD` is not, as for an SSE-KMS object once `kms:Decrypt` is withdrawn) is refused rather than read from what was kept. | `--features excel` (the release binaries have it); `sql` through the local reader |
+| XML: `.xml` | extension, or `--format xml` / `?format=xml` for a feed (`.rss`, `.atom`); the rows are an element that repeats: from the root down, through elements wrapping a single child, to the first element whose children include a name that repeats, its most frequent child (an Atom feed's `<entry>`, a Socrata export's inner `<row>`), or where none repeats the child holding the most, and an element holding no elements below its children is one row. The columns are a row's attributes, and each element inside it by its path from the row (`address.city`), an attribute of one by the element's path and its name (`country.id`); names are local (a namespace prefix dropped, namespace declarations left out), and a name a row holds twice gets `_2`, `_3`…. A value is an element's own text, trimmed, with CDATA and character references; an element with none is null. Both are surveyed over the whole document, kept per version, so a field first seen in the last row is a column; then the rows are typed and read as CSV is (`read as:` names the rows' element and path). No entity a document declares is read, so an external one (XXE) or an expanding one fails the read; a document nested deeper than 256 elements, with more than 100,000 element paths or 16,384 columns, or whose element names or columns' paths take more than 64 MiB in all, is refused, and so is a row holding more than 16,384 values or more than 64 MiB by an estimate of what is held of it, counted as it is read (its text and attribute values, and each element's and attribute's path and 64 bytes besides). UTF-8, or Windows-1252 where the declaration names ISO-8859-1 or Windows-1252; UTF-16 and other encodings are refused by name. | `--features xml` (the release binaries have it); `sql` through the local reader |
+| A table in a ZIP: `data.zip/iris.data`, or `data.zip` alone | a path whose nearest existing ancestor is a `.zip` file names a member, through ZIPs inside it too (`outer.zip/inner.zip/t.csv`). The archive alone opens its one table — a `.txt`, `.dat` or `.test` only when it holds no other — and otherwise lists them with the paths to open. Hidden files and `__MACOSX` are skipped. The browser lists an archive as a folder. | `--features zip` (the release binaries have it). A member is inflated as it is read, each read stopping at `--max-decompressed`, and checked against its checksum; a ZIP inside one is opened in memory, under 512 MiB, once a version of the file (requests that arrive together wait for the one inflation) and kept inflated for the next read when it fits in 256 MiB of them, the least recently used dropped first — a heavier one is inflated for each read; and ZIPs inside ZIPs four deep at most: a deeper one is refused before it is inflated. Stored and deflated members are read; an encrypted one, another method, and Parquet or Arrow inside an archive (read by seeking) are refused, naming why. `--root` confines the archive. |
 | `.json` / `.ndjson` / `.jsonl` / `.geojson` | extension; the layout comes from the bytes — see [JSON layouts](#json-layouts) | local (default); `sql` through the local reader, streamed — from an object store too |
 | Arrow IPC: `.arrow` / `.feather` / `.ipc` file, `.arrows` stream | extension, or `ARROW1` magic bytes when the extension is unknown; which framing a file has, its first bytes say, whatever it is called | local (default): a file by its footer, so its row count is exact and a window reads only the record batches it covers, from an object store by ranged requests; a stream front to back. Buffers compressed with LZ4 (pyarrow's Feather default) read in every build, zstd with `--features compression`. Feather v1 is not read. `sql` natively. |
 | Directory of `.parquet` files | a dir with `.parquet` files (recursive; `foo.parquet/part-*` splits and Hive `key=value` partition subdirs); `_`/`.` sidecars skipped, columns unioned, partition keys become columns | local (default) |
 | Iceberg table | a directory containing a `metadata/` subdir | `--features iceberg` |
 | `s3://` / `gs://` / `az://` URI | scheme (see below); classified by the key's extension (needs explicit `--format` if the name has no known extension) | `--features object-store` |
-| `catalog://<catalog>/<namespace>/<table>` | scheme; a table an Iceberg REST catalog serves (see [Catalogs](#catalogs-catalogstoml)) | `--features catalog` |
+| `catalog://<catalog>/<namespace>/<table>` | scheme; a table an Iceberg REST catalog or a DuckLake serves (see [Catalogs](#catalogs-catalogstoml)) | `--features catalog` (a DuckLake also `sqlite` or `postgres`) |
 | Compressed text: `.csv.gz`, `.ndjson.zst`, `.tsv.bz2`, `.json.xz` | the last extension is the codec (`gz`, `zst`, `bz2`, `xz`), the one before it the format | local (default), as the format it holds: gzip in every build, zstd, bzip2 and xz with `--features compression`; a codec the build lacks is refused, naming the feature. Decompressed as it is read, from an object store as it streams; a JSON records member is read from the start each time. Each read stops at `--max-decompressed`. `sql` too, a pass at a time through the same reader and under the same limit. |
 
 ### JSON layouts
@@ -238,8 +251,11 @@ filesystem error. Object-store credentials come only from the environment (see
 With `--features catalog`, a table in an Iceberg REST catalog is named by a `catalog://` reference
 wherever a path goes: the CLI, `?path=`, `/v1/list?dir=`, `--table name=…` and a workspace's saved
 connections. Polaris, Lakekeeper, Nessie and Unity Catalog serve the protocol, and Lakeleto is
-tested against Polaris and Lakekeeper, with the credentials each vends. Glue and S3 Tables serve
-it behind AWS request signing, which this release does not do yet.
+tested against all four (`ops/catalog-interop/`): Polaris, Lakekeeper and Nessie with the
+credentials each vends, and Unity Catalog over files on the same machine. Glue and S3 Tables serve
+it behind AWS request signing ([below](#aws-glue-and-s3-tables-sigv4)). A
+[DuckLake](#ducklake-catalogs), whose catalog is a SQLite or Postgres database, is named the same
+way.
 
 ```text
 catalog://<catalog>/<level>/…/<level>/<table>
@@ -277,11 +293,17 @@ s3.path-style-access = true
 
 | Key | Meaning |
 |---|---|
-| `type` | `rest`, the default and the only type this release reads |
+| `type` | `rest`, the default, or `ducklake` ([DuckLake catalogs](#ducklake-catalogs), which take their own keys) |
 | `uri` | The catalog's base URI. Over `https`, or over plain `http` only to this machine (`localhost`, `127.0.0.1`, `::1`): a catalog sends logins and storage credentials. |
 | `warehouse` | Sent to `GET /v1/config`, which answers with the catalog's defaults and route prefix |
 | `credential` | `<client-id>:<client-secret>` (or just the secret) for OAuth2 client credentials |
 | `token` | A static bearer token, instead of `credential` |
+| `rest.sigv4-enabled` | `true` to sign every request with AWS SigV4 instead of sending a token, as AWS Glue's and S3 Tables' endpoints require. See [AWS Glue and S3 Tables](#aws-glue-and-s3-tables-sigv4). |
+| `rest.signing-region` | The AWS region requests are signed for. Required with `rest.sigv4-enabled`, unless `client.region` is set |
+| `rest.signing-name` | The service requests are signed for: `glue`, `s3tables`, or `execute-api` (the default, as pyiceberg's) |
+| `rest.signing-identity` | `call` (the default) or `machine`: whether this machine's AWS credentials sign for a call that carries no AWS identity of its own. With `call`, such a call is refused. |
+| `rest.sigv4-trusted-endpoint` | `true` to sign for a `uri` that is not AWS's endpoint for the signing name and region (`<signing-name>.<region>.amazonaws.com` and its `amazonaws.com.cn`, `api.aws` and `-fips` forms), such as a VPC endpoint, a gateway or a test catalog. Without it, such a `uri` is refused at load. |
+| `client.access-key-id`, `client.secret-access-key`, `client.session-token` | AWS keys to sign with, pyiceberg's names. Without them, the call's own AWS identity signs. They sign; they do not read the table's files (that is `s3.*`). |
 | `oauth2-server-uri` | The token endpoint for `credential`. Set it: without it the login goes to the catalog's own `/v1/oauth/tokens`, which the REST spec deprecates, and Lakeleto warns. |
 | `scope` | The OAuth2 scope (default `catalog`) |
 | `header.<name>` | A header sent with every request. An empty value turns a header off, including `X-Iceberg-Access-Delegation`, which Lakeleto sends as `vended-credentials`. |
@@ -316,12 +338,167 @@ The first of these that applies:
 `lakeleto info` and `/v1/info` say which one a read used (`vended`, `catalog` or `ambient`), and
 the `/v1/schema` response carries it as `credentials`.
 
+**An `s3://` read never signs as the host's role by accident.** A read whose options read no
+environment (as an embedding service's per-call identity can) and name no credential source of
+their own is refused, rather than signed with the role from the host's instance metadata. So is
+one that names part of a source (half of web identity, a session token alone), whether or not it
+reads the environment. To read a public bucket unsigned, set `aws_skip_signature = true`. Reads
+with this machine's own variables, as the CLI and `serve` make them, are unchanged. GCS and Azure
+reads are not held to this yet.
+
+### AWS Glue and S3 Tables (SigV4)
+
+*Added after 0.5.0.* With `rest.sigv4-enabled`, Lakeleto signs each request to a catalog with AWS
+SigV4 instead of sending a bearer token, as AWS Glue's and S3 Tables' Iceberg REST endpoints
+take it. Set `rest.sigv4-enabled`, the region, and the signing name AWS gives for the endpoint.
+`uri` carries no query (`?…`): a signed request's query is its own.
+
+```toml
+# AWS Glue Data Catalog. `warehouse` is the account ID (the catalog ID), or
+# "<account-id>:s3tablescatalog/<table-bucket>" for S3 Tables through Glue.
+[catalog.glue]
+uri = "https://glue.us-east-1.amazonaws.com/iceberg"
+warehouse = "111122223333"
+rest.sigv4-enabled = "true"
+rest.signing-region = "us-east-1"
+rest.signing-name = "glue"
+rest.signing-identity = "machine"   # this machine's AWS credentials sign the CLI's calls
+
+# Amazon S3 Tables' own endpoint. `warehouse` is the table bucket's ARN.
+[catalog.s3tables]
+uri = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+warehouse = "arn:aws:s3tables:us-east-1:111122223333:bucket/mybucket"
+rest.sigv4-enabled = "true"
+rest.signing-region = "us-east-1"
+rest.signing-name = "s3tables"
+rest.signing-identity = "machine"   # or the catalog's own client.access-key-id and
+                                    # client.secret-access-key
+```
+
+- **Whose credentials sign,** the first of these that applies:
+  1. the catalog's own `client.access-key-id` and `client.secret-access-key` (and
+     `client.session-token`);
+  2. the call's own AWS identity, as a server attaches its caller's, when it names a credential
+     source of its own: keys, web identity (its token file and its role both), or a container
+     credentials endpoint;
+  3. this machine's, **only with `rest.signing-identity = "machine"`**, for a call that carries no
+     identity (as the CLI's and `serve`'s do) or one that names nothing of its own but reads this
+     machine's environment. They are found as an `s3://` read finds them: `AWS_ACCESS_KEY_ID` and
+     `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), then web identity
+     (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`), then the ECS or EKS Pod Identity
+     credentials endpoint, then EC2 instance metadata. Profiles in `~/.aws/config` are not read:
+     `aws configure export-credentials --format env` prints the variables for one.
+- **Refused before anything is sent:**
+  - **an identity for another cloud,** which is never replaced by this machine's;
+  - **an identity that names part of a source:** half of web identity (a token file or a role,
+    not both), half of Pod Identity, or a session token with no keys. It is refused whether or not
+    it reads this machine's environment, and even with `rest.signing-identity = "machine"`: the
+    environment could complete it as another principal, and AWS's SDK would sign what is left
+    incomplete as the host's role. A tenant's role on a host's projected token names both;
+  - **an identity that names no credential and does not read this machine's environment,** such as
+    an empty one or one with only a region, which AWS's SDK would sign as the host's role from
+    instance metadata. Refused even with `rest.signing-identity = "machine"`;
+  - **a call this machine would sign for, without `rest.signing-identity = "machine"`:** one with
+    no identity, or one whose identity reads this machine's environment and names nothing of a
+    source. Under `serve` that keeps a remote caller from borrowing the server's role. With the
+    setting, such a call signs as whatever this machine's chain finds, the host's role included.
+- **An identity's own source is the one that signs.** When it names one, this machine's
+  `AWS_ACCESS_KEY_ID`, session token and web identity settings are left out, so they cannot
+  outrank the role it names.
+- **`warehouse` is required.** The catalog's configuration is fetched once and kept for every
+  caller, and without a warehouse AWS answers for whichever account signed, so the next caller
+  would be sent to the first caller's account.
+- **Only this configuration turns signing on.** A catalog's `GET /v1/config` cannot, and signing
+  replaces `token`, `credential` and `header.authorization`, so setting one with it is refused.
+- **Signed requests go to AWS's endpoint, or to one you trust.** A signature, and the session
+  token of temporary credentials (`X-Amz-Security-Token`), go to whatever `uri` names. So `uri`
+  must be `https` to AWS's endpoint for the signing name in the signing region:
+  `<signing-name>.<region>.amazonaws.com` (`glue.us-east-1.amazonaws.com`,
+  `s3tables.us-east-1.amazonaws.com`), its `-fips`, `amazonaws.com.cn` and `api.aws` forms, or
+  `<api-id>.execute-api.<region>.amazonaws.com` for API Gateway. A bucket's host, another
+  region's endpoint or another service's is refused, though it is under `amazonaws.com`.
+  Anything else needs `rest.sigv4-trusted-endpoint = "true"`, and `uri` must still be `https`, or
+  `http` to this machine, as for any login.
+- **The table's files** are read as above: credentials the catalog vends, the catalog's `s3.*`
+  keys, then this machine's. They are read in `s3.region` or `client.region`, else in
+  `rest.signing-region`. Vended credentials are renewed as the call that loaded the table.
+- **`storage-fallback = "none"` is about the files, not the login.** Whether this machine's AWS
+  credentials sign the catalog's requests is `rest.signing-identity`'s to say.
+- **Checked:** Lakeleto's signatures are the ones botocore, AWS's Python SDK, computes for the
+  same requests, an S3 Tables ARN prefix and a session token included. Every catalog request
+  Lakeleto sends is a read with no body, and is signed as one. Its query is sent in AWS's strict
+  encoding (a space as `%20`, never `+`), which every reading of it agrees on. They have not yet been run
+  against Glue or S3 Tables themselves.
+
 **Refused before any file is read:**
 - a table whose catalog requires row filters or column masks (`read-restrictions`), which Lakeleto
   cannot apply yet;
 - a table that requires server-side scan planning;
 - a table whose catalog signs requests itself (`s3.remote-signing-enabled`) instead of vending
   credentials.
+
+### DuckLake catalogs
+
+*Added after 0.5.0.* A [DuckLake](https://ducklake.select) keeps its catalog (schemas, tables,
+columns, data files, deleted rows and every snapshot) as rows in a SQL database, and its data as
+Parquet files. With `--features catalog` and `sqlite` or `postgres`, Lakeleto reads one, read
+only, wherever a `catalog://` reference goes: `catalog://<name>/<schema>/<table>`.
+
+```toml
+[catalog.lake]
+type = "ducklake"
+metadata = "sqlite:///srv/lake/metadata.sqlite"   # or postgres://reader@db.example.com/lake
+data-path = "s3://bucket/lake/"                     # where the data is, if the catalog says it relative
+s3.region = "eu-west-1"
+```
+
+| Key | Meaning |
+|---|---|
+| `metadata` | The catalog's database: `sqlite:///absolute/path` or `postgres://user[:password]@host/database`. It is opened read only (a Postgres session with `default_transaction_read_only`). A Postgres off this machine is reached over verified TLS only (see below). A URL that carries a password is a secret: Lakeleto never prints it, and warns when `catalogs.toml` holds it and others can read the file. Set it with `LAKELETO_CATALOG__<NAME>__METADATA` to keep it out of the file. |
+| `data-path` | Where the lake's data is, an absolute path or an object-store URI. Needed when the catalog records its data path relative (`DATA_PATH 'data/'`), which DuckDB resolves against the directory it runs in; it replaces the recorded one when set. |
+| `metadata-schema` | The Postgres schema the catalog's tables are in, when not the connection's default (DuckDB's `METADATA_SCHEMA`). |
+| `s3.*`, `gcs.*`, `adls.*`, `storage-fallback` | Storage keys and settings for data in an object store, as for a REST catalog that vends none: the catalog's keys, else this machine's credentials unless `storage-fallback = "none"`. |
+
+- **A Postgres off this machine is reached over verified TLS, whatever `metadata` asks.** Its
+  connections are `sslmode=verify-full`: the server's certificate is checked for the host
+  `metadata` names (for a `hostaddr`, that address), against Mozilla's roots and the
+  certificates in `sslrootcert` (or `PGSSLROOTCERT`). A server whose CA is not one of Mozilla's,
+  a private CA or a managed service's own (Amazon RDS's, for one), needs its CA there:
+  `postgres://reader@db.internal/lake?sslrootcert=/etc/ssl/db-ca.pem`. A server named by its IP
+  address needs that address in its certificate. `sslmode=disable` (in the
+  URL or `PGSSLMODE`) is refused at load. Only a Unix socket (`?host=/var/run/postgresql`) or a
+  loopback address (`127.0.0.1`, `[::1]`, or a `hostaddr` that is one) is reached as the URL asks.
+  `localhost` is a name, which a resolver decides, so it is held to TLS too. A Postgres database
+  source (`postgres://…?table=…`) is not held to this: it connects as its URL asks.
+- **A schema is a namespace, one level deep.** `catalog://lake/` lists the schemas, and
+  `catalog://lake/main/` the tables in `main`. Listings, `schema` and `info` name the format
+  `ducklake`, and `--format ducklake` (like `iceberg`) agrees with any catalog reference.
+- **A table is read at one snapshot, its newest.** Every row read from the catalog is the one
+  visible at that snapshot, so what DuckDB commits meanwhile does not mix into the answer.
+  `lakeleto diff catalog://lake/main/orders@12 catalog://lake/main/orders` compares two snapshots
+  by the catalog alone, reading no data file: an `@<snapshot>` is its id, or an RFC 3339 instant
+  for the newest snapshot at or before it.
+- **Columns are matched to data files by id**, which DuckDB writes into each file and a rename
+  keeps, so a renamed column reads in files written before the rename. A column added with a
+  default reads as that default in rows written before it.
+- **Deleted rows are dropped,** whether a delete file holds them or the catalog keeps them itself.
+- **Rows the catalog keeps itself** (DuckDB inlines a small insert into the database rather than
+  writing a file) are read with the rest, up to a million a table: past that, flush them to Parquet
+  with `CALL ducklake_flush_inlined_data(…)`.
+- **Checked against DuckDB:** the tests read a lake DuckDB wrote (`tests/data/ducklake_lake.py`)
+  and compare each answer with DuckDB's own, with its catalog in SQLite, and in Postgres when
+  `LAKELETO_TEST_DUCKLAKE_PG` names one (see `tests/ducklake.rs`; name it by `127.0.0.1` or a
+  socket, or by a host whose certificate verifies).
+
+**Refused rather than read wrongly:**
+- a catalog in another DuckLake format version than 1.1, or an encrypted lake;
+- a data or delete file that is not Parquet, or a data file added from outside the lake, whose
+  columns are mapped by name;
+- a nested column (`STRUCT`, `LIST`, `MAP`), or a type with no Arrow equivalent here (`INTERVAL`,
+  `HUGEINT`, `VARIANT`, geometry);
+- a file DuckDB merged from several snapshots' files, at a snapshot older than the newest it
+  holds: which of its rows that snapshot saw is written in the file row by row, and not read;
+- a file path that leaves the lake's data path.
 
 ## Feature flags
 
@@ -330,23 +507,26 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 
 | Feature | Turns on | Adds |
 |---|---|---|
-| *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
+| *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, plain-text tables (`.data`, `.txt`…), Weka ARFF, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
 | `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg, Delta and Parquet directories through the local reader, loaded into memory for the query. |
 | `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), schema evolution, statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
-| `catalog` | Iceberg REST catalogs (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. |
+| `catalog` | Iceberg REST catalogs and DuckLakes (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. A DuckLake's catalog database needs `sqlite` or `postgres` too, as the release binaries have. |
 | `object-store` | BYO-credential `s3://`/`gs://`/`az://` reads (object_store + url + futures + tokio) | Every read op over a remote URI with *your own* env credentials, zero hosted compute. Ranged Parquet reads (footer + touched row groups); JSON and CSV streamed, a request per read, and a located JSON records member by its range. With `iceberg`, a table in a store is read in place: the current snapshot's metadata and manifests are fetched, and its data files are read by ranged requests. Nothing is copied to disk. |
 | `serve` | `lakeleto serve` / `lakeleto open` (axum + rust-embed + tokio) | The HTTP/JSON `/v1/*` API and the embedded SPA (bundled via rust-embed — air-gapped). Add `sql` too for a working `POST /v1/query`. |
 | `remote` | `RemoteEngine` → the over-HTTP seam (reqwest) | `--engine remote` / `--remote-url`; a client for another `lakeleto serve` (optional). Also enables `--workspace-remote` sync in `serve`. |
 | `mcp` | `lakeleto mcp` (no new crate) | The MCP server for agents: [`mcp` tools](#mcp-tools) over stdio, read-only. Its tools read what the build's other features read. |
 | `parquet-out` | Parquet output from the CLI (no new crate) | `-o parquet`, and `--out` to a `.parquet` file. Every build writes the Arrow formats (`-o arrow`, `-o arrows`); Parquet is a feature because its writer is about 530 KB of the default build. |
 | `compression` | zstd, bzip2, xz and Brotli (zstd, bzip2, liblzma, brotli; zstd and xz are C) | `.zst`, `.bz2` and `.xz` text, zstd-compressed buffers in Arrow files, and Parquet pages compressed with zstd (Polars' default) or Brotli. gzip text, and Snappy, gzip and LZ4 Parquet, read in every build. With `sql` it adds no crate, as DataFusion links the same four. |
+| `zip` | tables inside ZIP archives (zip, crc32fast; members are inflated by flate2, which every build links) | `data.zip/iris.data`, through a ZIP inside one, or `data.zip` alone for its one table; a `.zip` listed as a folder by the browser, `/v1/list` and MCP. See [Supported inputs](#supported-inputs). |
+| `excel` | spreadsheets (calamine, which brings zip) | `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`: the first sheet with cells, its header found and its columns typed by their cells. |
+| `xml` | XML documents (quick-xml, which `excel` already links) | `.xml`, and feeds with `--format xml`: the element that repeats is the rows, its attributes and the text of what it holds the columns, typed as CSV is. No entity a document declares is read. |
 | `flight` | `lakeleto flight` (arrow-flight, tonic; brings `sql`) | The read-only [Flight SQL server](#flight-sql-server) for ADBC and JDBC clients. arrow-flight is held to the Arrow version in the lock. |
 | `openlineage` | OpenLineage events (reqwest) | `--openlineage` and `OPENLINEAGE_URL`: `check`, `diff` and exports sent as runs. Off unless an endpoint is given. See [OpenLineage events](#openlineage-events). |
 | `duckdb` | *(inert — no code)* | Nothing, and nothing is planned: the `sql` (DataFusion) engine covers what a DuckDB backend would. A no-op feature. |
 
 The release binaries and the published image are built with
-`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression`, and
-the Windows and macOS installers add `desktop`. The container image the
+`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`
+(`contracts` from 0.6), and the Windows and macOS installers add `desktop`. The container image the
 [`Dockerfile`](../Dockerfile) builds from source has
 `--features serve,sql,iceberg,object-store,catalog,mcp,compression`.
 
@@ -505,7 +685,7 @@ file is in place): `START`, then `COMPLETE` or `FAIL`.
 | A file or directory here | `file` | its absolute path |
 | An object or prefix | `s3://<bucket>` (`s3a://` too), `gs://<bucket>` (`gcs://` too) | the key, without a trailing `/` |
 | An ADLS object | `abfss://<container>@<account>.dfs.core.windows.net` | the path. An `az://<container>/…` name takes the account from `AZURE_STORAGE_ACCOUNT_NAME`, as the read does; without it, no event is sent |
-| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg`, the catalog's type, name and URI, and its warehouse when that is a URI) |
+| A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg` or `ducklake`, the catalog's type, name and URI, and its warehouse when that is a URI). A DuckLake's URI is its Postgres server, named by its host, without the login. Any other `metadata` (a SQLite file, a Postgres reached through a socket directory named as its host) has none: it is never sent, and the symlink's namespace is `catalog://<name>` |
 | Postgres | `postgres://<host>:<port>` | `<database>.<schema>.<table>`: the table names its schema |
 | MySQL | `mysql://<host>:<port>` | `<database>.<table>` |
 | A `diff` side at `@<snapshot>` | | its table |
@@ -519,9 +699,45 @@ says why on stderr. The OpenLineage conventions name a local file `file://<host>
 
 `lakeleto serve` (and `open`) bind `--addr` (default `127.0.0.1:8080`). Errors return
 `{ "error": ... }` with a mapped status: `400` bad request/format, `403` outside
-`--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap,
-`501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `500` other
-IO. Non-API paths fall back to the SPA's `index.html`.
+`--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap or a drift
+over too many files,
+`501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `503` too many
+queries running or streamed answers being delivered (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
+
+**At most four queries run at once.** `POST /v1/query`, `GET /v1/export`, a [saved query's
+export](#a-saved-querys-export), `POST /v1/tables` and a workspace run each run a query over a
+source and hold its answer in memory while they work (an export up to 512 MiB), so a server runs
+four of them at a time, a dashboard refreshing a saved query among them. Another waits up to 10
+seconds for one to end, then is refused with `503` and `Retry-After: 5`. A query holds its place
+until its work ends, whether or not its client is still waiting. Grid windows, previews and
+profiles are not counted; diffs have [their own limit](#diff-over-http).
+
+**A streamed query (`stream: true`) counts among the four only while it opens**: its plan and
+first batch, which is where a sort or an aggregate does its work. Then it is delivered as fast as
+its client reads, and a client that stops reading stops it without holding up anyone else's query.
+At most 16 streams are delivered at once, each holding a thread and whatever its plan keeps in
+memory (a sort's sorted rows); a 17th is refused at once with `503` and `Retry-After: 5`, before
+it takes one of the four places. **A client that stays connected and reads none of its stream for
+60 seconds (`--stream-stall`) has it cut**: the read stops, its place comes back, and its response
+is cut off rather than finished, so what it read never passes for the whole answer (the connection
+closes without the last chunk, and the Arrow stream has no end-of-stream marker). A server whose
+clients pause longer between reads (a notebook that stops to plot each batch) can give them up to
+an hour; one serving many clients that may stop can cut them sooner, from 1 second (`open` and the
+desktop app always take 60, and do not read `LAKELETO_STREAM_STALL`). The stall time is timed per
+write of at most 64 KiB, so a client that keeps reading steadily, however slowly, is not cut,
+however long its answer takes. So 16 clients that stop reading refuse every other stream (and
+nothing else) for the stall time at most (a minute by default). **A client that keeps reading, but
+slowly, keeps its place for as long as its answer takes, unless `--stream-max-time` gives streams
+a most time**: there is no minimum rate, and by default no limit on a stream's total time, so 16
+such clients hold every place until they finish. With `--stream-max-time`, a stream still being
+delivered that long after its first write is cut as a stalled one is, its place given back and its
+response left unfinished, however steadily its client reads. It is cut at its next write once its
+time is up, whichever write that is: a batch the engine is still computing is finished first (the
+limit cannot interrupt it), and a stream whose time runs out on its end-of-stream marker is cut
+there, so a client can have read every row and still be told the answer was cut. `open` and the
+desktop app set none. This is the SQL engine's way, which reads as it writes. An engine that
+answers whole (a database's, or a remote server's) has its whole answer in memory until it is
+delivered, so its stream keeps its place among the four until then, as any other query does.
 
 ### Read endpoints
 
@@ -529,19 +745,55 @@ IO. Non-API paths fall back to the SPA's `index.html`.
 |---|---|---|
 | `GET` | `/healthz` | Liveness (`ok`); always open, even with a token. |
 | `GET` | `/v1/engines` | The protocol version, what each engine does, the server's limits, and the endpoints it answers (see [below](#the-protocol-version-and-v1engines)). |
-| `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count. |
-| `GET` | `/v1/info?path=&format=` | Format, engine, size, rows, columns. |
+| `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count, and `read_as` when Lakeleto chose how to read the file (a sniffed separator or header, the sheet it read). `path` may name a table inside a ZIP: `d.zip/data/t.csv`. |
+| `GET` | `/v1/info?path=&format=` | Format (`ducklake` for a DuckLake table), engine, size, rows, columns. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
-| `GET` | `/v1/profile?path=&scan=&format=` | Per-column null %, distinct, min/max (`scan=0` = Parquet footer fast path). |
+| `GET` | `/v1/profile?path=&scan=&format=&distributions=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution; `distributions=false` leaves them out). |
 | `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
-| `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile over the **filtered** view. |
-| `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
+| `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
+| `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
+| `GET` | `/v1/drift?path=&ref=` | The schema variants across a directory of Parquet files: the report `lakeleto drift -o json` prints (see [below](#schema-drift-across-a-directory)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
-| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). |
+| `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
+| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat` is listed only in a folder with no other table. |
+| `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
 
 Every endpoint that reads a source also takes `json_path=` and `flatten=` (as the `--json-path` and
 `--flatten` flags), and so does each entry of `/v1/query`'s `tables[]`.
+
+#### Distributions
+
+A profile from a scan (`/v1/profile`, `/v1/stats`, `lakeleto profile -o json`) gives each column
+the shape of its scanned values, in one of two optional fields (protocol `1.4`):
+
+```json
+{ "name": "amount_usd", "data_type": "Float64", …,
+  "histogram": [ { "lo": "0", "hi": "100", "count": 2729 }, …, { "lo": "1100", "hi": "1172.35", "count": 4 } ] }
+{ "name": "city", "data_type": "Utf8", …,
+  "top_values": [ { "value": "Singapore", "count": 550 }, { "value": "Toronto", "count": 517 }, … ] }
+```
+
+- **`histogram`**, for an integer, float, decimal, date, time or timestamp column: bins in order,
+  about one per square root of the values and at most 20. Each holds the values from `lo` up to
+  but not including `hi`; the last also holds its `hi`, which is the column's `max`. The first
+  `lo` is at or below the `min`. Edges print as `min` and `max` do. A number's bins are a round
+  width wide (1, 2 or 5 times a power of ten) and start at a multiple of it; a date's or time's
+  split the scanned span evenly. The counts add up to the column's non-null values, less any NaN
+  or infinity, which no bin holds.
+- **`top_values`**, for a text or boolean column: the ten most frequent values, most frequent
+  first, ties in value order, each with its count. A value past 200 characters is cut there and
+  ends in `…`; its count is the whole value's. Once the profile's distinct-value cap is hit
+  (`distinct_capped`), a value first seen after it isn't counted, so the list is the most frequent
+  among the values seen before the cap.
+
+A share of a column (a top value's, the NaN left out of the bins) is over **`values`**, the
+column's non-null values in the rows profiled, which a scanned profile gives every column. Take it
+rather than `scanned_rows`, which a filtered `/v1/stats` counts before its filter.
+
+Neither distribution is given from footer statistics (`scan=0`, `--fast`), which read no values;
+for a column with no value; or for a nested, binary or other column. A client must not require them:
+an older server, or an engine that predates them, sends neither.
 
 #### Diff over HTTP
 
@@ -556,14 +808,20 @@ two tables. The web app's **Diff** view is built on it.
   - `fast=true` takes the statistics from Parquet footers.
   - `scan=N` takes them from the first N rows of each side, up to 100,000.
   - `sample=N` sets how many rows of each kind a keyed diff shows, up to 100.
+  - `distributions=true` compares each shared column's distribution too, and
+    `shift_threshold=` (above 0, at most 1; 0.1 when not given) is the shift that counts as a
+    change: the report's `distributions`, and `distribution` in `found` (protocol 1.4). See the
+    guide's [`--distributions`](GUIDE.md#what-changed-since-yesterday-diff).
   - `format=`, `json_path=` and `flatten=` read both sides.
-  - A usage error (`fast` with `scan`, `sample` with no key, `key` or `scan` with a snapshot) is a
-    `400`, saying which.
+  - A usage error (`fast` with `scan` or with `distributions`, `sample` with no key,
+    `shift_threshold` with no `distributions`, `key`, `scan` or `distributions` with a snapshot)
+    is a `400`, saying which.
 - **Cost.** With `sql` and none of `fast` or `scan`, statistics are exact: both tables are read
-  whole. A key holds the left side's key and compared columns in memory. A server sets no deadline
+  whole, and with `distributions` each is read twice more. A key holds the left side's key and compared columns in memory. A server sets no deadline
   on a diff, and a client that gives up does not stop it, as with every other buffered endpoint.
-  So **at most two diffs run at once**: another is refused with `429` until one ends, a diff its
-  client stopped waiting for included. On large tables, use `fast` or `scan`.
+  So **at most two diffs run at once**, [drifts](#schema-drift-across-a-directory) counted with
+  them: another is refused with `429` until one ends, a diff its client stopped waiting for
+  included. On large tables, use `fast` or `scan`.
 - **Under `--root`.** Both sides are confined like any read. A snapshot address is refused (`403`):
   an Iceberg snapshot's manifests can name files anywhere, and only the table as it is now is
   confined.
@@ -589,6 +847,60 @@ in the system's temporary directory (`TMPDIR` moves it), for the second to read 
 a 256 MB CSV — and the source is read again if that file can't be written. A Parquet object's
 first pass downloads only the columns it sorts and filters by.)
 
+#### Schema drift across a directory
+
+`lakeleto drift <dir>` and `GET /v1/drift?path=` read the footer of every Parquet file a read of
+the directory reads, and no row (`scanned_rows: 0`). They report the same thing, `lakeleto drift -o
+json` and the endpoint field for field, with `format_version: 1`:
+
+- **`variants`:** the distinct schemas the files hold, the most files first. A variant is its
+  columns, their types (Arrow's, as a read meets them) and their order. Each has its files, rows,
+  bytes, first file, and the values each `key=value` partition takes among its files (the least,
+  the greatest, numbers compared as numbers, and how many).
+- **`reference`:** the variant the others are compared with: the one most files hold, ties going to
+  the one whose first file sorts first, or the file `--ref` / `ref=` names. Each other variant's
+  `diff` lists the columns it adds, drops and retypes against it, and whether the columns they
+  share are in another order.
+- **`conflicts`:** every column the files give more than one type, each type with its file count
+  and first file. A read of the directory fails on exactly these.
+- **`files`, `unreadable`:** every file, by its path below the directory, with its variant, rows,
+  bytes, row groups, partition values and the columns it declares required; and every file whose
+  footer could not be read, with why. An unreadable file does not stop the walk.
+- **`found`:** the kinds of difference found, as `--fail-on` names them: `added-column`,
+  `removed-column` and `column-order` against the reference, `type-change` for a conflict, and
+  `unreadable`.
+
+**`--fail-on`** takes those names, `schema` (`added-column`, `removed-column` and `type-change`:
+not `column-order`, which a reader that finds columns by name never sees) and `any`, and exits 3
+when one is found; without it the command exits 0. `type-conflict` and `dropped-column` are taken for
+`type-change` and `removed-column`. **`--ref`** names a file by its path below the directory, or,
+on the command line, as a path to it; over HTTP, `ref=` is matched against the directory's own
+files by name and opens nothing else.
+
+**What it refuses:** a single file, a Delta or Iceberg table (its columns are its metadata's), a
+directory with no `.parquet` file, an object-store prefix (remote drift is a later item), and
+`--remote-url` (ask the server's `GET /v1/drift`).
+
+**Size:** the report has an entry for every file, about 300 bytes of JSON each, so a directory of
+a million files answers about 300 MB, held whole while it is written. The text report shows at
+most 50 variants and 10 files of each; `-o json` has every one. Over HTTP, a directory of more
+than 100,000 Parquet files (about 30 MB of report) is refused with `413` before a footer is read:
+run `lakeleto drift` where the files are.
+
+**Over HTTP:** the directory is confined to `--root` as any read is, each of its files included,
+and each again as it is opened: the path a file resolves to must be under the root, that path is
+the one opened, and on Linux the opened file's own path is read back and checked as well, so a
+link put in the directory after it was listed leads nowhere outside the root (off Linux, or with
+no `/proc`, one swapped in at the instant between that check and the open still would). A file
+refused there
+refuses the whole drift (`403`); one that is gone by then is listed as unreadable. A drift takes
+one of the two places a diff takes ([Diff over HTTP](#diff-over-http)): another is refused with
+`429`. Footers are read on up to 16 threads, and a server's deadline is checked
+between files. 4,000 files take about 1.7 s from a cold page cache on 4 cores, and about 0.13 s
+warm: a release build over four-column files of 10 rows under `day=/hour=` partitions, one of
+them retyped (the layout `tests/drift.rs`'s ignored `four_thousand_files` writes), with
+`/proc/sys/vm/drop_caches` written before the cold run.
+
 #### Provenance on an export
 
 An export of one table that Lakeleto [created](#new-tables) carries what the table says about
@@ -611,19 +923,30 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.3`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.5`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
 doesn't know.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.3`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.5`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
 `truncated` on a run record. `1.2` added the [`lakeleto-provenance`](#provenance-on-an-export)
 header on an export of a new table. `1.3` added [`GET /v1/diff`](#diff-over-http), which a client
-offers only when `endpoints` lists it.
+offers only when `endpoints` lists it. `1.4` added a column's [distribution](#distributions) to
+a profile: `histogram` and `top_values`, each absent when the profile has none to give, and
+`values`, the count a share of the column is over; [`viz`](#a-saved-querys-chart) on a saved
+query; and [a saved query's export](#a-saved-querys-export). `1.5` added [marts](#marts): a
+path ending in `@latest` names a mart's latest promoted version on every route, a mart's
+unpromoted version is a `403`, and an export of a version carries `lakeleto-mart`. It is the
+one minor that changed what a path means: a file literally named `…@latest` is no longer read by
+that name, and a directory holding a mart is no longer read as one table. `1.6` added
+[`GET /v1/mart`](#a-marts-versions) and `format: "mart"` in a listing. `1.7` added
+[`HEAD /v1/export`](#following-a-mart-head-and-etag), which reads no row, and a mart version's
+`ETag` on its export. `1.8` added [`GET /v1/drift`](#schema-drift-across-a-directory), the
+schema variants across a directory's files.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -679,7 +1002,7 @@ it, pointed at any server that speaks the contract:
 | trait method | request it makes | encoding |
 |---|---|---|
 | `schema` | `GET /v1/schema?path=&format=` | JSON |
-| `profile` | `GET /v1/profile?path=&format=&scan=` | JSON |
+| `profile` | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON |
 | `preview` | `GET /v1/preview?path=&format=&limit=` | Arrow IPC |
 | `query` / `query_capped` | `POST /v1/query` | Arrow IPC |
 | `capabilities` | `GET /v1/engines`, once | JSON |
@@ -733,6 +1056,7 @@ Persisted through a `WorkspaceStore` (local JSON + Parquet result cache by defau
 | `PUT` / `GET` | `/v1/workspaces/{id}/runs/{run_id}/result` | Raw Parquet result bytes (sync up/down; upload cap 128 MiB). |
 | `GET` | `/v1/workspaces/{id}/export` | Download a portable workspace bundle. |
 | `POST` | `/v1/workspaces/import` | Import a bundle (mints a fresh id). |
+| `GET` / `HEAD` | `/v1/workspaces/{id}/queries/{query_id}/export?fmt=csv\|tsv\|json\|ndjson\|parquet` | A [saved query's result](#a-saved-querys-export), run now, as a download — the URL a dashboard reads it at. |
 | `POST` | `/v1/workspaces/{id}/runs/{run_id}/table` | `{name}` → save a cached run as a new table. Only with `--write-dir`; only a run that succeeded, was cached, and is known to be whole (`truncated: false`). |
 
 The local store lives under `$LAKELETO_HOME` (`~/.lakeleto/workspaces/<id>/` —
@@ -740,6 +1064,46 @@ The local store lives under `$LAKELETO_HOME` (`~/.lakeleto/workspaces/<id>/` —
 
 A run record carries `truncated`: `false` when its result is the whole answer, `true` when the
 run stopped at its row cap with more rows to give. Records from before protocol `1.1` have none.
+
+#### A saved query's chart
+
+A saved query in a workspace can carry `viz`, how the web app shows its result (protocol `1.4`):
+
+```json
+{ "name": "revenue by city", "sql": "SELECT city, sum(amount) AS revenue FROM t GROUP BY city", …,
+  "viz": { "view": "chart", "chart": { "kind": "bar", "x": "city", "y": "revenue" } } }
+```
+
+The server keeps it as it is given and never reads it, as it does a tab's `view`, so the app can
+change its shape without a server release. It is absent from a query saved without a chart and
+from every query saved before `1.4`; a client must not require it.
+
+#### A saved query's export
+
+`GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=` answers with a saved query's result,
+run when it is asked, in the formats [`/v1/export`](#read-endpoints) writes (`csv` when `fmt` is
+not given; `fmt=parquet` keeps the types). It is the URL a dashboard reads a saved query at — the
+web app's **Open in dagpane** writes a dagpane manifest that does — so the dashboard is
+live, the SQL is in no URL or access log, and an edit to the saved query changes what the URL
+answers. Protocol `1.4`; listed in `/v1/engines`' `endpoints` only by a server that runs SQL (an
+SQL or a database engine).
+
+- **Run as saved.** Over the query's connection's table as `t` (a database connection's SQL
+  names its own tables), read with the query's `flatten` and `json_path` and the connection's
+  `format`. The workspace's `{{variables}}` are put into the SQL and the connection's path, as
+  the web app puts them in: a key no variable sets is a `400` that names every one, never a query
+  run with `{{key}}` in it.
+- **The query decides.** Only `fmt` comes from the URL; `path`, `sort`, `filter` or `cols` is a
+  `400`. A query with no connection, or one whose connection is gone, is a `400` that says how to
+  give it one; an unknown workspace or query is a `404`.
+- **As safe as `POST /v1/query`.** The same read-only guard, the same `--root` confinement and
+  the same token.
+- **Whole or refused.** Past 1,000,000 rows, or 512 MiB, a `413` — never the first rows, since a
+  dashboard showing part of an answer would not say so. Never from the remote engine, whose peer
+  caps rows without saying (`501`).
+- **Never cached** (`Cache-Control: no-store`). `HEAD` checks all a `GET` checks short of running
+  the query — the query, its connection, its variables, its SQL — and answers with no `ETag`: a
+  dashboard that asks before each refresh learns it cannot tell, and reads the export once.
 
 ### New tables
 
@@ -749,7 +1113,7 @@ history and cached results under `$LAKELETO_HOME`, is separate and unchanged by 
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/tables` | `{name, sql?, file?, tables[]}` → run the SQL (read-only, as `POST /v1/query`) or copy the one table, and write the result as `<write-dir>/<name>.parquet`. `201` with `{name, path, rows, bytes, columns, provenance}`. |
+| `POST` | `/v1/tables` | `{name, sql?, file?, tables[]}` → run the SQL (read-only, as `POST /v1/query`) or copy the one table, each entry of `tables[]` read as `/v1/query` reads it (`format`, `json_path`, `flatten`), and write the result as `<write-dir>/<name>.parquet`. `201` with `{name, path, rows, bytes, columns, provenance}`. |
 
 - **Off unless `serve --write-dir` is given.** Without it both write endpoints answer `403`, and
   `GET /v1/engines` neither lists them nor carries `writes`. With it, `writes` says
@@ -770,3 +1134,263 @@ history and cached results under `$LAKELETO_HOME`, is separate and unchanged by 
   `lakeleto create-table` streams to disk and has no cap.
 - **Self-describing.** The Parquet footer carries `lakeleto.provenance`: the name, the SQL and the
   tables it read (or the workspace run), the row count, the time and the Lakeleto version.
+
+### Marts
+
+A mart is a table refreshed by versions, none of them ever replaced: `marts/revenue@latest` is
+the newest version that passed its checks, and each version stays readable by its own name, so a
+monthly pack can pin the one it showed. It is the [new-table](#new-tables) write, run again on a
+schedule, with checks that decide what `@latest` becomes (ADR-0003, "Decided: refresh").
+
+```bash
+lakeleto create-table marts/revenue --version --write-dir ./tables \
+  --table orders=./orders.parquet --sql-file revenue.sql
+```
+
+```text
+tables/marts/revenue/
+  .lakeleto-mart              says the directory is a mart
+  v20261129T040000Z.parquet   a version, named by the UTC second it was written
+  v20261130T040000Z.parquet
+  promoted/000001.json        a promotion record: which version, checked against which, by what
+  promoted/000002.json
+  v20261130T040000Z.withdrawn a withdrawal
+```
+
+- **A version** is a new table, `<mart>/v<timestamp>`, with the version in its provenance's
+  `name`. Names only increase: a version takes the later of the current second and the second
+  after the newest one there, so a clock that steps back cannot hide a new version behind an old
+  one. A name another writer took first is never replaced; the rows are written again under the
+  next one, five times at most, then the command fails. A mart's name is one or two parts, since
+  its versions take the third.
+- **Promotion.** Once written, the version is checked against the version `@latest` resolves to:
+  - **schema**: no column removed, and none changed in type or nullability (a column added
+    passes);
+  - **row-count**: no more than `--max-row-drop` percent of the rows gone (10 unless given);
+  - **contract**, with `--contract FILE`: every row of the version checked against the data
+    contract as `check --contract` checks a table, and no more rows breaking it than the contract
+    allows. `--model`, `--allow-unenforced` and `--unique-memory` mean what they do for `check`.
+
+  The schema and row-count gates are read from the Parquet footers and read no rows; a contract
+  reads every row once, through the SQL engine, against the version alone. The first version has
+  no baseline for the first two, and is promoted if its contract (when given) passes. A version
+  that passes gets the next numbered record in `promoted/`; one that fails stays, unpromoted,
+  and the command exits `3`. A check that can't tell (a contract's `unique` rules past
+  `--unique-memory`) is an error (exit `1`), and the version stays unpromoted too; with
+  `--allow-unenforced` the contract gate passes partially instead, as it does for `check`, and
+  the report says the promotion was partial. A contract
+  that does not read, names no such model, or has rules this checker cannot enforce without
+  `--allow-unenforced`, and a refresh with no SQL engine to read the rows (`--engine local`), are
+  refused before anything is written, and so is `--contract` in a build without the `contracts`
+  feature (the release binaries have it from 0.6). A refresh without `--contract` checks no
+  contract, whatever the one before it checked. `check`'s nulls, files and freshness gates are
+  not part of promotion.
+- **A promotion record** keeps what was promoted, when, by which Lakeleto, and the checks it
+  passed: each gate's `gate`, `status` (`pass`, or `skipped` for a first version, with nothing
+  to compare it with), `reason` and `details`, as the refresh reported them. A `contract` check
+  names its contract (`id`, `version` and the `model` the version was checked as) and says
+  `"partial": true` when rules were left unchecked under `--allow-unenforced`, its details saying
+  which. A version promoted without `--contract` has no `contract` check, so the records tell
+  the two apart. A record is never rewritten, and the mart's records are its trail:
+
+  ```json
+  {
+    "record": 2,
+    "version": "v20261130T040000Z",
+    "baseline": "v20261129T040000Z",
+    "promoted_at_ms": 1796011200000,
+    "lakeleto_version": "0.6.0",
+    "checks": [
+      { "gate": "schema", "status": "pass", "reason": "no column removed or changed" },
+      { "gate": "row-count", "status": "pass", "reason": "1200 → 1188 rows: 12 fewer (1.00%), within the 10% allowed" },
+      { "gate": "contract", "status": "pass", "reason": "no violation in 1188 rows",
+        "contract": { "id": "orders", "version": "1.0.0", "model": "orders" } }
+    ]
+  }
+  ```
+
+  The contract is named by its id and version, not its text: a contract edited without a new
+  version reads the same here. Gate names and statuses are text, so a reader ignores a gate it
+  does not know, and a record a later Lakeleto writes with one still reads.
+- **One promotion at a time.** A record is created only if its number is free. A promotion that
+  loses its number to another reads the records again, checks against the winner, and tries the
+  next number, five times at most. Only a version newer than `@latest` may be promoted, so a slow
+  refresh overtaken by a newer one exits `1` with its version unpromoted. Schedule one refresh of
+  a mart at a time. A withdrawal takes no number: one made while a refresh's checks run leaves
+  that refresh checked against the version just withdrawn, so withdraw between refreshes.
+- **`<mart>@latest`** is the version named by the highest-numbered record whose version is not
+  withdrawn, resolved on each read, by the CLI and by every server route (`/v1/export?path=
+  ./tables/marts/revenue@latest`, in a dagpane `http` source, say). A mart with nothing promoted
+  is a `404`. `@latest` on anything but a mart, or on an object-store, database or catalog URI,
+  is refused. A record that cannot be read is an error: `@latest` never passes over it to an
+  older version. `lakeleto flight --table rev=…@latest` is the exception: Flight resolves its
+  tables once, when it starts, so it serves the version that was latest then until it is
+  restarted.
+- **An unpromoted version** is refused (`403` over HTTP, exit `1` on the CLI) to anyone who did
+  not ask for it. On the machine that holds it, `--unpromoted` reads it, saying on stderr that it
+  is not promoted: `lakeleto head --unpromoted ./tables/marts/revenue/v20261130T040000Z.parquet`.
+  `--unpromoted` is refused with `--remote-url` and by `serve`, `open`, `mcp` and `flight`:
+  nothing serves an unpromoted version.
+- **Withdrawal.** `lakeleto create-table marts/revenue --write-dir ./tables --withdraw
+  v20261130T040000Z` creates `v20261130T040000Z.withdrawn`, and `@latest` falls back to the
+  version promoted before it. The version stays readable by its name, so a pack that pinned it
+  still opens. Only a promoted version can be withdrawn; withdrawing one twice says so and
+  changes nothing. With every promoted version withdrawn, `@latest` names nothing (`404`), and
+  the next refresh is promoted as a first one, with nothing to check it against.
+- **The mart's directory is not a table.** Reading `marts/revenue`, or a directory holding it
+  (`marts`), is refused: a directory is read with every Parquet file under it, which would union
+  every version. And no table is written inside a mart: `create-table` and `POST /v1/tables`
+  refuse a name there (`409`), since a table named like a version would sort after every real
+  one.
+- **Under `--root`**, `<mart>@latest` is confined by `<mart>`, before its marker or records are
+  read, and the version it resolves to is confined like any file: a mart outside the root, or
+  reached through a symlink to outside it, is refused with the same `403` as any other path
+  there.
+- **Nothing is deleted.** Lakeleto keeps every version in 0.6. Whatever prunes must keep the
+  version `@latest` resolves to, however old: if refreshes stop, it is what dashboards show.
+- **`-o json`** prints the refresh: `mart`, `version`, `table` (as a new table's), `state`
+  (`promoted` or `unpromoted`), `record`, `baseline`, `gates` (as `check -o json` writes them),
+  `contract` (with `--contract`: its `id`, `version` and `model`) and `latest`.
+
+#### A mart's versions
+
+`GET /v1/mart?path=<a mart's directory>` lists the mart's versions, newest first: the newest
+`limit` (100 unless given; one under 1 is taken as 1, and one over 1,000 as 1,000) of `total`,
+and `latest`, what `@latest` resolves to
+(`null` with nothing promoted, or every promoted version withdrawn; the mart is still listed). Each
+version has its `path`, its `state` (`promoted`, `withdrawn`, or `unpromoted`: it failed its checks
+or is still being checked), its file's `bytes` (left out for a version file that is not a
+regular file: Lakeleto writes none, and a symlink's would be the size of whatever it points at,
+which may be outside `--root`), the `promotion` record that promoted it (its
+checks among them) and, when withdrawn, `withdrawn_at_ms` as its marker says. A refused refresh
+writes no record, so an unpromoted version's listing says nothing of why: the refresh's own report
+does. Every record is read, once, whatever `limit` is (where `@latest` reads only down to the
+first version not withdrawn), and a version's state is told from them as `@latest` tells it; a
+record that cannot be read is an error, never a version listed as unpromoted. Under `--root` the
+mart is confined as any path is. It reads no row, so it takes none of the four places a query
+takes. In `GET /v1/list`, a mart's directory has `format: "mart"`. Protocol `1.6`.
+
+The web app opens a mart from its file list on these versions: what `@latest` is, each version's
+state and checks (the newest 100, and up to 1,000 when asked for more), **Open** for `@latest` or
+a version (an unpromoted one is served by no one), and
+**Diff** for a promoted version against the version it was checked against, the form filled and
+nothing compared until **Compare** is pressed. **Open in dagpane** downloads a dagpane manifest
+that reads `/v1/export?fmt=parquet&path=<mart>@latest`, so the dashboard follows each promoted
+refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows`: an export
+stops at that many rows without saying so, and dagpane refuses one that may have been cut. A
+server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
+right. It is offered only while `@latest` names a version, and reads nothing else to write the
+file. The tab writes
+nothing: a version is withdrawn with `lakeleto create-table <mart> --withdraw <version>`.
+
+#### A mart's version on an export
+
+An export of a mart's version, by `@latest` or by name, says which version it is, as an
+[RFC 8941](https://www.rfc-editor.org/rfc/rfc8941) dictionary beside
+[`lakeleto-provenance`](#provenance-on-an-export):
+
+```text
+lakeleto-mart: version="v20261130T040000Z", state="promoted"
+```
+
+`state` is `promoted`, or `withdrawn` for a version read by its name after it was withdrawn.
+Members may be added; a client ignores members it does not know, and must not require the
+header (protocol `1.5`).
+
+#### Following a mart: HEAD and ETag
+
+A dashboard that reads `<mart>@latest` asks before each refresh whether it moved, and reads the
+rows only when it did. Two things answer it (protocol `1.7`):
+
+- **`HEAD /v1/export`** answers with the headers the `GET` with the same query sends, and refuses
+  what it refuses: a missing `path`, a path out of `--root`, a version not promoted, nothing to
+  resolve, a local table not there. It reads no row, takes none of the four query places and
+  sends no OpenLineage run, and it says no `Content-Length`, which it cannot know. What only
+  reading finds, it does not: an export too large, a filter on a column the table lacks, a table
+  missing from a store, a catalog or a database; the `GET` refuses those. It still reads a
+  Parquet footer for `lakeleto-provenance` and lists a mart's directory for the `ETag`, outside
+  the four places, as every route resolves its path before taking one.
+- **An `ETag`** on the export of a mart's version, by `@latest` or by name, on the `GET` and the
+  `HEAD` alike. It is weak (`W/"…"`), since a later Lakeleto may encode the same rows in other
+  bytes, and it changes when what the URL reads does: a new version promoted, one withdrawn, a
+  version's file put back by hand. It also counts the mart's promotions and withdrawals, so it
+  never comes back to a value it had: a client that kept the `ETag` it saw before reading the
+  rows, as dagpane does, is not told "unchanged" when `@latest` falls back to a version it named
+  before. A client compares it whole and reads nothing into its parts. Any other export has no
+  `ETag`, so a client reads it again each time.
+
+dagpane's `http` source asks a `HEAD` before each refresh and reads the export only when the
+`ETag` moved: a dashboard of `<mart>@latest` costs a `HEAD` per refresh while the mart stands
+still, and one read per promotion.
+
+### Check reports as a table
+
+`create-table --check-report` writes the reports `lakeleto check -o json` prints as a table: a
+row for each gate of each report. Kept as a [mart](#marts), it is the data-quality history of
+the tables checked, which a dashboard reads as it reads any mart:
+
+```bash
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+```
+
+| Column | Type | What it holds |
+|---|---|---|
+| `checked_at` | timestamp (ms, UTC) | when the check measured the table |
+| `table_name` | text | the table checked, as the report names it (never a database password) |
+| `table_format` | text | its format, as the report names it |
+| `engine` | text | the engine that counted its rows |
+| `check_status` | text | how the whole check ended: `pass`, `skipped`, `unknown` or `fail` |
+| `gate` | text | `schema`, `row-count`, `nulls`, `files`, `freshness` or `contract` |
+| `gate_status` | text | how this gate ended, in the same words |
+| `partial` | boolean | whether the gate judged only the rules it could (`--allow-unenforced`) |
+| `reason` | text | the gate's line saying why |
+| `details` | text, or null | a line for each thing the gate found; the contract gate's are its rules' counts |
+| `row_count` | integer | the rows the check counted |
+| `baseline_row_count` | integer, or null | the rows the baseline held, for a check that had one |
+| `baseline_at` | timestamp, or null | when that baseline was taken |
+| `updated_at` | timestamp, or null | when the table last changed, when its reader can tell |
+
+- **The reports are the record.** A version is made from every report given, in the order the
+  checks ran, whatever order they are named in. Keep the reports (they are small, and hold no
+  value the checked table holds) and make each version from all of them: one made from fewer
+  rows than `@latest` fails its row-count check and is not promoted, so a report left out does
+  not quietly drop out of the history.
+- **The columns never change.** They are the same whatever the reports hold, nullability
+  included, so every version has the columns of the one before it. A column a later Lakeleto
+  adds still promotes.
+- **Reports only.** A baseline (which `check --update` writes), a JUnit report, an empty file, a
+  report of a version this Lakeleto does not read (`version` 1 today) and one with no gates are
+  each refused by name before anything is written. So is the same check given twice: the same
+  table at the same millisecond.
+- **In place of the query.** `--check-report` takes one or more files, and takes the place of
+  `--sql`, `--sql-file`, `--table` and `--file`; it is not given with `--withdraw`. The rest of
+  `create-table` is unchanged: with `--version` a mart and its checks, `--contract` included;
+  without, a plain new table.
+- **A file the size of no report** (64 MiB) is refused before it is read, so a glob that also
+  matches something large costs nothing to refuse.
+- **Where it came from.** The provenance names each report by its path, as it names the tables
+  a query read: `"from": {"kind": "query", "tables": [{"name": "check_report", "path":
+  "reports/…json"}, …]}`.
+- **A check that could not run has no row.** It prints no report and exits 1 (the table missing,
+  a baseline that does not read), so its night leaves a gap in the history, and the pipeline's
+  own exit is what says so. Keep only a report that was printed.
+
+A nightly step that keeps the report of every check that ran, a failure included, and remakes
+the history from all of them:
+
+```bash
+report="reports/orders-$(date -u +%Y%m%dT%H%M%SZ).json"
+lakeleto check ./tables/orders.parquet --baseline orders.baseline.json --update -o json \
+  > "$report.tmp"
+checked=$?
+# A check that could not run printed no report: keep only one that did.
+if [ -s "$report.tmp" ]; then mv "$report.tmp" "$report"; else rm -f "$report.tmp"; fi
+lakeleto create-table dq/checks --version --write-dir ./tables --check-report reports/*.json
+exit "$checked"
+```
+
+- **Not under `set -e`.** A check that fails exits 3, and `set -e` would end the step there,
+  before its report, the one most worth keeping, is kept and recorded. The step keeps the check's
+  exit as its own instead.
+- **The first night needs a report.** Until one report is kept, `reports/*.json` matches nothing,
+  the shell passes the pattern as it is, and `create-table` refuses it as a file it cannot read.

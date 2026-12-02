@@ -37,6 +37,8 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use arrow_array::{RecordBatch, RecordBatchOptions};
+use arrow_schema::SchemaRef;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -208,8 +210,45 @@ impl WriteDir {
 
     /// Write `stream` as the new table `name`, recording `from` as its origin.
     ///
-    /// The rows are written as they arrive, so memory is one batch however large the result.
+    /// The rows are written as they arrive, so memory is one batch however large the result. A
+    /// name inside a mart ([`crate::mart`]) is refused: a mart holds only its versions.
     pub fn write(&self, name: &str, stream: RowStream, from: Origin) -> Result<NewTable> {
+        self.write_as(name, stream, from, Landing::Table)
+    }
+
+    /// Write `stream` as a version of the mart it is named inside: `name` is `<mart>/<version>`,
+    /// and the directory it lands in must be a mart. What `create-table --version` writes with.
+    pub(crate) fn write_version(
+        &self,
+        name: &str,
+        stream: RowStream,
+        from: Origin,
+    ) -> Result<NewTable> {
+        self.write_as(name, stream, from, Landing::Mart)
+    }
+
+    /// The directory `name` names, which must exist, resolved and inside the root: a mart that
+    /// is already there, reached through no symlink to elsewhere.
+    #[cfg(feature = "parquet-out")]
+    pub(crate) fn existing_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.target(name)?.with_extension("");
+        self.confine(name, &dir)
+    }
+
+    /// The directory `name` names, its parts all directories, created inside the root as a
+    /// table's directories are, and resolved: where a mart is kept.
+    pub(crate) fn create_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.target(name)?.with_extension("");
+        self.make_dir(name, &dir)
+    }
+
+    fn write_as(
+        &self,
+        name: &str,
+        stream: RowStream,
+        from: Origin,
+        into: Landing,
+    ) -> Result<NewTable> {
         let dest = self.target(name)?;
         if dest.symlink_metadata().is_ok() {
             // Checked again, atomically, at the publish; this is only the early, cheap answer that
@@ -219,23 +258,24 @@ impl WriteDir {
         let parent = dest
             .parent()
             .expect("a target is always inside the write dir");
-        // Checked before anything is created: `create_dir_all` follows a symlink it meets, so a
-        // part of the name that is already a symlink to elsewhere would have it build directories
-        // outside the root before any later check could refuse. The deepest part that exists, a
-        // symlink included, must resolve inside the root. The root itself always exists, so the
-        // walk ends there at the latest.
-        let mut existing = parent;
-        while existing.symlink_metadata().is_err() {
-            existing = existing
-                .parent()
-                .expect("a target's ancestors lead to the write dir, which exists");
+        let real_parent = self.make_dir(name, parent)?;
+        match (into, crate::mart::Mart::at(&real_parent).is_some()) {
+            (Landing::Table, true) => {
+                return Err(EngineError::Conflict(format!(
+                    "`{name}` would be written inside the mart {}, which holds only its \
+                     versions — write a version with `lakeleto create-table <mart> --version`, \
+                     or pick a name outside it",
+                    real_parent.display()
+                )))
+            }
+            (Landing::Mart, false) => {
+                return Err(EngineError::Other(format!(
+                    "{} is not a mart, so `{name}` is not a version of one",
+                    real_parent.display()
+                )))
+            }
+            _ => {}
         }
-        self.confine(name, existing)?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| EngineError::Other(format!("create the directory for `{name}`: {e}")))?;
-        // And again after, on the directory the table actually lands in, for a symlink put in
-        // place between the check above and the creation.
-        let real_parent = self.confine(name, parent)?;
         let dest = real_parent.join(dest.file_name().expect("a target names a file"));
 
         let mut tmp = TempFile::create(&real_parent)?;
@@ -248,13 +288,8 @@ impl WriteDir {
         let mut writer = ArrowWriter::try_new(BufWriter::new(file), schema.clone(), Some(props))
             .map_err(EngineError::parquet)?;
         let mut rows: u64 = 0;
-        for batch in stream {
-            let batch = batch?;
-            if batch.schema().fields() != schema.fields() {
-                return Err(EngineError::Other(format!(
-                    "`{name}`: a batch of the result does not have the result's columns"
-                )));
-            }
+        for (i, batch) in stream.enumerate() {
+            let batch = conform(name, &schema, i, batch?)?;
             rows += batch.num_rows() as u64;
             writer.write(&batch).map_err(EngineError::parquet)?;
         }
@@ -302,7 +337,66 @@ impl WriteDir {
     }
 }
 
+/// Batch `i` of the result on the result's own schema, or a refusal.
+///
+/// Parquet encodes each batch against the schema the file was opened with, by position, so every
+/// batch must hold the result's columns: the same names, in the same order, of the same types.
+/// That is the rule the CLI's other writers keep ([`crate::render::ensure_batch_matches`]), and
+/// for the same reason it leaves nullability and metadata alone: a plan's batches legitimately
+/// differ from its schema there. A `UNION ALL` with a literal row is the common case: the
+/// literal's column cannot be null and the union's can, and each side's batches say what their
+/// side says. The batch is rebuilt on the result's schema, which also refuses a null in a column
+/// the result says has none.
+///
+/// Only a column's own nullability is left alone. A list's items and a struct's fields are part of
+/// its type, compared whole; the physical plan gives each side of a union the same nested types
+/// (as it does for `make_array` and `named_struct` columns), so a difference there is refused.
+fn conform(name: &str, schema: &SchemaRef, i: usize, batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.schema_ref().fields() == schema.fields() {
+        return Ok(batch);
+    }
+    crate::render::ensure_batch_matches(schema, i, &batch, &format!("the new table `{name}`"))?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), batch.columns().to_vec(), &options).map_err(
+        |e| {
+            EngineError::Arrow(format!(
+                "batch {i}: {e} — refusing to write the new table `{name}`"
+            ))
+        },
+    )
+}
+
+/// What a write may land in.
+#[derive(Debug, Clone, Copy)]
+enum Landing {
+    /// Anywhere but a mart.
+    Table,
+    /// A mart: the write is one of its versions.
+    Mart,
+}
+
 impl WriteDir {
+    /// Create `dir`, inside the root, for `name`, and return it resolved.
+    ///
+    /// Checked before anything is created: `create_dir_all` follows a symlink it meets, so a part
+    /// of the name that is already a symlink to elsewhere would have it build directories outside
+    /// the root before any later check could refuse. The deepest part that exists, a symlink
+    /// included, must resolve inside the root. The root itself always exists, so the walk ends
+    /// there at the latest. And checked again after, on the directory itself, for a symlink put in
+    /// place between the check and the creation.
+    fn make_dir(&self, name: &str, dir: &Path) -> Result<PathBuf> {
+        let mut existing = dir;
+        while existing.symlink_metadata().is_err() {
+            existing = existing
+                .parent()
+                .expect("a target's ancestors lead to the write dir, which exists");
+        }
+        self.confine(name, existing)?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| EngineError::Other(format!("create the directory for `{name}`: {e}")))?;
+        self.confine(name, dir)
+    }
+
     /// `path`, resolved, when it is inside the root; a refusal naming `name` when it is not, or
     /// cannot be resolved (a dangling symlink).
     fn confine(&self, name: &str, path: &Path) -> Result<PathBuf> {
@@ -410,6 +504,28 @@ fn random_suffix() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
+}
+
+/// Publish `bytes` as the new file `dest` in `dir`: written whole to a hidden temporary file
+/// beside it, synced, and given its name by the create-only hard link a table gets, so it appears
+/// whole or not at all and never replaces a file. `AlreadyExists` when `dest` is taken.
+pub(crate) fn publish_file(dir: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = TempFile::create(dir).map_err(|e| match e {
+        EngineError::Io(e) => e,
+        e => std::io::Error::other(e.to_string()),
+    })?;
+    {
+        let file = tmp.file.as_mut().expect("a fresh temp file is open");
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    tmp.publish_new(dest)?;
+    // The new name is in the directory, which is synced too: a promotion record or a withdrawal
+    // reported made must survive a power loss, or `@latest` would move back without a word.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// The hidden file a table is written to before it has a name, removed unless published.
@@ -684,6 +800,172 @@ mod tests {
         assert!(matches!(err, EngineError::Query(_)), "{err}");
         assert!(!wd.target("half").unwrap().exists());
         assert!(leftovers(wd.path()).is_empty());
+    }
+
+    /// A stream whose result says `city` may be null, with a batch of rows from a table, where
+    /// it may, and a batch from a literal row, where it cannot: a `UNION ALL` with a literal row.
+    fn union_with_a_literal_row() -> RowStream {
+        let result = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, true),
+            Field::new("orders", DataType::Int64, true),
+        ]));
+        let table = RecordBatch::try_new(
+            result.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("Oslo"), None])),
+                Arc::new(Int64Array::from(vec![Some(3), Some(4)])),
+            ],
+        )
+        .unwrap();
+        // The literal side's own schema, as the plan gives it: the union's names, and nothing in
+        // it can be null.
+        let literal = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("city", DataType::Utf8, false),
+                Field::new("orders", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["Lima"])),
+                Arc::new(Int64Array::from(vec![7])),
+            ],
+        )
+        .unwrap();
+        RowStream::new(result, vec![Ok(table), Ok(literal)].into_iter())
+    }
+
+    fn read_back(path: &str) -> RecordBatch {
+        let file = std::fs::File::open(path).unwrap();
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = reader.map(|b| b.unwrap()).collect();
+        arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[test]
+    fn a_union_all_with_a_literal_row_is_written_with_the_results_columns() {
+        let (_tmp, wd) = dir();
+        let t = wd
+            .write("with_lima", union_with_a_literal_row(), origin())
+            .unwrap();
+        assert_eq!(t.rows, 3);
+        assert_eq!(t.columns, vec!["city", "orders"]);
+
+        let back = read_back(&t.path);
+        let schema = back.schema();
+        assert_eq!(schema.field(0).name(), "city");
+        assert!(
+            schema.field(0).is_nullable(),
+            "the result's column, not the literal's"
+        );
+        let cities = back
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            cities.iter().collect::<Vec<_>>(),
+            vec![Some("Oslo"), None, Some("Lima")]
+        );
+        let orders = back
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(orders.values().to_vec(), vec![3, 4, 7]);
+        assert!(leftovers(wd.path()).is_empty());
+    }
+
+    #[test]
+    fn a_batch_that_does_not_hold_the_results_columns_is_refused() {
+        use arrow_array::Int32Array;
+
+        let result = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("orders", DataType::Int64, true),
+        ]));
+        let refused = |result: Arc<Schema>, batch: RecordBatch| -> String {
+            let (_tmp, wd) = dir();
+            let stream = RowStream::new(result, vec![Ok(batch)].into_iter());
+            let err = wd.write("bad", stream, origin()).unwrap_err().to_string();
+            assert!(!wd.target("bad").unwrap().exists(), "{err}");
+            assert!(leftovers(wd.path()).is_empty(), "{err}");
+            assert!(
+                err.contains("refusing to write the new table `bad`"),
+                "{err}"
+            );
+            err
+        };
+        let batch = |fields: Vec<Field>, columns: Vec<arrow_array::ArrayRef>| {
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        };
+
+        // Another type, even one a cast could reach.
+        let err = refused(
+            result.clone(),
+            batch(
+                vec![
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("orders", DataType::Int32, true),
+                ],
+                vec![
+                    Arc::new(StringArray::from(vec!["Oslo"])),
+                    Arc::new(Int32Array::from(vec![1])),
+                ],
+            ),
+        );
+        assert!(err.contains("the batch has `orders: Int32"), "{err}");
+
+        // Another number of columns.
+        let err = refused(
+            result.clone(),
+            batch(
+                vec![Field::new("city", DataType::Utf8, false)],
+                vec![Arc::new(StringArray::from(vec!["Oslo"]))],
+            ),
+        );
+        assert!(
+            err.contains("has 1 column(s) but the result declares 2"),
+            "{err}"
+        );
+
+        // A null where the result says there is none.
+        let err = refused(
+            result.clone(),
+            batch(
+                vec![
+                    Field::new("city", DataType::Utf8, true),
+                    Field::new("orders", DataType::Int64, true),
+                ],
+                vec![
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            ),
+        );
+        assert!(err.contains("non-nullable"), "{err}");
+
+        // Columns of one type in another order: by position they would land under each other's
+        // names.
+        let pair = Arc::new(Schema::new(vec![
+            Field::new("shipped", DataType::Int64, true),
+            Field::new("returned", DataType::Int64, true),
+        ]));
+        let err = refused(
+            pair,
+            batch(
+                vec![
+                    Field::new("returned", DataType::Int64, true),
+                    Field::new("shipped", DataType::Int64, true),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(Int64Array::from(vec![2])),
+                ],
+            ),
+        );
+        assert!(err.contains("the batch has `returned: Int64"), "{err}");
     }
 
     #[test]

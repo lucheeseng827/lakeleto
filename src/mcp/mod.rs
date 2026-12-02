@@ -291,7 +291,8 @@ impl Session {
         let cancel = CancelToken::new();
         let ctx = RequestContext::detached()
             .with_timeout(timeout)
-            .with_cancel(cancel.clone());
+            .with_cancel(cancel.clone())
+            .with_root(self.tools.root());
         let seq = self.calls;
         self.calls += 1;
         let (tools, tx, name) = (self.tools.clone(), self.tx.clone(), name.to_string());

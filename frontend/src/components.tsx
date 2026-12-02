@@ -110,6 +110,63 @@ export function TextInput({ value, onChange, placeholder, mono = true, size = "m
     onChange={(e) => onChange && onChange(e.target.value)} onKeyDown={onKeyDown} onFocus={onFocus} onBlur={onBlur} style={s} />;
 }
 
+/* ---------- InlineEdit ---------- */
+/** A name typed where it shows, in place of a browser dialog. It opens focused with its text
+ * selected, so typing replaces it. Enter keeps what was typed and Escape what was there. A rename
+ * keeps what was typed when the field is left, too; an edit that writes something (a saved query,
+ * a new table) has its own button instead, and stays open when the field is left, so a stray click
+ * never writes. `onDone` gets the typed text, or `null` when it was dropped. */
+export function InlineEdit({ value, onDone, label, hint, action, mono = false, width = 200 }: {
+  value: string; onDone: (typed: string | null) => void; label: string; hint?: string;
+  /** The button that does it, for an edit that writes something. Without one, leaving keeps it. */
+  action?: string; mono?: boolean; width?: number | string;
+}) {
+  const [text, setText] = useState(value);
+  // Once: Enter and the blur that follows it are one edit, not two.
+  const done = useRef(false);
+  const finish = (typed: string | null) => { if (done.current) return; done.current = true; onDone(typed); };
+  const s: CSSProperties = {
+    width, fontFamily: mono ? "var(--font-mono)" : "inherit", fontSize: "var(--text-12)", padding: "3px 6px",
+    border: "var(--border-hairline)", borderColor: "var(--accent)", borderRadius: "var(--radius-sm)",
+    background: "var(--bg)", color: "var(--fg)", outline: "none",
+  };
+  return (
+    <span style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}
+      onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+      <input autoFocus aria-label={label} value={text} spellCheck={false} style={s}
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          // The page's own keys (the palette, a tab's Enter) wait while a name is typed.
+          e.stopPropagation();
+          if (e.key === "Enter") { e.preventDefault(); finish(text); }
+          else if (e.key === "Escape") { e.preventDefault(); finish(null); }
+        }}
+        onBlur={action ? undefined : () => finish(text)} />
+      {action && <Button size="sm" variant="primary" onClick={() => finish(text)}>{action}</Button>}
+      {action && <Button size="sm" onClick={() => finish(null)}>Cancel</Button>}
+      {hint && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)" }}>{hint}</span>}
+    </span>
+  );
+}
+
+/* ---------- InlineConfirm ---------- */
+/** A question asked where its button was, in place of a browser dialog: the thing it does, named,
+ * beside its own button and Cancel. Cancel has the focus, so Enter by habit does nothing; Escape
+ * cancels too. */
+export function InlineConfirm({ question, yes, onDone }: { question: string; yes: string; onDone: (yes: boolean) => void }) {
+  return (
+    <span role="alertdialog" aria-label={question} style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onDone(false); } }}>
+      <span style={{ fontSize: "var(--text-12)" }}>{question}</span>
+      <Button size="sm" variant="primary" onClick={() => onDone(true)}>{yes}</Button>
+      <button autoFocus type="button" onClick={() => onDone(false)}
+        style={{ font: "inherit", fontSize: "var(--text-12)", padding: "3px 8px", border: "var(--border-hairline)", borderColor: "var(--line)",
+          borderRadius: "var(--radius-sm)", cursor: "pointer", background: "var(--bg)", color: "var(--fg)", whiteSpace: "nowrap" }}>Cancel</button>
+    </span>
+  );
+}
+
 /* ---------- Textarea ---------- */
 export function Textarea({ value, onChange, placeholder, disabled = false, rows, style }: {
   value: string; onChange?: (v: string) => void; placeholder?: string; disabled?: boolean; rows?: number; style?: CSSProperties;
@@ -160,11 +217,12 @@ export function Tabs({ tabs = [], value, onChange, style }: {
 }
 
 /* ---------- Banner ---------- */
-export function Banner({ tone = "err", children, style }: { tone?: "err" | "warn"; children: ReactNode; style?: CSSProperties }) {
-  const err = tone === "err";
-  const s: CSSProperties = err
+export function Banner({ tone = "err", children, style }: { tone?: "err" | "warn" | "info"; children: ReactNode; style?: CSSProperties }) {
+  const s: CSSProperties = tone === "err"
     ? { background: "var(--err-bg)", color: "var(--err-fg)", padding: "10px 12px", borderRadius: "var(--radius-lg)", whiteSpace: "pre-wrap" }
-    : { background: "var(--warn-bg)", color: "var(--warn-fg)", padding: "6px 10px", borderRadius: "var(--radius-md)", fontSize: "var(--text-12)" };
+    : tone === "info"
+      ? { background: "var(--chip)", color: "var(--chip-fg)", padding: "10px 12px", borderRadius: "var(--radius-lg)", whiteSpace: "pre-wrap" }
+      : { background: "var(--warn-bg)", color: "var(--warn-fg)", padding: "6px 10px", borderRadius: "var(--radius-md)", fontSize: "var(--text-12)" };
   return <div style={{ ...s, ...style }}>{children}</div>;
 }
 
@@ -220,7 +278,9 @@ export const filterRows = (rows: Row[], q: string): Row[] => {
 };
 
 /* ---------- StatTable (Schema / Profile / SQL results) ---------- */
-export interface StatCol { key: string; label: string; type?: boolean; }
+export interface StatCol { key: string; label: string; type?: boolean;
+  /** Draws the cell instead of printing the row's value at `key`. */
+  render?: (row: Row) => ReactNode; }
 export function StatTable({ columns = [], rows = [], onRowClick, style }: { columns?: StatCol[]; rows?: Row[]; onRowClick?: (row: Row) => void; style?: CSSProperties }) {
   const table: CSSProperties = { borderCollapse: "collapse", fontFamily: "var(--font-mono)", fontSize: "var(--text-base)", ...style };
   const cell: CSSProperties = { textAlign: "left", padding: "6px 10px", borderBottom: "var(--border-hairline)", whiteSpace: "nowrap" };
@@ -242,6 +302,7 @@ export function StatTable({ columns = [], rows = [], onRowClick, style }: { colu
               </td>
             )}
             {columns.map((c) => {
+              if (c.render) return <td key={c.key} style={cell}>{c.render(r)}</td>;
               const v = r[c.key];
               const isNull = v === null || v === undefined;
               return (

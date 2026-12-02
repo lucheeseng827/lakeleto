@@ -60,7 +60,7 @@ impl std::fmt::Display for SnapshotRef {
 /// An RFC 3339 instant, `YYYY-MM-DDTHH:MM:SS[.fff]` and a zone (`Z` or `±HH:MM`), in milliseconds
 /// since the epoch, rounded down. A date alone, a time with no zone, or any space in it, is not
 /// one: an instant is unambiguous, and its shape is checked whole before it is read.
-fn rfc3339_ms(s: &str) -> Option<i64> {
+pub(crate) fn rfc3339_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     let digits =
         |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));

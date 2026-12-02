@@ -79,6 +79,7 @@ impl FormatReader for ArrowIpc {
         Ok(FileSchema {
             schema,
             records_path: None,
+            read_as: None,
         })
     }
 

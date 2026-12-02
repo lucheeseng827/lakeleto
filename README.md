@@ -23,7 +23,9 @@ publishes:
 - the `lakeleto` crate on crates.io;
 - a Homebrew formula (`brew install lucheeseng827/lakeleto/lakeleto`).
 
-It ships the lean, pure-Rust **local reader** engine (Parquet, CSV/TSV, JSON and Arrow IPC) behind a
+It ships the lean, pure-Rust **local reader** engine (Parquet, CSV/TSV, JSON, Arrow IPC, plain-text
+tables such as the UCI repository's `.data` files, and Weka ARFF; tables inside ZIP downloads with
+`--features zip`, spreadsheets with `--features excel`, XML documents with `--features xml`) behind a
 single [`Engine`](src/engine/mod.rs) trait, with `schema` / `head` / `profile` / `info`
 commands, table/JSON/NDJSON/CSV output, a virtualized-grid SPA (`--features serve`), an
 opt-in DataFusion **SQL** engine (`--features sql`, read-only), a self-contained **Iceberg**
@@ -34,13 +36,19 @@ remote`).
 ## See it in action
 
 `lakeleto serve` opens the workspace in a browser: a virtualized grid over the file, its schema
-and column profiles, and a SQL tab, with saved sources, saved queries, variables and a run
-history. The UI is embedded in the binary, so it works offline. The screenshots are of 0.4.0
-reading a folder of Parquet, CSV and TSV files.
+and column profiles with each column's distribution, and a SQL tab that charts its answer, with
+saved sources, saved queries, variables and a run history. A mart opens on its versions. The UI
+is embedded in the binary, so it works offline. The profile, the charts and the mart are of the
+unreleased 0.6 (built before its version bump, so its header still says 0.5.0) reading 6,000
+sample orders; the rest are of 0.4.0 reading a folder of Parquet, CSV and TSV files.
 
-| Grid — virtualized, with per-column filters and sorting done by the server | Schema — every column's type and nullability | Profile — nulls, distinct values, min and max per column |
+| Grid — virtualized, with per-column filters and sorting done by the server | Schema — every column's type and nullability | Profile — nulls, distinct values, min and max, and each column's distribution |
 |---|---|---|
 | [![Lakeleto grid view](docs/screenshots/lakeleto-grid.webp)](docs/screenshots/lakeleto-grid.webp) | [![Lakeleto schema view](docs/screenshots/lakeleto-schema.webp)](docs/screenshots/lakeleto-schema.webp) | [![Lakeleto profile view](docs/screenshots/lakeleto-profile.webp)](docs/screenshots/lakeleto-profile.webp) |
+
+| Chart — a SQL result as a bar, line, scatter or histogram, kept with its query | Chart over time — a line of a result's dates, in their order | Mart — a table refreshed by versions; `@latest` is the newest that passed its checks |
+|---|---|---|
+| [![Lakeleto chart of a SQL result](docs/screenshots/lakeleto-chart.webp)](docs/screenshots/lakeleto-chart.webp) | [![Lakeleto line chart over weeks](docs/screenshots/lakeleto-chart-line.webp)](docs/screenshots/lakeleto-chart-line.webp) | [![Lakeleto mart versions](docs/screenshots/lakeleto-mart.webp)](docs/screenshots/lakeleto-mart.webp) |
 
 | SQL — read-only DataFusion over the tab's source, registered as `t` | Workbench — a saved query filed in a folder, a variable, and the run history | Run across — one query against several connections at once |
 |---|---|---|
@@ -236,8 +244,13 @@ Point at a file or a folder and you get, with no setup:
 
 - **Grid** — scroll the rows, all of them: the grid reads them from the server a window at a time as you scroll; type in a column's **filter** box (substring by default, or prefix `>` `<` `>=` `<=` `=` `!=` for comparisons); click a header to **sort**, or drag its right edge to **resize** the column (double-click the edge to fit it); click a cell to copy it; click a row's number for full **Row detail**.
 - **Schema** — every column, its type, nullability, and the exact row count.
-- **Profile** — per-column null %, distinct count, min/max, and sample values.
-- **SQL** — run read-only `SELECT …` over the table (the current file is the table `t`).
+- **Profile** — per-column null %, distinct count, min/max, sample values, and each column's
+  distribution: a histogram for numbers, dates and times, the most frequent values for the rest.
+- **SQL** — run read-only `SELECT …` over the table (the current file is the table `t`), and
+  press **Chart** to see the answer as a bar, line, scatter or histogram. **Save query** keeps
+  the chart with it.
+- **Marts** — a table kept by `lakeleto create-table <mart> --version` opens on its versions:
+  which one `@latest` is, which failed its checks or was withdrawn, and the checks each passed.
 - **Export / Download view** — save the current (filtered/sorted) view as CSV, JSON, or Parquet.
 
 Stop it from the tray / menu-bar icon (**Quit Lakeleto**) if you installed it, or with **Ctrl + C** in the terminal if you started it there.
@@ -341,7 +354,7 @@ is a documentation bug, not a cosmetic one.
 | `GET`  | `/v1/schema?path=&format=` | columns, types, nullability, row count |
 | `GET`  | `/v1/info?path=&format=` | format, engine, size, rows, columns |
 | `GET`  | `/v1/preview?path=&limit=&format=` | first N rows as `{ columns, rows }` (or Arrow — see below) |
-| `GET`  | `/v1/profile?path=&scan=&format=` | per-column null %, distinct, min/max (`scan=0` = footer-stats fast path for Parquet) |
+| `GET`  | `/v1/profile?path=&scan=&format=&distributions=` | per-column null %, distinct, min/max and distributions (`scan=0` = footer-stats fast path for Parquet; `distributions=false` leaves them out) |
 | `GET`  | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | grid window (filter → sort → page → project; or Arrow — see below) |
 | `GET`  | `/v1/stats?path=&filter=col:op:value` | column profile over the **filtered** view |
 | `GET`  | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | current view as a download |
@@ -579,7 +592,7 @@ Lakeleto is one of three tools that each do one job and meet at files and HTTP:
 | If you want to… | Use |
 |---|---|
 | land JSON your systems emit as Parquet or Iceberg tables, appended or upserted | **shapeshift** |
-| open a table or file, query and profile it, and keep an answer as a new table | **Lakeleto** |
+| open a table or file, query, profile and chart it, and keep an answer as a new table or a mart | **Lakeleto** |
 | show it as a live dashboard, shared or embedded in your app | **dagpane** |
 
 Each works on its own; none needs the others installed. Lakeleto creates new tables and never

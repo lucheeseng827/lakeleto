@@ -1101,3 +1101,522 @@ fn a_catalog_tables_snapshot_is_described_by_its_manifests() {
         .to_string();
     assert!(missing.contains("no snapshot 7"), "{missing}");
 }
+
+// ---- AWS SigV4: AWS Glue's and S3 Tables' Iceberg REST endpoints ----------------------------
+
+/// AWS's documented example keys, as botocore's signatures below were made with.
+const AKID: &str = "AKIDEXAMPLE";
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+/// An S3 Tables table bucket's ARN, as its endpoint takes it for the route prefix: encoded.
+const ARN: &str = "arn%3Aaws%3As3tables%3Aus-east-1%3A111122223333%3Abucket%2Fmybucket";
+
+fn sigv4_login(key_id: &str, token: Option<&str>) -> Login {
+    Login::SigV4 {
+        key_id: key_id.to_string(),
+        secret: SECRET.to_string(),
+        token: token.map(str::to_string),
+        region: "us-east-1".to_string(),
+        service: "s3tables".to_string(),
+    }
+}
+
+/// The stand-in is on this machine, not under an AWS domain, so it is a trusted endpoint.
+const SIGNING: [(&str, &str); 4] = [
+    ("rest.sigv4-enabled", "true"),
+    ("rest.signing-region", "us-east-1"),
+    ("rest.signing-name", "s3tables"),
+    ("rest.sigv4-trusted-endpoint", "true"),
+];
+
+/// The stand-in's SigV4 check computes the signatures botocore 1.44.14 computed for these
+/// requests (`SigV4Auth`, clock fixed at 2026-11-30T12:00:00Z, signing name `s3tables`): a
+/// session token and a query; a route prefix that is an encoded ARN and a namespace with an
+/// encoded separator, whose path must be encoded twice; and a query whose values hold a space and
+/// a `+`. So a request the stand-in accepts is one AWS's reference implementation would sign the
+/// same way.
+#[test]
+fn the_stand_ins_signature_check_agrees_with_botocore() {
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let vectors = [
+        (
+            "/iceberg/v1/config".to_string(),
+            format!("warehouse={ARN}"),
+            Some("TOKENEXAMPLE"),
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-iceberg-access-delegation",
+            "5e186cad5f57366a9b508113979dac00e3a14468c0790be9b59b2384e20a979d",
+        ),
+        (
+            format!("/iceberg/v1/{ARN}/namespaces/sales%1Feu/tables"),
+            "pageToken=p2".to_string(),
+            None,
+            "host;x-amz-content-sha256;x-amz-date;x-iceberg-access-delegation",
+            "e1e494894ef5c83792602fe39731ae7f5f9561ab67aef082cfe997c4f5650fdc",
+        ),
+        (
+            format!("/iceberg/v1/{ARN}/namespaces/sales/tables/orders"),
+            "snapshots=all&parent=a%20b%2Bc".to_string(),
+            None,
+            "host;x-amz-content-sha256;x-amz-date;x-iceberg-access-delegation",
+            "aba983bc0b1abe706eaa5557cf8540d737de3c2ac9d5445bbeaa5c4c69795d4a",
+        ),
+        // A literal `+` and a `%20` are different queries to botocore, so the client never sends
+        // the first (see `strict_query`).
+        (
+            "/iceberg/v1/namespaces".to_string(),
+            "parent=a+b&pageToken=p2".to_string(),
+            None,
+            "host;x-amz-content-sha256;x-amz-date;x-iceberg-access-delegation",
+            "fd9f15c5d345b47efbdf58abb39a7cb6750330871b2da0dbd2e07bc49005a512",
+        ),
+        (
+            "/iceberg/v1/namespaces".to_string(),
+            "parent=a%20b&pageToken=p2".to_string(),
+            None,
+            "host;x-amz-content-sha256;x-amz-date;x-iceberg-access-delegation",
+            "25bae54e75ef0d155b86d2c1b9e3074954cd2f1293cb80ce2ac9d126576bbab7",
+        ),
+    ];
+    for (path, query, token, signed, botocore) in vectors {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "host".to_string(),
+            "s3tables.us-east-1.amazonaws.com".to_string(),
+        );
+        headers.insert("x-amz-content-sha256".to_string(), empty.to_string());
+        headers.insert("x-amz-date".to_string(), "20261130T120000Z".to_string());
+        headers.insert(
+            "x-iceberg-access-delegation".to_string(),
+            "vended-credentials".to_string(),
+        );
+        if let Some(token) = token {
+            headers.insert("x-amz-security-token".to_string(), token.to_string());
+        }
+        let ours = rest_catalog::sigv4_signature(
+            SECRET,
+            "us-east-1",
+            "s3tables",
+            "GET",
+            &path,
+            &query,
+            &headers,
+            signed,
+            "20261130T120000Z",
+        );
+        assert_eq!(ours, botocore, "{path}?{query}");
+    }
+}
+
+/// With `rest.sigv4-enabled`, every request is signed with the catalog's keys, and its session
+/// token is sent and signed: the configuration, a paged listing under an encoded ARN prefix, a
+/// two-level namespace's tables, and the table's load. The table is then read with the
+/// credentials the catalog vends. The stand-in answers `403` to any request whose signature it
+/// does not reproduce, as AWS does.
+#[test]
+fn a_sigv4_catalog_signs_every_request_and_its_table_reads() {
+    let s3 = FakeS3::start();
+    let catalog = FakeCatalog::start();
+    serve_orders(&s3, &catalog);
+    catalog.set_prefix(ARN);
+    catalog.set_page_size(1);
+    catalog.add_namespace(&["db", "eu"]);
+    catalog.vend(vending(&s3, None));
+    catalog.set_login(sigv4_login(AKID, Some("TOKENEXAMPLE")));
+    let mut extra = SIGNING.to_vec();
+    extra.extend([
+        ("client.access-key-id", AKID),
+        ("client.secret-access-key", SECRET),
+        ("client.session-token", "TOKENEXAMPLE"),
+    ]);
+    let catalogs = catalogs(&catalog, &extra);
+    let ctx = RequestContext::detached();
+
+    let db = catalogs
+        .list(&ctx, &CatalogRef::parse("catalog://lab/db").unwrap())
+        .unwrap()
+        .listing;
+    let names: Vec<&str> = db.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["eu", "orders"]);
+    catalogs
+        .list(&ctx, &CatalogRef::parse("catalog://lab/db/eu").unwrap())
+        .unwrap();
+    let rows = engine(&catalogs)
+        .preview(&ctx, &table("catalog://lab/db/orders"), 10)
+        .unwrap();
+    assert!(rows.num_rows() > 0);
+
+    let requests = catalog.requests();
+    assert!(
+        requests.iter().any(|r| r.path.contains(ARN)),
+        "the ARN prefix travelled encoded"
+    );
+    assert!(requests.iter().any(|r| r.path.contains("db%1Feu")));
+    assert!(requests.iter().any(|r| r.query.contains("pageToken")));
+    for r in &requests {
+        let authorization = r.headers.get("authorization").map(String::as_str);
+        assert!(
+            authorization
+                .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")),
+            "{} {}: {authorization:?}",
+            r.method,
+            r.path
+        );
+        assert_eq!(
+            r.headers.get("x-amz-security-token").map(String::as_str),
+            Some("TOKENEXAMPLE")
+        );
+        assert!(r.bearer.is_none());
+    }
+}
+
+/// A query a signed request carries is sent in AWS's strict encoding, so a value with a space
+/// (here a namespace's name, as `parent`) is `%20`, never the `+` form encoding writes. The
+/// stand-in reads the query as sent, as botocore does, and refuses a `+` that the signer read as
+/// a space.
+#[test]
+fn a_signed_query_is_sent_strictly_encoded() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["raw data", "eu"]);
+    catalog.set_login(sigv4_login(AKID, None));
+    let mut extra = SIGNING.to_vec();
+    extra.extend([
+        ("client.access-key-id", AKID),
+        ("client.secret-access-key", SECRET),
+    ]);
+    let listing = catalogs(&catalog, &extra)
+        .list(
+            &RequestContext::detached(),
+            &CatalogRef::parse("catalog://lab/raw data/").unwrap(),
+        )
+        .unwrap()
+        .listing;
+    let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["eu"]);
+    let queries: Vec<String> = catalog.requests().iter().map(|r| r.query.clone()).collect();
+    assert!(
+        queries.iter().any(|q| q.contains("parent=raw%20data")),
+        "{queries:?}"
+    );
+    assert!(queries.iter().all(|q| !q.contains('+')), "{queries:?}");
+}
+
+/// A catalog that answers with a redirect is not followed: the signature and the session token go
+/// to `uri` and nowhere else. Here the catalog redirects every request to another server, which
+/// hears nothing.
+#[test]
+fn a_redirect_is_not_followed_with_the_signature_or_the_session_token() {
+    let elsewhere = FakeCatalog::start();
+    let catalog = FakeCatalog::start();
+    catalog.redirect_to(&elsewhere.uri());
+    let mut extra = SIGNING.to_vec();
+    extra.extend([
+        ("client.access-key-id", AKID),
+        ("client.secret-access-key", SECRET),
+        ("client.session-token", "TOKENEXAMPLE"),
+    ]);
+    let Err(err) = catalogs(&catalog, &extra).list(
+        &RequestContext::detached(),
+        &CatalogRef::parse("catalog://lab/").unwrap(),
+    ) else {
+        panic!("a redirect answers nothing");
+    };
+    assert!(err.to_string().contains("307"), "{err}");
+    assert!(elsewhere.requests().is_empty(), "the redirect was followed");
+    let sent = catalog.requests();
+    assert_eq!(sent.len(), 1, "one request, not repeated");
+    assert_eq!(
+        sent[0]
+            .headers
+            .get("x-amz-security-token")
+            .map(String::as_str),
+        Some("TOKENEXAMPLE")
+    );
+}
+
+/// Credentials a call's provider hands over are checked before they go into headers: a session
+/// token with a line break is a local error naming the catalog, not a panic, and not repeated.
+#[test]
+fn a_providers_unsendable_session_token_is_an_error_not_a_panic() {
+    use lakeleto::objstore::{StoreCredentials, StoreOptions};
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    let provider = Arc::new(object_store::StaticCredentialProvider::new(
+        object_store::aws::AwsCredential {
+            key_id: "AKIDCALLER".to_string(),
+            secret_key: SECRET.to_string(),
+            token: Some("TOKEN\nEXAMPLE".to_string()),
+        },
+    ));
+    let ctx = RequestContext::detached()
+        .with_store_options(StoreOptions::empty().with_credentials(StoreCredentials::S3(provider)));
+    let Err(err) =
+        catalogs(&catalog, &SIGNING).list(&ctx, &CatalogRef::parse("catalog://lab/").unwrap())
+    else {
+        panic!("an unsendable token signs nothing");
+    };
+    let err = err.to_string();
+    assert!(
+        err.contains("catalog `lab`") && err.contains("cannot go in a request header"),
+        "{err}"
+    );
+    assert!(!err.contains("TOKEN"), "{err}");
+    assert!(catalog.requests().is_empty(), "nothing was sent");
+}
+
+/// A signature the catalog does not take is a `403` refusal, and the message keeps the secret to
+/// itself.
+#[test]
+fn a_wrong_secret_is_refused_and_not_repeated() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login(AKID, None));
+    let mut extra = SIGNING.to_vec();
+    extra.extend([
+        ("client.access-key-id", AKID),
+        ("client.secret-access-key", "not-the-secret"),
+    ]);
+    let Err(err) = catalogs(&catalog, &extra).list(
+        &RequestContext::detached(),
+        &CatalogRef::parse("catalog://lab/").unwrap(),
+    ) else {
+        panic!("a wrong secret lists nothing");
+    };
+    assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+    assert!(err.to_string().contains("403"), "{err}");
+    assert!(!err.to_string().contains("not-the-secret"), "{err}");
+}
+
+/// With no keys configured for the catalog, the call's own identity signs: here AWS keys the
+/// call carries, as a server attaches its caller's.
+#[test]
+fn without_catalog_keys_the_calls_identity_signs() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login("AKIDCALLER", None));
+    let catalogs = catalogs(&catalog, &SIGNING);
+    let ctx = RequestContext::detached().with_store_options(
+        lakeleto::objstore::StoreOptions::empty()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", SECRET),
+    );
+    let listing = catalogs
+        .list(&ctx, &CatalogRef::parse("catalog://lab/").unwrap())
+        .unwrap();
+    assert_eq!(listing.listing.entries.len(), 1);
+    assert!(catalog.requests().iter().all(|r| r
+        .headers
+        .get("authorization")
+        .is_some_and(|a| a.contains("Credential=AKIDCALLER/"))));
+}
+
+/// An identity that names no AWS credential of its own is refused before anything is sent, even
+/// where the catalog lets this machine sign: object_store would sign it as the host's role from
+/// instance metadata. So is an identity that only reads this machine's environment, where the
+/// catalog does not let this machine sign.
+#[test]
+fn an_identity_with_no_credential_of_its_own_is_refused_before_anything_is_sent() {
+    use lakeleto::objstore::StoreOptions;
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login("AKIDCALLER", None));
+    let mut machine = SIGNING.to_vec();
+    machine.push(("rest.signing-identity", "machine"));
+    let machine = catalogs(&catalog, &machine);
+    for (identity, says) in [
+        (StoreOptions::empty(), "names no AWS credential"),
+        (
+            StoreOptions::empty().with_config("aws_region", "us-east-1"),
+            "names no AWS credential",
+        ),
+        (
+            StoreOptions::empty().with_config("aws_role_arn", "arn:aws:iam::1:role/r"),
+            "web identity needs both",
+        ),
+        (
+            StoreOptions::empty().with_scope("tenant-a"),
+            "names no AWS credential",
+        ),
+    ] {
+        let ctx = RequestContext::detached().with_store_options(identity);
+        let Err(err) = machine.list(&ctx, &CatalogRef::parse("catalog://lab/").unwrap()) else {
+            panic!("an identity with nothing of its own signs nothing");
+        };
+        assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("Lakeleto did not sign") && err.contains(says),
+            "{err}"
+        );
+    }
+
+    let call = catalogs(&catalog, &SIGNING);
+    let ctx = RequestContext::detached().with_store_options(StoreOptions::from_env());
+    let Err(err) = call.list(&ctx, &CatalogRef::parse("catalog://lab/").unwrap()) else {
+        panic!("this machine's environment signs only where the catalog allows it");
+    };
+    assert!(
+        err.to_string().contains("reads this machine's environment"),
+        "{err}"
+    );
+    assert!(catalog.requests().is_empty(), "nothing was sent");
+}
+
+/// With no identity on the call, this machine signs only where the catalog says so: a catalog's
+/// own configuration, or its `GET /v1/config` answer, saying `rest.signing-identity = "machine"`
+/// does not count.
+#[test]
+fn with_no_identity_this_machine_signs_only_where_the_client_says_so() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login("AKIDCALLER", None));
+    catalog.set_default("rest.signing-identity", "machine");
+    let catalogs = catalogs(&catalog, &SIGNING);
+    let keys = RequestContext::detached().with_store_options(
+        lakeleto::objstore::StoreOptions::empty()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", SECRET),
+    );
+    // A call with keys fetches the configuration, whose defaults say `machine`.
+    catalogs
+        .list(&keys, &CatalogRef::parse("catalog://lab/").unwrap())
+        .unwrap();
+    let sent = catalog.requests().len();
+    let Err(err) = catalogs.list(
+        &RequestContext::detached(),
+        &CatalogRef::parse("catalog://lab/").unwrap(),
+    ) else {
+        panic!("a call with no identity is not signed as this machine");
+    };
+    assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+    let err = err.to_string();
+    assert!(
+        err.contains("carries no AWS identity") && err.contains("rest.signing-identity"),
+        "{err}"
+    );
+    assert_eq!(catalog.requests().len(), sent, "nothing more was sent");
+}
+
+/// Only this client's own configuration turns signing on: a catalog whose `GET /v1/config`
+/// says `rest.sigv4-enabled` gets no signature from a client that was not told to sign.
+#[test]
+fn the_catalogs_own_configuration_cannot_turn_signing_on() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_default("rest.sigv4-enabled", "true");
+    catalog.set_default("rest.signing-name", "s3tables");
+    catalog.set_default("rest.signing-region", "us-east-1");
+    let catalogs = catalogs(&catalog, &[]);
+    catalogs
+        .list(
+            &RequestContext::detached(),
+            &CatalogRef::parse("catalog://lab/").unwrap(),
+        )
+        .unwrap();
+    assert!(catalog
+        .requests()
+        .iter()
+        .all(|r| !r.headers.contains_key("authorization")));
+}
+
+/// Credentials the catalog vends are renewed as the call that loaded the table, not as this
+/// process: with no catalog keys, the renewal (here a `loadTable` again, the credentials having
+/// expired on arrival) is signed with the caller's AWS identity, like the load before it.
+#[test]
+fn vended_credentials_are_renewed_as_the_call_that_loaded_the_table() {
+    let s3 = FakeS3::start();
+    let catalog = FakeCatalog::start();
+    serve_orders(&s3, &catalog);
+    catalog.vend(vending(&s3, Some(-60_000)));
+    catalog.set_login(sigv4_login("AKIDCALLER", None));
+    let catalogs = catalogs(&catalog, &SIGNING);
+    let ctx = RequestContext::detached().with_store_options(
+        lakeleto::objstore::StoreOptions::empty()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", SECRET),
+    );
+    let rows = engine(&catalogs)
+        .preview(&ctx, &table("catalog://lab/db/orders"), 10)
+        .unwrap();
+    assert_eq!(ids(&rows.batches), (0..10).collect::<Vec<_>>());
+
+    let loads = catalog
+        .calls()
+        .iter()
+        .filter(|c| c.ends_with("/tables/orders"))
+        .count();
+    assert!(loads >= 2, "the expired credentials were renewed by a load");
+    assert!(catalog.requests().iter().all(|r| r
+        .headers
+        .get("authorization")
+        .is_some_and(|a| a.contains("Credential=AKIDCALLER/"))));
+}
+
+/// `lakeleto catalog ls catalog://lab/` against `catalog`, configured with variables alone and
+/// signing as this machine's `AWS_*` variables, set on the child process only; with
+/// `rest.signing-identity` set to `identity`, when given.
+fn cli_listing(catalog: &FakeCatalog, identity: Option<&str>) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lakeleto"));
+    // Only the fixture's catalog and AWS settings: none inherited from the shell running the tests.
+    for (key, _) in std::env::vars_os() {
+        if let Some(key) = key.to_str() {
+            if key.starts_with("LAKELETO_CATALOG__") || key.starts_with("AWS_") {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+        .args(["catalog", "ls", "catalog://lab/", "-o", "csv"])
+        .env("LAKELETO_HOME", home.path())
+        .env("LAKELETO_CATALOG__LAB__URI", catalog.uri())
+        .env("LAKELETO_CATALOG__LAB__WAREHOUSE", "analytics-wh")
+        .env("LAKELETO_CATALOG__LAB__REST__SIGV4_ENABLED", "true")
+        .env("LAKELETO_CATALOG__LAB__REST__SIGNING_REGION", "us-east-1")
+        .env("LAKELETO_CATALOG__LAB__REST__SIGNING_NAME", "s3tables")
+        .env(
+            "LAKELETO_CATALOG__LAB__REST__SIGV4_TRUSTED_ENDPOINT",
+            "true",
+        )
+        .env("AWS_ACCESS_KEY_ID", "AKIDPROCESS")
+        .env("AWS_SECRET_ACCESS_KEY", SECRET);
+    if let Some(identity) = identity {
+        command.env("LAKELETO_CATALOG__LAB__REST__SIGNING_IDENTITY", identity);
+    }
+    command.output().unwrap()
+}
+
+/// Without `rest.signing-identity = "machine"`, the CLI does not sign as this machine, even with
+/// `AWS_*` set: it says what to set, and sends nothing.
+#[test]
+fn the_cli_does_not_sign_as_this_machine_unless_the_catalog_says_so() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login("AKIDPROCESS", None));
+    let out = cli_listing(&catalog, None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("rest.signing-identity = \"machine\""),
+        "{stderr}"
+    );
+    assert!(catalog.requests().is_empty(), "nothing was sent");
+}
+
+/// With `rest.signing-identity = "machine"`, no catalog keys and no identity on the call, the CLI
+/// signs as this machine: here the `AWS_*` variables, set on the child process only.
+#[test]
+fn the_cli_signs_with_this_machines_aws_variables() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(sigv4_login("AKIDPROCESS", None));
+    let out = cli_listing(&catalog, Some("machine"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "name,kind,reference\nsales,namespace,catalog://lab/sales/\n"
+    );
+    assert!(catalog.requests().iter().all(|r| r
+        .headers
+        .get("authorization")
+        .is_some_and(|a| a.contains("Credential=AKIDPROCESS/"))));
+}

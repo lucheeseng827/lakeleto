@@ -43,6 +43,16 @@ pub enum Format {
     Iceberg,
     /// A Delta Lake table — a directory with a `_delta_log/` transaction log over Parquet data.
     Delta,
+    /// Weka's ARFF (`.arff`): a header declaring each column's type, then comma-separated rows.
+    Arff,
+    /// A plain-text table (`.data`, `.test`, `.txt`, `.dat`): delimited text whose separator,
+    /// header and preamble are sniffed — see [`crate::format::dialect`].
+    Text,
+    /// A spreadsheet (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`), read from its first sheet with
+    /// cells. Behind the `excel` feature; a build without it says so.
+    Excel,
+    /// An XML document (`.xml`), its rows an element that repeats — see [`crate::format::xml`].
+    Xml,
     /// A database table reached over a connection URI (`sqlite://` / `postgres://` / `mysql://`).
     /// The dialect + table live in the URI (parsed by the `database` engine), so this is just the
     /// "this source is a live DB, not a file" marker.
@@ -70,6 +80,10 @@ impl Format {
             Format::Arrow => "arrow",
             Format::Iceberg => "iceberg",
             Format::Delta => "delta",
+            Format::Arff => "arff",
+            Format::Text => "text",
+            Format::Excel => "excel",
+            Format::Xml => "xml",
             Format::Database => "database",
             Format::Unknown => "unknown",
         }
@@ -85,6 +99,12 @@ impl Format {
             "arrow" | "arrows" | "feather" | "ipc" => Some(Format::Arrow),
             "iceberg" => Some(Format::Iceberg),
             "delta" | "deltalake" => Some(Format::Delta),
+            "arff" => Some(Format::Arff),
+            "text" | "txt" | "data" | "dat" => Some(Format::Text),
+            "excel" | "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "spreadsheet" => {
+                Some(Format::Excel)
+            }
+            "xml" => Some(Format::Xml),
             "database" | "db" | "sqlite" | "postgres" | "postgresql" | "mysql" => {
                 Some(Format::Database)
             }
@@ -398,6 +418,12 @@ pub struct Source {
     /// with no struct columns — every CSV, every database table — reads the same either way.
     /// Lists and maps stay whole, because spreading those would mean one row becoming many.
     pub flatten: Option<Flatten>,
+    /// The table's path inside the archive at `path`, `/`-separated, for a table read from a ZIP
+    /// (`data.zip/iris.csv`; `outer.zip/inner.zip/t.csv` through an archive inside one). `path`
+    /// stays the archive file, so its size, modification time and confinement are the archive's;
+    /// [`Source::display`] and [`Source::uri`] name the member, so the source resolves again to
+    /// the same table. See [`crate::format::archive`].
+    pub member: Option<String>,
 }
 
 impl Source {
@@ -436,7 +462,14 @@ impl Source {
             codec: None,
             json_path: None,
             flatten: None,
+            member: None,
         }
+    }
+
+    /// This source, read from `member` of the archive at its path — see [`Source::member`].
+    pub fn with_member(mut self, member: Option<String>) -> Source {
+        self.member = member;
+        self
     }
 
     /// Refuse a source compressed with a codec this build does not decompress, naming the feature
@@ -506,7 +539,9 @@ impl Source {
     /// programming error and is refused with a message that says so.
     pub fn unresolved(path: impl AsRef<Path>, format: Option<&str>) -> Result<Source> {
         match format {
-            Some(f) => Source::resolve(path, Some(f)),
+            // Read as named, with no mart resolved: the name is the server's, and so are its
+            // marts.
+            Some(f) => PathCatalog::resolve_as(path.as_ref(), f),
             None => Ok(Source::with_format(path, Format::Unknown)),
         }
     }
@@ -549,7 +584,10 @@ impl Source {
     ///
     /// Never use this to *reach* the source. [`Source::uri`] is that.
     pub fn display(&self) -> String {
-        redact_uri_password(&self.path.to_string_lossy()).into_owned()
+        match &self.member {
+            Some(member) => format!("{}/{member}", self.path.display()),
+            None => redact_uri_password(&self.path.to_string_lossy()).into_owned(),
+        }
     }
 
     /// This source rendered for a **machine**: the string that opens a connection, or that a peer
@@ -560,7 +598,10 @@ impl Source {
     /// makes the pair reviewable — a new `uri()` in a `format!` bound for a response body is
     /// visibly the wrong one of the two.
     pub fn uri(&self) -> String {
-        self.path.to_string_lossy().into_owned()
+        match &self.member {
+            Some(member) => format!("{}/{member}", self.path.to_string_lossy()),
+            None => self.path.to_string_lossy().into_owned(),
+        }
     }
 
     /// True when nothing local resolved this source and its format is the peer's to determine
@@ -600,9 +641,31 @@ pub struct DirEntry {
     pub path: String,
     /// `"dir"` or `"file"`.
     pub kind: &'static str,
-    /// Detected format for files (parquet/csv/json/iceberg), `None` for plain dirs.
+    /// Detected format for files (parquet/csv/json/iceberg) and table directories (iceberg,
+    /// delta), `mart` for a mart's directory (read as no table: its versions are listed by
+    /// `GET /v1/mart`), `None` for plain dirs.
     pub format: Option<String>,
     pub size: Option<u64>,
+}
+
+/// Drops each `.txt` and `.dat` from a listing that holds another table. A dataset often ships its
+/// notes as `.txt`, and a `.dat` is often not text at all; in a folder holding nothing else, such
+/// a file is the table. Either opens by its path all the same.
+pub(crate) fn hide_notes(entries: &mut Vec<DirEntry>) {
+    fn weak(e: &DirEntry) -> bool {
+        if e.kind != "file" || e.format.as_deref() != Some(Format::Text.as_str()) {
+            return false;
+        }
+        let name = e.name.to_ascii_lowercase();
+        let name = [".gz", ".zst", ".bz2", ".xz"]
+            .iter()
+            .find_map(|codec| name.strip_suffix(codec))
+            .unwrap_or(&name);
+        name.ends_with(".txt") || name.ends_with(".dat")
+    }
+    if entries.iter().any(|e| e.format.is_some() && !weak(e)) {
+        entries.retain(|e| !weak(e));
+    }
 }
 
 /// A directory's browsable contents: subdirectories + readable data files (other files hidden).
@@ -657,12 +720,43 @@ pub fn size_on_disk(path: &Path) -> Option<u64> {
 /// `_` (`_SUCCESS`, `_common_metadata`, `.crc`, …) are skipped.
 pub fn list_parquet_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_parquet_files(dir, &mut out);
+    collect_parquet_files(dir, &mut out, None);
     out.sort();
     out
 }
 
-fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// [`list_parquet_files`], unless `dir` is or holds a mart ([`crate::mart`]): then the first
+/// mart's directory found, whose every version reading `dir` as one table would union. The same
+/// walk a directory read makes, so telling it costs a marker check per directory, not a walk.
+pub(crate) fn parquet_files_outside_marts(
+    dir: &Path,
+) -> std::result::Result<Vec<PathBuf>, PathBuf> {
+    let mut out = Vec::new();
+    let mut mart = None;
+    collect_parquet_files(dir, &mut out, Some(&mut mart));
+    match mart {
+        Some(mart) => Err(mart),
+        None => {
+            out.sort();
+            Ok(out)
+        }
+    }
+}
+
+fn collect_parquet_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    mut mart: Option<&mut Option<PathBuf>>,
+) {
+    if let Some(found) = mart.as_deref_mut() {
+        if found.is_some() {
+            return;
+        }
+        if crate::mart::Mart::at(dir).is_some() {
+            *found = Some(dir.to_path_buf());
+            return;
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -674,7 +768,7 @@ fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_parquet_files(&path, out);
+            collect_parquet_files(&path, out, mart.as_deref_mut());
         } else if path
             .extension()
             .and_then(|x| x.to_str())
@@ -1190,5 +1284,49 @@ mod tests {
         let src = Source::with_format(&file, Format::Parquet);
         assert_eq!(src.display(), src.uri());
         assert_eq!(src.display(), file.to_string_lossy());
+    }
+
+    /// A `.txt` or `.dat` is listed only where it is the folder's one kind of table: beside a CSV
+    /// it is the dataset's notes. `.data` and `.test` are always tables, and a codec suffix does
+    /// not hide what a name is.
+    #[test]
+    fn a_txt_is_listed_only_where_nothing_else_is_a_table() {
+        fn listed(files: &[(&str, Option<Format>)]) -> Vec<String> {
+            let mut entries: Vec<DirEntry> = files
+                .iter()
+                .map(|(name, format)| DirEntry {
+                    name: name.to_string(),
+                    path: name.to_string(),
+                    kind: if format.is_none() { "dir" } else { "file" },
+                    format: format.map(|f| f.as_str().to_string()),
+                    size: None,
+                })
+                .collect();
+            hide_notes(&mut entries);
+            entries.into_iter().map(|e| e.name).collect()
+        }
+        let text = Some(Format::Text);
+        assert_eq!(
+            listed(&[("seeds_dataset.txt", text), ("raw", None)]),
+            ["seeds_dataset.txt", "raw"]
+        );
+        assert_eq!(
+            listed(&[("a.dat", text), ("b.TXT.gz", text)]),
+            ["a.dat", "b.TXT.gz"]
+        );
+        assert_eq!(
+            listed(&[
+                ("README.txt", text),
+                ("notes.txt.gz", text),
+                ("old.dat", text),
+                ("adult.data", text),
+                ("adult.test", text),
+            ]),
+            ["adult.data", "adult.test"]
+        );
+        assert_eq!(
+            listed(&[("README.txt", text), ("wine.csv", Some(Format::Csv))]),
+            ["wine.csv"]
+        );
     }
 }

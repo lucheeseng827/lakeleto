@@ -97,6 +97,7 @@ impl FormatReader for Json {
         Ok(FileSchema {
             schema,
             records_path: shape.records_path().map(str::to_string),
+            read_as: None,
         })
     }
 

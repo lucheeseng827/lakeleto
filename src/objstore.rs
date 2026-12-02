@@ -163,6 +163,12 @@ pub struct StoreOptions {
     /// Identity of last resort for explicit-but-undeclared credential material. See
     /// [`StoreOptions::scope_id`].
     private_scope: Arc<str>,
+    /// The AWS signing credentials built from these options, by region ([`aws_signer`]). Built
+    /// once, so a provider that caches (web identity's STS answer, a container endpoint's) is
+    /// asked once rather than for every catalog request. Clones share it, being the same reader;
+    /// every builder method drops it, since it makes different options.
+    #[cfg(feature = "catalog")]
+    signers: Arc<std::sync::Mutex<Vec<(String, AwsSigner)>>>,
 }
 
 /// Prints config **keys** but never values: a config pair is how a static access key or an
@@ -198,12 +204,19 @@ impl StoreOptions {
             credentials: None,
             scope: None,
             private_scope: new_private_scope(),
+            #[cfg(feature = "catalog")]
+            signers: Default::default(),
         }
     }
 
     /// Read with *nothing* ambient: no environment, no config, no provider. The starting point
-    /// for a caller that intends to supply the whole configuration explicitly, and the only
-    /// starting point that cannot accidentally pick up the host's credentials.
+    /// for a caller that intends to supply the whole configuration explicitly.
+    ///
+    /// For S3 it cannot pick up the host's credentials by accident: a read under options built
+    /// from here names its own source, or asks to sign nothing (`aws_skip_signature`), or is
+    /// refused, rather than falling through to the host's role. GCS and Azure reads are not held
+    /// to that yet: object_store's builders for them fall back to the host's metadata service
+    /// when nothing is configured.
     pub fn empty() -> Self {
         Self {
             inherit_env: false,
@@ -211,6 +224,8 @@ impl StoreOptions {
             credentials: None,
             scope: None,
             private_scope: new_private_scope(),
+            #[cfg(feature = "catalog")]
+            signers: Default::default(),
         }
     }
 
@@ -279,14 +294,28 @@ impl StoreOptions {
     /// Fold the process environment into the configuration (or stop doing so).
     pub fn inherit_env(mut self, yes: bool) -> Self {
         self.inherit_env = yes;
+        self.changed()
+    }
+
+    /// What was built from the options before a builder method changed them is not theirs.
+    fn changed(mut self) -> Self {
+        self.forget_signers();
         self
     }
+
+    #[cfg(feature = "catalog")]
+    fn forget_signers(&mut self) {
+        self.signers = Default::default();
+    }
+
+    #[cfg(not(feature = "catalog"))]
+    fn forget_signers(&mut self) {}
 
     /// Add one configuration pair, in whatever spelling the backend accepts
     /// (`aws_region`, `google_service_account`, `azure_storage_account_name`, …).
     pub fn with_config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.push((key.into(), value.into()));
-        self
+        self.changed()
     }
 
     /// Add many configuration pairs at once.
@@ -298,14 +327,14 @@ impl StoreOptions {
     {
         self.config
             .extend(pairs.into_iter().map(|(k, v)| (k.into(), v.into())));
-        self
+        self.changed()
     }
 
     /// Sign every request with `credentials`, overriding any config pair (and the environment)
     /// that would otherwise have supplied an identity. See the type-level note.
     pub fn with_credentials(mut self, credentials: StoreCredentials) -> Self {
         self.credentials = Some(credentials);
-        self
+        self.changed()
     }
 
     /// Declare *who* these options read as.
@@ -316,7 +345,7 @@ impl StoreOptions {
     /// read is never handed to another.
     pub fn with_scope(mut self, scope: impl AsRef<str>) -> Self {
         self.scope = Some(Arc::from(scope.as_ref()));
-        self
+        self.changed()
     }
 
     /// The stable id of the credential *identity* these options read as.
@@ -395,12 +424,45 @@ fn store_for_with(uri: &str, opts: &StoreOptions) -> Result<(Arc<dyn ObjectStore
     let url = parse_uri(uri)?;
     match opts.credentials() {
         None => {
+            anonymous_or_named(uri, &url, opts)?;
             let (store, path) = object_store::parse_url_opts(&url, opts.config_pairs())
                 .map_err(|e| EngineError::Other(format!("object-store `{uri}`: {e}")))?;
             Ok((Arc::from(store), path))
         }
         Some(credentials) => build_with_credentials(uri, &url, opts, credentials),
     }
+}
+
+/// Refuse an S3 read whose options read no environment and name no credential source, unless they
+/// ask to sign nothing (`aws_skip_signature`, a public bucket). object_store's builder would
+/// otherwise take the host's role from instance metadata, and options that read no environment
+/// ([`StoreOptions::empty`]) are the ones that promise not to read as the host. Part of a source
+/// (half of web identity, a session token alone) is refused whether or not the environment is
+/// read, as [`aws_source`] says; options that read the environment and name nothing read as this
+/// machine, as they always have.
+fn anonymous_or_named(uri: &str, url: &Url, opts: &StoreOptions) -> Result<()> {
+    if !matches!(
+        ObjectStoreScheme::parse(url).map(|(scheme, _)| scheme),
+        Ok(ObjectStoreScheme::AmazonS3)
+    ) {
+        return Ok(());
+    }
+    let unsigned = opts.config.iter().any(|(key, value)| {
+        aws_key(key) == Some(AmazonS3ConfigKey::SkipSignature) && value.eq_ignore_ascii_case("true")
+    });
+    if unsigned {
+        return Ok(());
+    }
+    aws_source(&opts.config, opts.inherit_env)
+        .map(|_| ())
+        .map_err(|e| match e {
+            EngineError::Forbidden(why) => EngineError::Forbidden(format!(
+                "object-store `{uri}`: the read's identity {}; set `aws_skip_signature = true` to \
+                 read a public bucket unsigned",
+                why.strip_prefix("it ").unwrap_or(&why)
+            )),
+            other => other,
+        })
 }
 
 /// Build a store whose signing identity is the caller's provider.
@@ -477,6 +539,257 @@ fn build_with_credentials(
         }
     };
     Ok((store, path))
+}
+
+/// Whose AWS credentials a set of [`StoreOptions`] signs with: see [`aws_signer`].
+#[cfg(feature = "catalog")]
+#[derive(Clone)]
+pub(crate) enum AwsSigner {
+    /// A source the options name themselves: a provider, keys, web identity (its token file and
+    /// its role both), or a container credentials endpoint.
+    Own(AwsCredentialProvider),
+    /// No source of their own, but the options read this process's environment, so they sign as
+    /// this machine: its `AWS_*` variables, or the host's role (web identity, the ECS or EKS Pod
+    /// Identity endpoint, EC2 instance metadata). Whether this machine may sign is the caller's
+    /// to decide.
+    Machine(AwsCredentialProvider),
+}
+
+/// The AWS credentials `opts` sign with, for a request that is not a bucket's (an Iceberg REST
+/// catalog on AWS, which signs with SigV4), and whose they are. `region` is only for the
+/// credential sources that need one (web identity, which calls STS); the request's own signing
+/// region is the caller's to pass to the signer.
+///
+/// object_store's builder takes the first source it has: keys, then web identity (a token file
+/// and a role), then the ECS container endpoint, then EKS Pod Identity (an endpoint and a token
+/// file), and otherwise EC2 instance metadata, which is the host's own role. So options that name
+/// nothing would sign as the host, and do not get to by accident:
+///
+/// - **a provider for another cloud** is refused, never replaced by this machine's identity;
+/// - **options that name part of a source** are refused, whether or not they inherit the
+///   environment: half of web identity or of Pod Identity, a session token with no keys;
+/// - **options that name nothing of a source and inherit no environment** are refused:
+///   `empty()`, a region alone;
+/// - **options that name nothing of a source but inherit the environment** sign as this machine
+///   ([`AwsSigner::Machine`]);
+/// - **options that name a source** sign with it, and the environment's credential settings are
+///   left out, so this machine's `AWS_ACCESS_KEY_ID` cannot outrank the role they name.
+///
+/// Profiles in `~/.aws/config` are not read. The credentials are built once per options and
+/// region, and kept on the options (so options that read the environment keep what it said
+/// then, as this machine's cached ones do).
+#[cfg(feature = "catalog")]
+pub(crate) fn aws_signer(opts: &StoreOptions, region: &str) -> Result<AwsSigner> {
+    match opts.credentials() {
+        Some(StoreCredentials::S3(provider)) => return Ok(AwsSigner::Own(provider.clone())),
+        Some(other) => return Err(another_cloud(other)),
+        None => {}
+    }
+    let built = |signers: &[(String, AwsSigner)]| {
+        signers
+            .iter()
+            .find(|(r, _)| r == region)
+            .map(|(_, signer)| signer.clone())
+    };
+    let lock = || {
+        opts.signers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if let Some(signer) = built(&lock()) {
+        return Ok(signer);
+    }
+    let env = if opts.inherit_env {
+        utf8_env(std::env::vars_os())?
+    } else {
+        Vec::new()
+    };
+    let (whose, pairs) = aws_signing_pairs(&env, &opts.config, opts.inherit_env)?;
+    // A bucket name only because the builder requires one; nothing is sent to it.
+    let mut builder = AmazonS3Builder::new().with_bucket_name("lakeleto-signing");
+    for (key, value) in pairs {
+        if let Ok(key) = key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
+            builder = builder.with_config(key, value);
+        }
+    }
+    let store = builder
+        .with_region(region)
+        .build()
+        .map_err(|e| EngineError::Other(format!("AWS credentials: {e}")))?;
+    let provider = store.credentials().clone();
+    let signer = match whose {
+        Whose::Own => AwsSigner::Own(provider),
+        Whose::Machine => AwsSigner::Machine(provider),
+    };
+    let mut signers = lock();
+    // Two calls may have built at once: the first kept is the one every later call gets.
+    if let Some(kept) = built(&signers) {
+        return Ok(kept);
+    }
+    signers.push((region.to_string(), signer.clone()));
+    Ok(signer)
+}
+
+/// Whether `opts` would sign as this machine ([`AwsSigner::Machine`]), decided without building
+/// anything or reading the environment, so a caller that does not let this machine sign can say
+/// so before a broken `AWS_*` variable says something else. Refusals are [`aws_signer`]'s.
+#[cfg(feature = "catalog")]
+pub(crate) fn aws_signs_as_machine(opts: &StoreOptions) -> Result<bool> {
+    match opts.credentials() {
+        Some(StoreCredentials::S3(_)) => Ok(false),
+        Some(other) => Err(another_cloud(other)),
+        None => Ok(aws_source(&opts.config, opts.inherit_env)? == Whose::Machine),
+    }
+}
+
+#[cfg(feature = "catalog")]
+fn another_cloud(credentials: &StoreCredentials) -> EngineError {
+    EngineError::Forbidden(format!(
+        "the call's identity is a {} credential, which cannot sign an AWS request",
+        credentials.family()
+    ))
+}
+
+/// The process environment as text. A variable that is not UTF-8 is skipped, as nothing here
+/// reads it, unless it is an `AWS_*` one, which is an error rather than a silent gap in this
+/// machine's credentials. (`std::env::vars` would panic on either.)
+#[cfg(feature = "catalog")]
+fn utf8_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    for (key, value) in vars {
+        let Ok(key) = key.into_string() else { continue };
+        match value.into_string() {
+            Ok(value) => env.push((key, value)),
+            Err(_) if key.to_ascii_uppercase().starts_with("AWS_") => {
+                return Err(EngineError::Other(format!(
+                    "AWS credentials: the environment variable `{key}` is not UTF-8"
+                )))
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(env)
+}
+
+/// Whose credentials [`aws_source`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Own,
+    Machine,
+}
+
+/// The AWS settings that are, or are part of, a credential source.
+#[cfg(feature = "catalog")]
+fn is_aws_credential(key: AmazonS3ConfigKey) -> bool {
+    use AmazonS3ConfigKey as K;
+    matches!(
+        key,
+        K::AccessKeyId
+            | K::SecretAccessKey
+            | K::Token
+            | K::WebIdentityTokenFile
+            | K::RoleArn
+            | K::ContainerCredentialsRelativeUri
+            | K::ContainerCredentialsFullUri
+            | K::ContainerAuthorizationTokenFile
+    )
+}
+
+fn aws_key(key: &str) -> Option<AmazonS3ConfigKey> {
+    key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>().ok()
+}
+
+/// Whose credentials options with these `explicit` pairs sign with, apart from the process:
+///
+/// - **their own**, when the pairs name a complete source;
+/// - **this machine's**, when they name nothing of a source at all (a region, an endpoint) and
+///   inherit the environment;
+/// - **refused** otherwise: nothing named and no environment, or part of a source (half of web
+///   identity or of Pod Identity, a session token alone), inherited environment or not. The
+///   environment could complete part of a source as some other principal, and the builder would
+///   sign anything left incomplete as the host's role; the options asked for neither.
+///
+/// A value left empty names nothing.
+fn aws_source(explicit: &[(String, String)], inherit_env: bool) -> Result<Whose> {
+    use AmazonS3ConfigKey as K;
+    let named: Vec<AmazonS3ConfigKey> = explicit
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(key, _)| aws_key(key))
+        .collect();
+    let has = |key: AmazonS3ConfigKey| named.contains(&key);
+    // Every source the builder takes before instance metadata. Half a key pair is the builder's
+    // to refuse, by name.
+    let own = has(K::AccessKeyId)
+        || has(K::SecretAccessKey)
+        || (has(K::WebIdentityTokenFile) && has(K::RoleArn))
+        || has(K::ContainerCredentialsRelativeUri)
+        || (has(K::ContainerCredentialsFullUri) && has(K::ContainerAuthorizationTokenFile));
+    if own {
+        return Ok(Whose::Own);
+    }
+    let partial = if has(K::WebIdentityTokenFile) || has(K::RoleArn) {
+        Some(
+            "it sets one of `aws_web_identity_token_file` and `aws_role_arn`, and web identity \
+             needs both",
+        )
+    } else if has(K::ContainerCredentialsFullUri) || has(K::ContainerAuthorizationTokenFile) {
+        Some(
+            "it sets one of `aws_container_credentials_full_uri` and \
+             `aws_container_authorization_token_file`, and EKS Pod Identity needs both",
+        )
+    } else if has(K::Token) {
+        Some("it sets a session token with no access key and secret")
+    } else {
+        None
+    };
+    match partial {
+        Some(why) => Err(EngineError::Forbidden(format!(
+            "{why}. Part of a source is neither its own credential nor this machine's: the \
+             environment could complete it as another principal, or the host's role \
+             (instance metadata) would sign. Name the whole source"
+        ))),
+        // Nothing of a source named, and this machine's environment to read: this machine's.
+        None if inherit_env => Ok(Whose::Machine),
+        None => Err(EngineError::Forbidden(
+            "it names no AWS credential: no access key and secret, no web identity token file \
+             and role, and no container credentials endpoint. With nothing of its own it would \
+             sign as this host's role (instance metadata), so it is refused"
+                .to_string(),
+        )),
+    }
+}
+
+/// [`aws_signer`]'s decision, apart from the process: whose credentials the options sign with,
+/// and the pairs to build them from. `env` is the process environment when the options inherit
+/// it, `explicit` their own pairs.
+///
+/// The builder is handed what [`aws_source`] decided on: a credential setting left empty is
+/// dropped, as it names nothing (the builder would take an empty access key as a key, and look
+/// for its secret instead of the role beside it); and options that name a source of their own
+/// get none of the environment's credential settings, which could otherwise outrank it.
+#[cfg(feature = "catalog")]
+fn aws_signing_pairs(
+    env: &[(String, String)],
+    explicit: &[(String, String)],
+    inherit_env: bool,
+) -> Result<(Whose, Vec<(String, String)>)> {
+    let whose = aws_source(explicit, inherit_env)?;
+    let credential = |key: &str| aws_key(key).is_some_and(is_aws_credential);
+    let mut pairs: Vec<(String, String)> = env
+        .iter()
+        .filter(|(key, _)| whose == Whose::Machine || !credential(key))
+        .cloned()
+        .collect();
+    pairs.extend(
+        explicit
+            .iter()
+            .filter(|(key, value)| !(value.is_empty() && credential(key)))
+            .cloned(),
+    );
+    Ok((whose, pairs))
 }
 
 /// The [`ObjectStore`] serving `uri` under `opts` — the very store every read in this module goes
@@ -1116,6 +1429,7 @@ fn build_listing(dir: &str, base: &str, res: ListResult) -> DirListing {
             });
         }
     }
+    crate::source::hide_notes(&mut entries);
     entries.sort_by(|a, b| {
         (a.kind == "file").cmp(&(b.kind == "file")).then_with(|| {
             a.name
@@ -1151,6 +1465,284 @@ mod tests {
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use object_store::memory::InMemory;
+
+    /// AWS credentials to sign with come from the identity given: its provider, or a source it
+    /// names itself. An identity for another cloud is refused rather than replaced by this
+    /// machine's, and so is one that names nothing, which object_store would otherwise sign as
+    /// the host's role from instance metadata: `empty()`, a region alone, a session token alone,
+    /// half of web identity or of Pod Identity, a key left empty.
+    #[cfg(feature = "catalog")]
+    #[tokio::test]
+    async fn aws_signer_signs_as_the_identitys_own_or_refuses() {
+        let keys = StoreOptions::empty()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", "s3cr3t");
+        let Ok(AwsSigner::Own(provider)) = aws_signer(&keys, "us-east-1") else {
+            panic!("keys are the identity's own");
+        };
+        assert_eq!(
+            provider.get_credential().await.unwrap().key_id,
+            "AKIDCALLER"
+        );
+
+        let gcs = StoreOptions::empty().with_credentials(StoreCredentials::Gcs(Arc::new(
+            object_store::StaticCredentialProvider::new(object_store::gcp::GcpCredential {
+                bearer: "ya29.x".to_string(),
+            }),
+        )));
+        let Err(err) = aws_signer(&gcs, "us-east-1") else {
+            panic!("a GCS identity signs nothing for AWS");
+        };
+        assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+        assert!(err.to_string().contains("GCS"), "{err}");
+
+        for (options, says) in [
+            (StoreOptions::empty(), "names no AWS credential"),
+            (
+                StoreOptions::empty().with_config("aws_region", "us-east-1"),
+                "names no AWS credential",
+            ),
+            (
+                StoreOptions::empty().with_config("aws_access_key_id", ""),
+                "names no AWS credential",
+            ),
+            (
+                StoreOptions::empty().with_config("aws_session_token", "tok"),
+                "a session token with no access key and secret",
+            ),
+            (
+                StoreOptions::empty()
+                    .with_config("aws_web_identity_token_file", "/var/run/token")
+                    .with_config("aws_region", "us-east-1"),
+                "web identity needs both",
+            ),
+            (
+                StoreOptions::empty().with_config("aws_role_arn", "arn:aws:iam::1:role/r"),
+                "web identity needs both",
+            ),
+            (
+                StoreOptions::empty().with_config(
+                    "aws_container_credentials_full_uri",
+                    "http://169.254.170.23/v1",
+                ),
+                "EKS Pod Identity needs both",
+            ),
+        ] {
+            let Err(err) = aws_signer(&options, "us-east-1") else {
+                panic!("{options:?} names no credential and signs nothing");
+            };
+            assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+            let err = err.to_string();
+            assert!(err.contains(says), "{options:?}: {err}");
+            assert!(err.contains("host's role"), "{err}");
+        }
+    }
+
+    /// An identity's credentials are built once per region and kept: a provider that caches
+    /// (web identity's STS answer) is then asked once, not for every catalog request. A clone is
+    /// the same reader and shares them; options a builder method changed build their own.
+    #[cfg(feature = "catalog")]
+    #[tokio::test]
+    async fn an_identitys_signer_is_built_once_and_not_kept_past_a_change() {
+        let provider = |options: &StoreOptions, region: &str| match aws_signer(options, region) {
+            Ok(AwsSigner::Own(p) | AwsSigner::Machine(p)) => p,
+            Err(e) => panic!("{e}"),
+        };
+        let keys = StoreOptions::empty()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", "s3cr3t");
+        let first = provider(&keys, "us-east-1");
+        assert!(
+            Arc::ptr_eq(&first, &provider(&keys, "us-east-1")),
+            "built once"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &provider(&keys.clone(), "us-east-1")),
+            "a clone is the same reader"
+        );
+        assert!(
+            !Arc::ptr_eq(&first, &provider(&keys, "eu-west-1")),
+            "one for each region"
+        );
+        let changed = keys.clone().with_config("aws_access_key_id", "AKIDOTHER");
+        let credential = provider(&changed, "us-east-1")
+            .get_credential()
+            .await
+            .unwrap();
+        assert_eq!(
+            credential.key_id, "AKIDOTHER",
+            "changed options build their own"
+        );
+    }
+
+    /// An S3 read under options that read no environment and name no credential source is
+    /// refused before a store is built, rather than signed as the host's role from instance
+    /// metadata; one that says it signs nothing (`aws_skip_signature`, a public bucket), names its
+    /// own source, or reads the environment builds as before. Part of a source is refused either
+    /// way. GCS is not held to this, and is shown not to be.
+    #[test]
+    fn an_s3_read_under_options_that_name_nothing_is_refused_not_signed_as_the_host() {
+        let refused = |options: StoreOptions, says: &str| {
+            let Err(err) = store_for_url("s3://bucket/t.parquet", &options) else {
+                panic!("{options:?} reads nothing");
+            };
+            assert!(matches!(err, EngineError::Forbidden(_)), "{err}");
+            let err = err.to_string();
+            assert!(
+                err.contains(says) && err.contains("aws_skip_signature"),
+                "{err}"
+            );
+        };
+        refused(StoreOptions::empty(), "names no AWS credential");
+        refused(
+            StoreOptions::empty().with_config("aws_region", "us-east-1"),
+            "names no AWS credential",
+        );
+        refused(
+            StoreOptions::from_env().with_config("aws_role_arn", "arn:aws:iam::1:role/r"),
+            "web identity needs both",
+        );
+        for options in [
+            StoreOptions::empty().with_config("aws_skip_signature", "true"),
+            StoreOptions::empty()
+                .with_config("aws_access_key_id", "AKID")
+                .with_config("aws_secret_access_key", "s3cr3t"),
+            StoreOptions::from_env().with_config("aws_region", "us-east-1"),
+        ] {
+            assert!(
+                store_for_url("s3://bucket/t.parquet", &options).is_ok(),
+                "{options:?}"
+            );
+        }
+        assert!(store_for_url("gs://bucket/t.parquet", &StoreOptions::empty()).is_ok());
+    }
+
+    /// A credential setting left empty names nothing, for the decision and for the builder alike:
+    /// beside a complete web identity, an empty access key does not make the builder look for its
+    /// secret instead.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn an_empty_credential_setting_names_nothing_to_the_builder_either() {
+        let role = StoreOptions::empty()
+            .with_config("aws_access_key_id", "")
+            .with_config("aws_web_identity_token_file", "/var/run/tenant-token")
+            .with_config("aws_role_arn", "arn:aws:iam::111122223333:role/tenant");
+        let (whose, pairs) = aws_signing_pairs(&[], &role.config, false).unwrap();
+        assert_eq!(whose, Whose::Own);
+        assert!(
+            !pairs.iter().any(|(k, _)| k == "aws_access_key_id"),
+            "{pairs:?}"
+        );
+        assert!(matches!(
+            aws_signer(&role, "us-east-1"),
+            Ok(AwsSigner::Own(_))
+        ));
+    }
+
+    /// Whether options sign as this machine is known without building anything.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn whether_options_sign_as_this_machine_is_decided_before_anything_is_built() {
+        assert!(aws_signs_as_machine(&StoreOptions::from_env()).unwrap());
+        assert!(aws_signs_as_machine(
+            &StoreOptions::from_env().with_config("aws_region", "us-east-1")
+        )
+        .unwrap());
+        let keys = StoreOptions::from_env()
+            .with_config("aws_access_key_id", "AKIDCALLER")
+            .with_config("aws_secret_access_key", "s3cr3t");
+        assert!(!aws_signs_as_machine(&keys).unwrap());
+        assert!(matches!(
+            aws_signs_as_machine(&StoreOptions::empty()),
+            Err(EngineError::Forbidden(_))
+        ));
+    }
+
+    /// The environment is read as text without panicking: a variable that is not UTF-8 is skipped,
+    /// unless it is an `AWS_*` one, which is an error.
+    #[cfg(all(feature = "catalog", unix))]
+    #[test]
+    fn the_environment_is_read_without_panicking_on_bytes_that_are_not_text() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = || OsString::from_vec(vec![0xff, 0xfe]);
+        let env = utf8_env([
+            (OsString::from("AWS_REGION"), OsString::from("us-east-1")),
+            (OsString::from("LANG_ODD"), bytes()),
+            (bytes(), OsString::from("x")),
+        ])
+        .unwrap();
+        assert_eq!(env, [("AWS_REGION".to_string(), "us-east-1".to_string())]);
+        let Err(err) = utf8_env([(OsString::from("AWS_SECRET_ACCESS_KEY"), bytes())]) else {
+            panic!("an AWS_* variable that is not text is an error");
+        };
+        assert!(
+            err.to_string()
+                .contains("`AWS_SECRET_ACCESS_KEY` is not UTF-8"),
+            "{err}"
+        );
+    }
+
+    /// The decision apart from the process: options that name a source sign with it and none of
+    /// the environment's credential settings, so this machine's keys cannot outrank the role they
+    /// name; options that inherit the environment and name half a source are this machine's,
+    /// since the environment completes it.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn named_sources_shut_out_the_environments_credentials() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let machine = env(&[
+            ("AWS_ACCESS_KEY_ID", "AKIDHOST"),
+            ("AWS_SECRET_ACCESS_KEY", "host-secret"),
+            ("AWS_SESSION_TOKEN", "host-token"),
+            ("AWS_REGION", "eu-west-1"),
+            (
+                "TOKEN",
+                "a CI token, which object_store's parser reads as a session token",
+            ),
+            ("PATH", "/usr/bin"),
+        ]);
+        let role = env(&[
+            ("aws_web_identity_token_file", "/var/run/tenant-token"),
+            ("aws_role_arn", "arn:aws:iam::111122223333:role/tenant"),
+        ]);
+        let (whose, pairs) = aws_signing_pairs(&machine, &role, true).unwrap();
+        assert_eq!(whose, Whose::Own);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "AWS_REGION",
+                "PATH",
+                "aws_web_identity_token_file",
+                "aws_role_arn"
+            ],
+            "the region stays; the host's keys, token and the stray TOKEN do not"
+        );
+
+        // Part of a source is refused whether or not the environment would complete it: a
+        // tenant's role ARN with the host's projected token file names the token file too.
+        let half = env(&[("aws_role_arn", "arn:aws:iam::111122223333:role/tenant")]);
+        let host_token = env(&[("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/host-token")]);
+        for inherit in [true, false] {
+            let Err(err) = aws_signing_pairs(&host_token, &half, inherit) else {
+                panic!("half of web identity signs nothing, environment or not");
+            };
+            assert!(err.to_string().contains("web identity needs both"), "{err}");
+        }
+        // Nothing of a source named, and the environment read: this machine's.
+        let region = env(&[("aws_region", "us-east-1")]);
+        let (whose, _) = aws_signing_pairs(&machine, &region, true).unwrap();
+        assert_eq!(whose, Whose::Machine);
+
+        let (whose, pairs) = aws_signing_pairs(&machine, &[], true).unwrap();
+        assert_eq!((whose, pairs.len()), (Whose::Machine, machine.len()));
+    }
 
     /// A 5-row single-column (`id` = 0..5) Parquet file, in memory.
     fn parquet_bytes() -> Vec<u8> {

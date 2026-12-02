@@ -9,6 +9,7 @@
 //
 // connectLakeleto({base, token}) probes GET /v1/engines and returns whichever is live.
 // Point the UI at a real server by opening it with ?api=http://127.0.0.1:8080&token=<TOKEN>.
+import { roundBins } from "./chartmath";
 
 // Thrown by LakeletoHttpClient when the server actually answered (with a non-2xx
 // status) — as opposed to a network-level failure (no `status`), which is the
@@ -85,25 +86,72 @@ export interface DiffQuery {
 }
 /** A diff reads two tables whole for exact statistics, so it is given far longer than a read. */
 export const DIFF_TIMEOUT_MS = 10 * 60_000;
+/** What `POST /v1/tables` is asked: the new table's name, and SQL over `tables` (each read as
+ *  `GET /v1/rows` would read it: `flatten` and `json_path` as the tab reads its source). */
+export interface CreateTableReq { name: string; sql: string; tables: { name: string; path: string; flatten?: string; json_path?: string }[]; }
 /** A table just written by `POST /v1/tables` or by saving a run as a table. */
 export interface NewTable { name: string; path: string; rows: number; bytes: number; columns: string[]; }
+/** `format` is a file's format, a table directory's (`iceberg`, `delta`), or `mart` for a mart's
+ *  directory (protocol 1.6), which is read as no table: its versions are listed by `mart()`. */
 export interface Entry { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null; }
+/** A check a promoted version passed, as its promotion record keeps it. `gate` and `status` are
+ *  text: a later Lakeleto may add gates, and a client shows what it does not know as it is. */
+export interface MartCheck {
+  gate: string; status: string; reason: string; details?: string[];
+  /** Part of what the gate was asked went unchecked, accepted with `--allow-unenforced`. */
+  partial?: boolean;
+  /** The contract a `contract` gate held the version to. */
+  contract?: { id: string; version: string; model: string };
+}
+/** The record that promoted a version: against which (`baseline`, none for a mart's first), when,
+ *  by which Lakeleto, and the checks it passed. */
+export interface MartPromotion {
+  record: number; version: string; baseline: string | null; promoted_at_ms: number;
+  lakeleto_version: string; checks?: MartCheck[];
+}
+/** One of a mart's versions. `state` is `promoted`, `withdrawn` or `unpromoted` (it failed its
+ *  checks, or is still being checked; a refused refresh leaves no record saying why). */
+export interface MartVersion {
+  version: string; path: string; state: string; bytes?: number;
+  promotion?: MartPromotion; withdrawn_at_ms?: number;
+}
+/** `GET /v1/mart`'s answer: the newest of a mart's `total` versions, newest first, and what
+ *  `@latest` resolves to (`null` before the first promotion, or with every one withdrawn). */
+export interface MartListing { mart: string; latest: string | null; total: number; versions: MartVersion[]; }
 export interface Listing { dir: string; parent?: string | null; entries: Entry[]; }
 export interface SchemaResp { source: string; format: string; engine: string; row_count?: number | null; columns: Column[];
   /** Where in a JSON document the rows come from (`/data`): the member the reader detected, or the
    *  path it was given. Absent when the rows are the file as it is. */
-  records_path?: string | null; }
+  records_path?: string | null;
+  /** How the file was read, when Lakeleto chose: a sniffed text dialect (`;`-separated, with no
+   *  header), or the sheet a workbook was read from. Absent otherwise. */
+  read_as?: string | null; }
 export interface InfoResp { path: string; format: string; engine: string; size_bytes?: number | null; row_count?: number | null; columns: number; }
 export interface RowsResp {
   columns: Column[]; offset: number; num_rows: number; matched_rows: number;
   total_known: boolean; scanned_rows: number; bounded: boolean; rows: Row[];
 }
+/** One bin of a column's histogram: values from `lo` up to but not including `hi` (the last bin
+ *  includes its `hi`), printed as the column's `min` and `max` are. */
+export interface Bin { lo: string; hi: string; count: number; }
+/** One of a column's most frequent values and how many scanned rows hold it. */
+export interface ValueCount { value: string; count: number; }
 export interface ProfileColumn {
   name: string; data_type: string; null_count: number; null_fraction: number;
   distinct: number; distinct_capped: boolean; min: string | null; max: string | null; sample: string[];
+  /** How many non-null values the column's statistics are over: the denominator of a share of
+   *  it, since a filtered profile's `scanned_rows` counts rows before the filter (protocol 1.4). */
+  values?: number;
+  /** A numeric or temporal column's bins, in order (protocol 1.4; absent from an older server, from
+   *  footer statistics, and for a column with no value). */
+  histogram?: Bin[];
+  /** A text or boolean column's most frequent values, most frequent first (protocol 1.4). */
+  top_values?: ValueCount[];
 }
 export interface Profile { source?: string; engine: string; row_count?: number | null; scanned_rows: number; columns: ProfileColumn[]; }
 export interface QueryResp { columns: Column[]; num_rows: number; rows: Row[]; }
+/** A table `POST /v1/query` registers under `name`, read as a tab reads its source. */
+export interface QueryTable { name: string; path: string; format?: string | null; flatten?: string | null; json_path?: string | null; }
 
 // ---- workspace data plane (mirrors src/workspace.rs over /v1/workspaces/*) ----
 export interface WsMeta { id: string; name: string; created_at_ms: number; updated_at_ms: number; connection_count: number; query_count: number; }
@@ -112,7 +160,9 @@ export interface WsSavedQuery { id: string; name: string; sql: string; connectio
   /** The flattening its SQL was written against (`all`) — reopened with it, or its columns are missing. */
   flatten?: string | null;
   /** The JSON records path its SQL was written against (`/data`; `""` = the whole document). */
-  json_path?: string | null; }
+  json_path?: string | null;
+  /** How its result shows, and its chart (`SavedViz`); opaque to the server, kept verbatim. */
+  viz?: unknown; }
 export interface WsTab { id: string; kind: string; ref_id: string; view: unknown; }
 export interface WsVariable { key: string; value: string; }
 export interface Workspace {
@@ -154,7 +204,7 @@ export interface Backend {
   profile(path: string, scan?: number): Promise<Profile>;
   rows(o: { path: string; offset?: number; limit?: number; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): Promise<RowsResp>;
   stats(o: { path: string; filters?: Filters; flatten?: boolean; jsonPath?: string | null }): Promise<Profile>;
-  query(o: { sql: string; file?: string | null; tables?: string[] }): Promise<QueryResp>;
+  query(o: { sql: string; file?: string | null; tables?: QueryTable[]; limit?: number }): Promise<QueryResp>;
   exportUrl(o: { path: string; fmt?: string; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): string | null;
   /** Download an export with the bearer token in a header, never in the URL. Lakeleto Cloud
    *  honours no query-string token, so this is how the app exports from a plane. */
@@ -172,9 +222,15 @@ export interface Backend {
   wsImport(bundle: WorkspaceBundle): Promise<Workspace>;
   /** Save a cached, whole run as a NEW table under the server's `--write-dir`. Absent offline. */
   wsSaveRunAsTable?(id: string, runId: string, name: string): Promise<NewTable>;
+  /** `POST /v1/tables`: run SQL over the named tables and write the whole result as a new table.
+   *  Absent from sample mode, which writes nothing. */
+  createTable?(body: CreateTableReq): Promise<NewTable>;
   /** What changed between two tables (`GET /v1/diff`). Absent offline; a server lists the
    *  endpoint in `GET /v1/engines` when it answers it. `signal` aborts the request. */
   diff?(q: DiffQuery, signal?: AbortSignal): Promise<DiffReport>;
+  /** A mart's versions (`GET /v1/mart`, protocol 1.6). Absent offline; a server lists the endpoint
+   *  in `GET /v1/engines` when it answers it. */
+  mart?(path: string, limit?: number): Promise<MartListing>;
 }
 
 export interface Conn { mode: "live" | "sample"; base: string | null; caps: Engines; backend: Backend; }
@@ -300,6 +356,11 @@ export class LakeletoHttpClient implements Backend {
   // Omit `dir` entirely when empty so the server browses its default root — sending `?dir=`
   // (empty value) makes the server confine against an empty path and 403 under `--root`.
   list(dir: string) { return this.get<Listing>("/v1/list" + (dir ? "?dir=" + encodeURIComponent(dir) : "")); }
+  mart(path: string, limit?: number) {
+    const p = new URLSearchParams({ path });
+    if (limit != null) p.set("limit", String(limit));
+    return this.get<MartListing>("/v1/mart?" + p);
+  }
   schema(path: string, flatten = false, jsonPath: string | null = null) {
     const p = new URLSearchParams({ path });
     readAs(p, flatten, jsonPath);
@@ -325,8 +386,8 @@ export class LakeletoHttpClient implements Backend {
     readAs(p, flatten, jsonPath);
     return this.get<Profile>("/v1/stats?" + p);
   }
-  query({ sql, file = null, tables = [] }: Parameters<Backend["query"]>[0]) {
-    return this.post<QueryResp>("/v1/query", { sql, file, tables });
+  query({ sql, file = null, tables = [], limit }: Parameters<Backend["query"]>[0]) {
+    return this.post<QueryResp>("/v1/query", { sql, file, tables, ...(limit != null ? { limit } : {}) });
   }
   diff({ left, right, key = [], fast = false, scan, sample, flatten = false, jsonPath = null }: DiffQuery, signal?: AbortSignal) {
     const p = new URLSearchParams({ left, right });
@@ -380,6 +441,7 @@ export class LakeletoHttpClient implements Backend {
   wsSaveRunAsTable(id: string, runId: string, name: string) {
     return this.post<NewTable>("/v1/workspaces/" + encodeURIComponent(id) + "/runs/" + encodeURIComponent(runId) + "/table", { name });
   }
+  createTable(body: CreateTableReq) { return this.post<NewTable>("/v1/tables", body); }
 }
 
 // ======================================================================
@@ -509,9 +571,18 @@ function profileColumns(t: SampleTable, rows: Row[]): ProfileColumn[] {
     return {
       name, data_type, null_count: nulls, null_fraction: vals.length ? nulls / vals.length : 0,
       distinct: Math.min(distinct.size, CAP), distinct_capped: distinct.size > CAP,
-      min, max, sample: present.slice(0, 5).map(String),
+      min, max, sample: present.slice(0, 5).map(String), values: present.length,
+      ...(numeric ? { histogram: roundBins(present as number[]) } : present.length ? { top_values: sampleTop(present) } : {}),
     };
   });
+}
+
+/** Sample mode's top values: the ten most frequent, ties in value order, as the server counts. */
+function sampleTop(values: unknown[]): ValueCount[] {
+  const counts = new Map<string, number>();
+  values.forEach((v) => { const k = String(v); counts.set(k, (counts.get(k) || 0) + 1); });
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, 10).map(([value, count]) => ({ value, count }));
 }
 
 const delay = <T>(v: T, ms = 120): Promise<T> => new Promise((res) => setTimeout(() => res(v), ms));

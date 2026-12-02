@@ -22,7 +22,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 
 use lakeleto::api::router;
 use lakeleto::engine::remote::RemoteEngine;
-use lakeleto::engine::Engine;
+use lakeleto::engine::{Engine, ProfileOptions};
 use lakeleto::workspace::{LocalStore, WorkspaceStore};
 use lakeleto::RequestContext;
 use lakeleto::{EngineRegistry, LocalReaderEngine, NamedSource, Source};
@@ -429,6 +429,42 @@ async fn a_rejected_token_surfaces_the_servers_own_message_on_metadata_calls_too
     .unwrap();
 }
 
+/// A profile without distributions asks the peer for none, and has none; the default one keeps
+/// them, so a remote `diff` is spared the work and nothing else changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_without_distributions_reaches_the_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.parquet");
+    write_fixture(&path);
+    let addr = serve(None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let source = Source::resolve(&path, None).unwrap();
+        let ctx = RequestContext::detached();
+        let with = engine.profile(&ctx, &source, 100).unwrap();
+        assert!(with.columns.iter().any(|c| c.histogram.is_some()));
+        assert!(with.columns.iter().any(|c| c.top_values.is_some()));
+        let without = engine
+            .profile_with(&ctx, &source, 100, ProfileOptions::WITHOUT_DISTRIBUTIONS)
+            .unwrap();
+        assert!(without
+            .columns
+            .iter()
+            .all(|c| c.histogram.is_none() && c.top_values.is_none()));
+        for (a, b) in with.columns.iter().zip(&without.columns) {
+            assert_eq!(
+                (a.null_count, a.distinct, &a.min, &a.max),
+                (b.null_count, b.distinct, &b.min, &b.max),
+                "{}",
+                a.name
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
 // ---- the response byte cap ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -648,6 +684,7 @@ async fn engines_lists_a_live_server() {
             flatten: None,
             max_decompressed: lakeleto::source::DEFAULT_MAX_DECOMPRESSED,
             openlineage: None,
+            unpromoted: false,
             cmd: lakeleto::cli::Cmd::Engines,
         };
         assert_eq!(lakeleto::cli::run(cli).unwrap(), 0);

@@ -137,6 +137,62 @@ async fn profile_endpoint() {
         .find(|c| c["name"] == "score")
         .unwrap();
     assert_eq!(score["null_count"].as_u64().unwrap(), 2);
+
+    // Its distribution: the six scores binned, the cities counted (ties in value order).
+    let binned: u64 = score["histogram"]
+        .as_array()
+        .expect("a numeric column has bins")
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(binned, 6);
+    assert_eq!(
+        score["histogram"].as_array().unwrap().last().unwrap()["hi"],
+        score["max"]
+    );
+    assert!(score.get("top_values").is_none());
+    let city = json["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "city")
+        .unwrap();
+    assert_eq!(
+        city["top_values"][0],
+        serde_json::json!({ "value": "London", "count": 2 })
+    );
+    assert_eq!(
+        city["top_values"][1],
+        serde_json::json!({ "value": "New York", "count": 2 })
+    );
+    assert!(city.get("histogram").is_none());
+}
+
+#[tokio::test]
+async fn profile_endpoint_leaves_out_distributions_on_request() {
+    let (_, with) = get_json(&format!("/v1/profile?path={CSV}")).await;
+    let (status, without) = get_json(&format!("/v1/profile?path={CSV}&distributions=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    let columns = |p: &serde_json::Value| p["columns"].as_array().unwrap().clone();
+    assert_eq!(columns(&with).len(), columns(&without).len());
+    for (mut a, b) in columns(&with).into_iter().zip(columns(&without)) {
+        assert!(
+            b.get("histogram").is_none() && b.get("top_values").is_none(),
+            "{b}"
+        );
+        let fields = a.as_object_mut().unwrap();
+        fields.remove("histogram");
+        fields.remove("top_values");
+        assert_eq!(a, b);
+    }
+    let (status, _) = get_json(&format!("/v1/profile?path={CSV}&distributions=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, json) = get_json(&format!("/v1/profile?path={CSV}&distributions=maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        json["error"].as_str().unwrap().contains("true or false"),
+        "{json}"
+    );
 }
 
 #[tokio::test]
@@ -310,6 +366,31 @@ async fn stats_endpoint_over_filtered_view() {
         2,
         "London appears twice"
     );
+    // The Profile tab reads this endpoint: the distributions are the filtered view's.
+    let column = |name: &str| {
+        json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        column("city")["top_values"],
+        serde_json::json!([{ "value": "London", "count": 2 }])
+    );
+    let binned: u64 = column("score")["histogram"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(binned, 2);
+    // A share of the column is over the filtered rows' values, which `values` counts; the
+    // profile's `scanned_rows` counts the rows read before the filter.
+    assert_eq!(column("score")["values"], 2);
+    assert_eq!(column("city")["values"], 2);
 }
 
 #[tokio::test]
@@ -1141,6 +1222,59 @@ async fn runs_record_the_records_path_they_read_at() {
     assert!(saved[2].get("json_path").is_none(), "{reread}");
 }
 
+/// A saved query's `viz` (protocol 1.4) is the web app's: the server keeps it verbatim through a
+/// save and a fetch, whatever its shape, and a query saved without one comes back without the key.
+#[tokio::test]
+async fn workspace_keeps_a_saved_querys_viz_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let (st, ws) = send(
+        app_store(store.clone()),
+        "POST",
+        "/v1/workspaces",
+        Some(serde_json::json!({ "name": "charts" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let id = ws["id"].as_str().unwrap().to_string();
+
+    // A shape the server has never heard of, nested, with a key it does not know: kept as is.
+    let viz = serde_json::json!({
+        "view": "chart",
+        "chart": { "kind": "bar", "x": "city", "y": "revenue" },
+        "later": { "palette": ["a", "b"], "stacked": true, "n": 2.5 }
+    });
+    let mut doc = ws.clone();
+    doc["saved_queries"] = serde_json::json!([
+        { "id": "q1", "name": "revenue by city", "sql": "SELECT city, sum(amount) AS revenue FROM t GROUP BY city", "viz": viz },
+        { "id": "q2", "name": "plain", "sql": "SELECT * FROM t" }
+    ]);
+    let (st, saved) = send(
+        app_store(store.clone()),
+        "PUT",
+        &format!("/v1/workspaces/{id}"),
+        Some(doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save: {saved}");
+
+    let (st, got) = send(
+        app_store(store.clone()),
+        "GET",
+        &format!("/v1/workspaces/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let queries = got["saved_queries"].as_array().unwrap();
+    assert_eq!(queries[0]["viz"], viz, "kept verbatim");
+    assert!(
+        queries[1].as_object().unwrap().get("viz").is_none(),
+        "a query without a chart has no viz key: {}",
+        queries[1]
+    );
+}
+
 #[tokio::test]
 async fn workspace_export_import_round_trip() {
     let dir = tempfile::tempdir().unwrap();
@@ -1830,6 +1964,47 @@ fn write_nested_parquet(path: &std::path::Path) {
     w.close().unwrap();
 }
 
+/// The SQL tab's **Save as table…**: its SQL over its source read as the tab reads it — here
+/// flattened, so the SQL names a struct's field — written whole as a new table.
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn post_tables_reads_a_table_as_the_sql_tab_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("users.parquet");
+    write_nested_parquet(&path);
+    let out = tempfile::tempdir().unwrap();
+    let (_s, store) = temp_store();
+    let (st, t) = send(
+        app_writes(None, out.path(), store),
+        "POST",
+        "/v1/tables",
+        Some(serde_json::json!({
+            "name": "results/names",
+            "sql": r#"SELECT id, "user.name" AS name FROM t ORDER BY id"#,
+            "tables": [{ "name": "t", "path": path, "flatten": "all" }],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    assert_eq!(t["rows"], 3);
+    assert_eq!(t["columns"], serde_json::json!(["id", "name"]));
+    // Without the flattening the field is not a column, and nothing is written.
+    let (_s, store) = temp_store();
+    let (st, err) = send(
+        app_writes(None, out.path(), store),
+        "POST",
+        "/v1/tables",
+        Some(serde_json::json!({
+            "name": "results/unflattened",
+            "sql": r#"SELECT id, "user.name" AS name FROM t ORDER BY id"#,
+            "tables": [{ "name": "t", "path": path }],
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::CREATED, "{err}");
+    assert!(!out.path().join("results/unflattened.parquet").exists());
+}
+
 /// A flattened grid over Parquet in a `sql` build sorts and filters through DataFusion — over the
 /// whole file — and must show the rows the local engine would; a query names the fields too.
 #[tokio::test]
@@ -1988,7 +2163,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.3");
+    assert_eq!(engines["protocol"], "1.8");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);
@@ -2737,6 +2912,137 @@ async fn a_streamed_response_reports_the_cap_in_place_of_capped() {
     assert_eq!(rb.num_rows(), 100);
 }
 
+/// `POST /v1/query` for `sql` over `csv`, streamed or not.
+#[cfg(feature = "sql")]
+fn query_request(csv: &str, sql: &str, stream: bool) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/query")
+        .header("content-type", "application/json")
+        .header("accept", ARROW_MIME)
+        .body(Body::from(
+            serde_json::json!({ "sql": sql, "file": csv, "limit": 30_000, "stream": stream })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+/// A stream counts among the queries that may run at once only while it opens. Four clients that
+/// open a stream bigger than the server buffers and never read it leave the next query answered at
+/// once; before, they held every place, and it waited its ten seconds for a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_nobody_reads_do_not_hold_the_query_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    let mut unread = Vec::new();
+    for _ in 0..4 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        unread.push(resp);
+    }
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.clone()
+            .oneshot(query_request(&csv, "SELECT count(*) AS n FROM t", false)),
+    )
+    .await
+    .expect("answered without waiting for a place")
+    .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    drop(unread);
+}
+
+/// A stream read to its end gives its delivery place back: more streams than the limit, one after
+/// another on one server, all answer, whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_read_to_the_end_free_their_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    for i in 0..20 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "stream {i}");
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let rb = lakeleto::render::from_arrow_ipc(&bytes).expect("a complete IPC stream");
+        assert_eq!(rb.num_rows(), 30_000, "stream {i}");
+    }
+}
+
+/// Streams being delivered are bounded on their own: past sixteen, one more is refused at once
+/// with 503 and `Retry-After`, taking no query's place, and a place frees when a client goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sql")]
+async fn streams_past_the_delivery_limit_are_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = big_csv(dir.path());
+    let app = app_sql();
+    let mut unread = Vec::new();
+    for _ in 0..16 {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id, name FROM t", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        unread.push(resp);
+    }
+    let started = std::time::Instant::now();
+    let refused = app
+        .clone()
+        .oneshot(query_request(&csv, "SELECT id FROM t", true))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "refused at once"
+    );
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().contains_key("retry-after"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(refused.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("streamed answers"),
+        "{body}"
+    );
+    // The refusal took no place: an ordinary query answers.
+    let answered = app
+        .clone()
+        .oneshot(query_request(&csv, "SELECT count(*) AS n FROM t", false))
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    // A client that goes frees its stream's place.
+    drop(unread.pop());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let resp = app
+            .clone()
+            .oneshot(query_request(&csv, "SELECT id FROM t", true))
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::OK {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a stream's place was not freed when its client went"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(unread);
+}
+
 /// Streaming is refused over JSON rather than silently buffered. The JSON body carries aggregate
 /// counts that do not exist until the last row is read, so honouring the flag there would mean
 /// returning a different document — a wire change wearing a flag's clothing.
@@ -2982,6 +3288,53 @@ async fn headers_of(app: axum::Router, uri: &str) -> (StatusCode, axum::http::He
         .await
         .unwrap();
     (resp.status(), resp.headers().clone())
+}
+
+/// A `UNION ALL` with a literal row: the literal widens `id` (`Int64`) to `Float64`, and its side
+/// cannot be null where the file's can. The table is written with the result's columns, as the
+/// plan computed them, and every row is in it.
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn post_tables_writes_a_union_all_with_a_literal_row() {
+    let out = tempfile::tempdir().unwrap();
+    let (_s, store) = temp_store();
+    let (st, t) = send(
+        app_writes(None, out.path(), store),
+        "POST",
+        "/v1/tables",
+        Some(serde_json::json!({
+            "name": "ids_and_one_more",
+            "file": CSV,
+            "sql": "SELECT id, name FROM t UNION ALL SELECT 2.5, 'Zed'",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    assert_eq!(t["rows"], 9);
+    assert_eq!(t["columns"], serde_json::json!(["id", "name"]));
+
+    let file = std::fs::File::open(t["path"].as_str().unwrap()).unwrap();
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut ids = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        assert_eq!(
+            batch.schema().field(0).data_type(),
+            &arrow_schema::DataType::Float64
+        );
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        ids.extend(col.iter().flatten());
+    }
+    ids.sort_by(f64::total_cmp);
+    assert_eq!(ids.len(), 9);
+    assert!(ids.contains(&2.5), "{ids:?}");
 }
 
 #[tokio::test]
@@ -3301,6 +3654,59 @@ async fn diff_endpoint_answers_what_lakeleto_diff_reports() {
     );
 }
 
+/// `distributions=true` adds each shared column's shift, as `lakeleto diff --distributions` does,
+/// against `shift_threshold`; without it the report has none.
+#[tokio::test]
+async fn diff_endpoint_compares_distributions_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("old.csv");
+    let right = dir.path().join("new.csv");
+    let rows = |shift: usize| -> String {
+        let mut csv = String::from("n,ch\n");
+        for i in 0..200 {
+            let ch = if i % 10 < 2 + shift { "phone" } else { "web" };
+            csv.push_str(&format!("{},{ch}\n", i + shift * 50));
+        }
+        csv
+    };
+    std::fs::write(&left, rows(0)).unwrap();
+    std::fs::write(&right, rows(2)).unwrap();
+    let (l, r) = (
+        enc(&left.display().to_string()),
+        enc(&right.display().to_string()),
+    );
+
+    let (_, plain) = get_json(&format!("/v1/diff?left={l}&right={r}")).await;
+    assert!(plain.get("distributions").is_none(), "{plain}");
+
+    let (status, report) = get_json(&format!(
+        "/v1/diff?left={l}&right={r}&distributions=true&shift_threshold=0.3"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let d = &report["distributions"];
+    assert_eq!(d["threshold"], 0.3);
+    let column = |name: &str| {
+        d["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    // n moved up by 100 over a span of 300: half its values passed every one of the left's.
+    assert_eq!(column("n")["shift"], 0.5);
+    assert_eq!(column("n")["changed"], true);
+    // phone 20% → 40%: a fifth of the values, under 0.3.
+    assert_eq!(column("ch")["shift"], 0.2);
+    assert_eq!(column("ch")["changed"], false);
+    assert!(report["found"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("distribution")));
+}
+
 /// What the command line refuses as a usage error, the endpoint refuses as a bad request, saying
 /// why, before reading anything; a key with no SQL engine names the feature.
 #[tokio::test]
@@ -3316,6 +3722,22 @@ async fn diff_endpoint_refuses_what_the_command_refuses() {
         (format!("left={a}&right={a}&sample=3"), "give a key"),
         (format!("left={a}&right={a}&scan=0"), "one row or more"),
         (format!("left={a}&right={a}&scan=many"), "count of rows"),
+        (
+            format!("left={a}&right={a}&fast=true&distributions=true"),
+            "`fast` reads none",
+        ),
+        (
+            format!("left={a}&right={a}&shift_threshold=0.2"),
+            "give both",
+        ),
+        (
+            format!("left={a}&right={a}&distributions=true&shift_threshold=2"),
+            "at most 1",
+        ),
+        (
+            format!("left={a}&right={a}&distributions=maybe"),
+            "true or false",
+        ),
     ] {
         let (status, body) = get_json(&format!("/v1/diff?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
@@ -3328,6 +3750,194 @@ async fn diff_endpoint_refuses_what_the_command_refuses() {
     let (status, body) = get_json(&format!("/v1/diff?left={a}&right={a}&key=id")).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert!(body["error"].as_str().unwrap().contains("sql"), "{body}");
+}
+
+// ---- GET /v1/drift --------------------------------------------------------------------------
+
+/// A one-column Parquet file of `t` at `path`, its directories made.
+fn write_typed_parquet(path: &std::path::Path, t: arrow_schema::DataType) {
+    use arrow_array::{new_null_array, RecordBatch};
+    use arrow_schema::{Field, Schema};
+    let schema = Arc::new(Schema::new(vec![Field::new("amount", t.clone(), true)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![new_null_array(&t, 2)]).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// `/v1/drift` answers with the report `lakeleto drift -o json` prints for the same directory,
+/// field for field, names the file, the column, both types and the partition, and the server lists
+/// it among its endpoints.
+#[tokio::test]
+async fn drift_endpoint_answers_what_lakeleto_drift_reports() {
+    use arrow_schema::DataType;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("events");
+    for day in ["01", "02", "03"] {
+        write_typed_parquet(
+            &data.join(format!("day={day}/p.parquet")),
+            DataType::Float64,
+        );
+    }
+    write_typed_parquet(&data.join("day=04/p.parquet"), DataType::Int32);
+
+    let (status, report) = get_json(&format!(
+        "/v1/drift?path={}",
+        enc(&data.display().to_string())
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let direct = lakeleto::drift::drift(
+        &RequestContext::detached(),
+        &lakeleto::Source::resolve(&data, None).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report, serde_json::to_value(&direct).unwrap());
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["scanned_rows"], 0);
+    let conflict = &report["conflicts"][0];
+    assert_eq!(conflict["column"], "amount");
+    assert_eq!(conflict["types"][0]["data_type"], "Float64");
+    assert_eq!(conflict["types"][1]["data_type"], "Int32");
+    assert_eq!(conflict["types"][1]["first_file"], "day=04/p.parquet");
+    let odd = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "day=04/p.parquet")
+        .unwrap();
+    assert_eq!(odd["partitions"][0]["value"], "04");
+
+    // `ref` names the file the others are compared with, by its path below the directory.
+    let (status, named) = get_json(&format!(
+        "/v1/drift?path={}&ref={}",
+        enc(&data.display().to_string()),
+        enc("day=04/p.parquet")
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{named}");
+    assert_eq!(named["reference"]["chosen"], "named");
+    assert_eq!(named["reference"]["file"], "day=04/p.parquet");
+
+    let (_, engines) = get_json("/v1/engines").await;
+    assert!(
+        engines["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().starts_with("GET /v1/drift")),
+        "{engines}"
+    );
+}
+
+/// What `/v1/drift` refuses: no `path`; a single file; an object-store prefix; a `ref` that is not
+/// one of the directory's files, a path outside it among them, which is matched by name and never
+/// opened.
+#[tokio::test]
+async fn drift_endpoint_refuses_what_it_cannot_read() {
+    use arrow_schema::DataType;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("t");
+    write_typed_parquet(&data.join("a.parquet"), DataType::Int64);
+    let outside = tempfile::tempdir().unwrap();
+    let stray = outside.path().join("x.parquet");
+    write_typed_parquet(&stray, DataType::Int64);
+    let d = enc(&data.display().to_string());
+
+    for (query, says) in [
+        (String::new(), "needs `path`"),
+        (
+            format!(
+                "path={}",
+                enc(&data.join("a.parquet").display().to_string())
+            ),
+            "is one file",
+        ),
+        (
+            format!("path={d}&ref={}", enc(&stray.display().to_string())),
+            "not one of the dataset's files",
+        ),
+        (
+            format!("path={d}&ref=../t/a.parquet"),
+            "not one of the dataset's files",
+        ),
+    ] {
+        let (status, body) = get_json(&format!("/v1/drift?{query}")).await;
+        assert!(status.is_client_error(), "{query}: {status} {body}");
+        assert!(
+            body["error"].as_str().unwrap_or_default().contains(says),
+            "{query}: {body}"
+        );
+    }
+    let (status, body) = get_json("/v1/drift?path=s3%3A%2F%2Fbucket%2Fevents%2F").await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not yet of an object store's"),
+        "{body}"
+    );
+}
+
+/// Under `--root`, a directory outside it is refused as any read is, and so is a directory inside
+/// it whose files lead out of it: each of its files is confined, a symlinked one included.
+#[cfg(unix)]
+#[tokio::test]
+async fn drift_endpoint_is_confined_to_the_root() {
+    use arrow_schema::DataType;
+    let root = tempfile::tempdir().unwrap();
+    let inside = root.path().join("in");
+    write_typed_parquet(&inside.join("a.parquet"), DataType::Int64);
+    let other = tempfile::tempdir().unwrap();
+    let out = other.path().join("out");
+    write_typed_parquet(&out.join("b.parquet"), DataType::Int64);
+
+    let app = || app_root(root.path().to_path_buf());
+    let (status, body) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&inside.display().to_string())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&out.display().to_string())),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a directory outside the root"
+    );
+
+    std::os::unix::fs::symlink(out.join("b.parquet"), inside.join("leak.parquet")).unwrap();
+    let (status, _) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&inside.display().to_string())),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a file of it leading out of the root"
+    );
+
+    // An object-store prefix under --root is refused as every reference is there: the root is
+    // local paths only, and the refusal is the same whatever is named.
+    let (status, body) = get_json_on(app(), "/v1/drift?path=s3%3A%2F%2Fbucket%2Fevents%2F").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside the server root"),
+        "{body}"
+    );
 }
 
 /// A copy of the Delta table delta-rs wrote (versions 2 and 3, from a checkpoint), at `to`.
@@ -3498,4 +4108,553 @@ fn diff_endpoint_refuses_a_remote_engine() {
         body["error"].as_str().unwrap().contains("lakeleto diff"),
         "{body}"
     );
+}
+
+// ---- a saved query's export: `GET /v1/workspaces/{id}/queries/{query_id}/export` ------------
+
+/// A server with the SQL engine over `store`, confined to `root` when given.
+#[cfg(feature = "sql")]
+fn app_sql_store(root: Option<&std::path::Path>, store: Arc<dyn WorkspaceStore>) -> axum::Router {
+    let read: Arc<dyn Engine> = Arc::new(LocalReaderEngine::default());
+    let sql: Arc<dyn Engine> = Arc::new(lakeleto::engine::sql::DataFusionEngine::new());
+    router(
+        EngineRegistry::new(read).with_sql(sql),
+        10_000,
+        None,
+        root.map(|r| std::fs::canonicalize(r).unwrap()),
+        true,
+        store,
+    )
+}
+
+/// `GET` `uri` against `app`: the status, the headers and the body's bytes.
+#[cfg(any(feature = "sql", feature = "sqlite"))]
+async fn get_bytes(app: axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+/// A workspace in `store` with `connections`, `saved_queries` and `variables` as given; its id.
+#[cfg(any(feature = "sql", feature = "sqlite"))]
+async fn workspace_with(
+    store: &Arc<dyn WorkspaceStore>,
+    connections: serde_json::Value,
+    saved_queries: serde_json::Value,
+    variables: serde_json::Value,
+) -> String {
+    let (st, ws) = send(
+        app_store(store.clone()),
+        "POST",
+        "/v1/workspaces",
+        Some(serde_json::json!({ "name": "dash" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let id = ws["id"].as_str().unwrap().to_string();
+    let mut doc = ws.clone();
+    doc["connections"] = connections;
+    doc["saved_queries"] = saved_queries;
+    doc["variables"] = variables;
+    let (st, saved) = send(
+        app_store(store.clone()),
+        "PUT",
+        &format!("/v1/workspaces/{id}"),
+        Some(doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save: {saved}");
+    id
+}
+
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_exports_its_result_run_now() {
+    let (_dir, store) = temp_store();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "people", "path": CSV }]),
+        serde_json::json!([{ "id": "q1", "name": "people by city / 2026", "connection_id": "c1",
+            "sql": "SELECT city, count(*) AS n FROM t GROUP BY city ORDER BY city" }]),
+        serde_json::json!([]),
+    )
+    .await;
+    let uri = format!("/v1/workspaces/{id}/queries/q1/export?fmt=csv");
+    let (st, headers, body) = get_bytes(app_sql_store(None, store.clone()), &uri).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(header(&headers, "content-type"), "text/csv");
+    assert_eq!(header(&headers, "cache-control"), "no-store");
+    assert_eq!(
+        header(&headers, "content-disposition"),
+        "attachment; filename=\"people-by-city-2026.csv\""
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "city,n");
+    assert!(lines.contains(&"London,2"), "{text}");
+
+    // Live: the URL answers with the query as it is saved now, not as it was.
+    let (_, mut ws) = send(
+        app_store(store.clone()),
+        "GET",
+        &format!("/v1/workspaces/{id}"),
+        None,
+    )
+    .await;
+    ws["saved_queries"][0]["sql"] = serde_json::json!("SELECT count(*) AS people FROM t");
+    let (st, _) = send(
+        app_store(store.clone()),
+        "PUT",
+        &format!("/v1/workspaces/{id}"),
+        Some(ws),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = get_bytes(app_sql_store(None, store.clone()), &uri).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&body), "people\n8\n");
+
+    // Parquet, for a dashboard that wants the types.
+    let (st, headers, body) = get_bytes(
+        app_sql_store(None, store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q1/export?fmt=parquet"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        header(&headers, "content-type"),
+        "application/vnd.apache.parquet"
+    );
+    assert_eq!(&body[..4], b"PAR1");
+}
+
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_export_puts_in_the_workspace_variables_or_names_the_missing() {
+    let (_dir, store) = temp_store();
+    let dir = std::path::Path::new(CSV)
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "people", "path": "{{ data }}/people.csv" }]),
+        serde_json::json!([
+            { "id": "q1", "name": "in a city", "connection_id": "c1",
+              "sql": "SELECT name FROM t WHERE city = '{{city}}' ORDER BY name" },
+            { "id": "q2", "name": "unset", "connection_id": "c1",
+              "sql": "SELECT name FROM t WHERE city = '{{town}}' AND score > {{min}}" }
+        ]),
+        serde_json::json!([{ "key": "data", "value": dir }, { "key": "city", "value": "London" }]),
+    )
+    .await;
+    let (st, _, body) = get_bytes(
+        app_sql_store(None, store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q1/export"),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(text.lines().next(), Some("name"));
+    assert_eq!(text.lines().count(), 3, "two Londoners: {text}");
+
+    let (st, _, body) = get_bytes(
+        app_sql_store(None, store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q2/export"),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{text}");
+    assert!(
+        text.contains("`{{town}}`, `{{min}}`"),
+        "names every unset key: {text}"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_export_refuses_what_it_cannot_run_as_saved() {
+    let (_dir, store) = temp_store();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "people", "path": CSV }]),
+        serde_json::json!([
+            { "id": "q1", "name": "ok", "connection_id": "c1", "sql": "SELECT * FROM t" },
+            { "id": "q2", "name": "no source", "sql": "SELECT * FROM t" },
+            { "id": "q3", "name": "gone", "connection_id": "c9", "sql": "SELECT * FROM t" },
+            { "id": "q4", "name": "writes", "connection_id": "c1",
+              "sql": "COPY (SELECT * FROM t) TO '/tmp/lakeleto-export-test.csv'" },
+            { "id": "q5", "name": "empty", "connection_id": "c1", "sql": "  " }
+        ]),
+        serde_json::json!([]),
+    )
+    .await;
+    let get = |uri: String| {
+        let store = store.clone();
+        async move {
+            let (st, _, body) = get_bytes(app_sql_store(None, store), &uri).await;
+            (st, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    let q = |rest: &str| format!("/v1/workspaces/{id}/queries/{rest}");
+
+    let (st, why) = get(q("q2/export")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{why}");
+    assert!(why.contains("names no connection"), "{why}");
+    let (st, why) = get(q("q3/export")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{why}");
+    assert!(why.contains("no longer has"), "{why}");
+    let (st, why) = get(q("q4/export")).await;
+    assert!(!st.is_success(), "the read-only guard holds: {st} {why}");
+    assert!(!std::path::Path::new("/tmp/lakeleto-export-test.csv").exists());
+    let (st, why) = get(q("q5/export")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{why}");
+    let (st, why) = get(q("nope/export")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{why}");
+    let (st, why) = get("/v1/workspaces/nope/queries/q1/export".to_string()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{why}");
+    // The query decides what is read: no path, sort, filter or columns from the URL.
+    for extra in [
+        "path=/etc/passwd",
+        "filter=city:eq:London",
+        "sort=name",
+        "cols=name",
+    ] {
+        let (st, why) = get(q(&format!("q1/export?{extra}"))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{extra}: {why}");
+    }
+    let (st, why) = get(q("q1/export?fmt=xlsx")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{why}");
+    // A workspace id that is not one is refused before any path is built from it.
+    let (st, why) = get("/v1/workspaces/..%2F..%2Fetc/queries/q1/export".to_string()).await;
+    assert!(!st.is_success(), "{st} {why}");
+}
+
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_export_is_confined_to_the_root() {
+    let (_dir, store) = temp_store();
+    let root = tempfile::tempdir().unwrap();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "people", "path": CSV }]),
+        serde_json::json!([{ "id": "q1", "name": "outside", "connection_id": "c1",
+            "sql": "SELECT * FROM t" }]),
+        serde_json::json!([]),
+    )
+    .await;
+    let (st, _, body) = get_bytes(
+        app_sql_store(Some(root.path()), store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q1/export"),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_export_reads_its_source_as_the_query_does() {
+    // A nested JSON source the query reads flattened, at a records path.
+    let (_dir, store) = temp_store();
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("users.json");
+    std::fs::write(
+        &file,
+        r#"{"data": [{"id": 1, "user": {"name": "Ada"}}, {"id": 2, "user": {"name": "Grace"}}]}"#,
+    )
+    .unwrap();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "users", "path": file.display().to_string() }]),
+        serde_json::json!([{ "id": "q1", "name": "names", "connection_id": "c1",
+            "flatten": "all", "json_path": "/data",
+            "sql": "SELECT \"user.name\" AS name FROM t ORDER BY id" }]),
+        serde_json::json!([]),
+    )
+    .await;
+    let (st, _, body) = get_bytes(
+        app_sql_store(None, store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q1/export"),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(text, "name\nAda\nGrace\n");
+}
+
+#[tokio::test]
+async fn engines_lists_a_saved_query_export_only_where_sql_runs() {
+    let (_, without) = get_json("/v1/engines").await;
+    let listed = |v: &serde_json::Value| {
+        v["endpoints"].as_array().unwrap().iter().any(|e| {
+            e.as_str()
+                .unwrap()
+                .starts_with("GET /v1/workspaces/{id}/queries/{query_id}/export")
+        })
+    };
+    assert!(!listed(&without), "no SQL engine, so not offered");
+    #[cfg(feature = "sql")]
+    {
+        let (st, with) = get_json_from(app_sql(), "/v1/engines").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(listed(&with));
+    }
+}
+
+/// On a server with a database engine and no SQL over files, a saved query on a database exports
+/// (its SQL names the database's own tables), one on a file is refused as `POST /v1/query` would
+/// refuse it, and a result past the export's row cap is refused, not cut.
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn a_saved_query_on_a_database_exports_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("empty.db");
+    std::fs::File::create(&db).unwrap();
+    let (_store_dir, store) = temp_store();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([
+            { "id": "db", "label": "db", "path": format!("sqlite://{}", db.display()) },
+            { "id": "file", "label": "people", "path": CSV }
+        ]),
+        serde_json::json!([
+            { "id": "q1", "name": "three", "connection_id": "db",
+              "sql": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT i FROM n" },
+            { "id": "q2", "name": "file", "connection_id": "file", "sql": "SELECT * FROM t" },
+            { "id": "q3", "name": "too many", "connection_id": "db",
+              "sql": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000005) SELECT i FROM n" }
+        ]),
+        serde_json::json!([]),
+    )
+    .await;
+    let app = || {
+        let read: Arc<dyn Engine> = Arc::new(LocalReaderEngine::default());
+        let dbe: Arc<dyn Engine> = Arc::new(lakeleto::engine::database::DatabaseEngine::new());
+        router(
+            EngineRegistry::new(read).with_database(dbe),
+            10_000,
+            None,
+            None,
+            true,
+            store.clone(),
+        )
+    };
+    let (st, _, body) = get_bytes(app(), &format!("/v1/workspaces/{id}/queries/q1/export")).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(String::from_utf8_lossy(&body), "i\n1\n2\n3\n");
+
+    let (st, _, body) = get_bytes(app(), &format!("/v1/workspaces/{id}/queries/q2/export")).await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_IMPLEMENTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let (st, _, body) = get_bytes(app(), &format!("/v1/workspaces/{id}/queries/q3/export")).await;
+    let why = String::from_utf8_lossy(&body);
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(why.contains("more than 1000000 rows"), "{why}");
+}
+
+/// `HEAD` of a saved query's export answers from the workspace alone: a dashboard asks it before
+/// each refresh, and running the query for a body nobody reads would run it twice per refresh.
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn a_saved_query_export_head_does_not_run_the_query() {
+    let (_dir, store) = temp_store();
+    let id = workspace_with(
+        &store,
+        serde_json::json!([{ "id": "c1", "label": "people", "path": CSV }]),
+        // SQL that fails when run: a HEAD that ran it would not answer 200.
+        serde_json::json!([{ "id": "q1", "name": "broken", "connection_id": "c1",
+            "sql": "SELECT no_such_column FROM t" }]),
+        serde_json::json!([]),
+    )
+    .await;
+    let head = |uri: String| {
+        let app = app_sql_store(None, store.clone());
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("HEAD")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, headers, body.len())
+        }
+    };
+    let (st, headers, len) =
+        head(format!("/v1/workspaces/{id}/queries/q1/export?fmt=parquet")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(len, 0);
+    assert_eq!(
+        header(&headers, "content-type"),
+        "application/vnd.apache.parquet"
+    );
+    assert!(headers.get("etag").is_none() && headers.get("last-modified").is_none());
+    let (st, _, _) = head(format!("/v1/workspaces/{id}/queries/q9/export")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = head(format!("/v1/workspaces/{id}/queries/q1/export?path=x")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // What a GET refuses without running anything, a HEAD refuses too: no 200 for an export the
+    // GET would answer with a 400.
+    let (_, mut ws) = send(
+        app_store(store.clone()),
+        "GET",
+        &format!("/v1/workspaces/{id}"),
+        None,
+    )
+    .await;
+    ws["saved_queries"].as_array_mut().unwrap().extend([
+        serde_json::json!({ "id": "q2", "name": "no source", "sql": "SELECT 1" }),
+        serde_json::json!({ "id": "q3", "name": "unset", "connection_id": "c1",
+                "sql": "SELECT * FROM t WHERE city = '{{city}}'" }),
+    ]);
+    let (st, _) = send(
+        app_store(store.clone()),
+        "PUT",
+        &format!("/v1/workspaces/{id}"),
+        Some(ws),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for q in ["q2", "q3"] {
+        let (st, _, _) = head(format!("/v1/workspaces/{id}/queries/{q}/export")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "HEAD of {q}");
+    }
+    // And a GET of it does run it, and says why it failed.
+    let (st, _, body) = get_bytes(
+        app_sql_store(None, store.clone()),
+        &format!("/v1/workspaces/{id}/queries/q1/export"),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// Through a remote engine a saved query's export is refused before anything is read: the peer
+/// caps rows without saying so, and a dashboard showing the first rows would not say so either.
+#[cfg(feature = "remote")]
+#[test]
+fn a_saved_query_export_refuses_a_remote_engine() {
+    let (_dir, store) = temp_store();
+    let mut ws = store.create("remote").unwrap();
+    ws.connections.push(
+        serde_json::from_value(serde_json::json!({ "id": "c1", "label": "people", "path": CSV }))
+            .unwrap(),
+    );
+    ws.saved_queries.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "q1", "name": "everyone", "connection_id": "c1", "sql": "SELECT * FROM t"
+        }))
+        .unwrap(),
+    );
+    let id = ws.id.clone();
+    store.save(&id, &ws).unwrap();
+    // Nothing listens on port 9: a request reaching it would fail, not be refused. The engine
+    // wraps a blocking HTTP client, which must not be dropped inside the runtime.
+    let remote: Arc<dyn Engine> = Arc::new(lakeleto::engine::remote::RemoteEngine::new(
+        "http://127.0.0.1:9",
+        None,
+    ));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (status, body) = runtime.block_on(async {
+        let app = router(
+            EngineRegistry::new(remote.clone())
+                .with_sql(remote.clone())
+                .with_database(remote.clone()),
+            10_000,
+            None,
+            None,
+            true,
+            store.clone(),
+        );
+        get_json_on(app, &format!("/v1/workspaces/{id}/queries/q1/export")).await
+    });
+    drop(runtime);
+    drop(remote);
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("export a saved query"),
+        "{body}"
+    );
+}
+
+/// A table inside a ZIP under `--root` reads, and lists, by the path through the archive: the
+/// archive is what is confined. One outside the root is refused like any other file there.
+#[cfg(feature = "zip")]
+#[tokio::test]
+async fn a_table_in_an_archive_is_confined_by_the_archive() {
+    use std::io::Write;
+    let write_zip = |path: &std::path::Path| {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file("data/t.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"a,b\n1,2\n").unwrap();
+        zip.finish().unwrap();
+    };
+    let root = tempfile::tempdir().unwrap();
+    let inside = std::fs::canonicalize(root.path()).unwrap().join("d.zip");
+    write_zip(&inside);
+    let other = tempfile::tempdir().unwrap();
+    let outside = other.path().join("d.zip");
+    write_zip(&outside);
+
+    let (status, body) = get_json_on(
+        app_root(root.path().to_path_buf()),
+        &format!("/v1/schema?path={}/data/t.csv", inside.display()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["format"], "csv");
+    assert_eq!(body["columns"].as_array().unwrap().len(), 2);
+
+    let (status, body) = get_json_on(
+        app_root(root.path().to_path_buf()),
+        &format!("/v1/list?dir={}", inside.display()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"][0]["name"], "data");
+
+    for path in [
+        format!("{}/data/t.csv", outside.display()),
+        outside.display().to_string(),
+    ] {
+        let (status, _) = get_json_on(
+            app_root(root.path().to_path_buf()),
+            &format!("/v1/schema?path={path}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
 }
