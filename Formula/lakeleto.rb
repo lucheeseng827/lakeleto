@@ -2,28 +2,28 @@
 class Lakeleto < Formula
   desc "Instant local lakehouse-table explorer (Parquet/CSV/Iceberg) in a single binary"
   homepage "https://github.com/lucheeseng827/lakeleto"
-  version "0.5.0"
+  version "0.5.1"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
       url "https://github.com/lucheeseng827/lakeleto/releases/download/v#{version}/lakeleto-aarch64-apple-darwin.tar.gz"
-      sha256 "327717b3b53eccd222722afb2ab8784ef23e9cfbc737259a0722f6b4dcdbb25d"
+      sha256 "d30e4a71082a5b80eddeef22842afcabea85c3fefbf11600aa1261b76ba79bbe"
     end
     on_intel do
       url "https://github.com/lucheeseng827/lakeleto/releases/download/v#{version}/lakeleto-x86_64-apple-darwin.tar.gz"
-      sha256 "101a143c0d4dccc8df2bbdd9e612b9d99550c55def919165a91ff383edaa3b8e"
+      sha256 "93ccd5aea9849c4d1e924e61c7266b42552624171f4c784fb015c38bf150141d"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/lucheeseng827/lakeleto/releases/download/v#{version}/lakeleto-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "a66b21efce29d98ee15cea714253bba739cebda8a121ead8cb898c5356f05bed"
+      sha256 "01a70a20aff1c8377580555d0c0b593e64d15d55cc8827967e232df14b88ab32"
     end
     on_intel do
       url "https://github.com/lucheeseng827/lakeleto/releases/download/v#{version}/lakeleto-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "3922d7ae080ca3ae6e86ae14481ccedaff3f3cc1ce94eda528f5c31e6eb07885"
+      sha256 "1a4bb59b1ba2b1115c0cc08f6f7fadf5d0b3d24767307bf9d9b354f44aea9e28"
     end
   end
 
