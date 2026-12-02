@@ -112,17 +112,41 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
 /// in a member's place since is not followed out of the root. No check without a root.
 ///
 /// - The path is resolved, links and all, and must lie under `root`: the uniform refusal if not.
-/// - The resolved path is what is opened, so a member swapped for a link after it resolved is not
-///   followed.
-/// - On Linux, the opened file's own path (`/proc/self/fd`) is checked under `root` too, so a
-///   directory on the way swapped for a link in that instant is caught. Where that path cannot be
-///   read (no `/proc`), and on other systems, the check before the open is the one made.
+///   The resolved path is what is opened, so a link put in a member's place since is not followed.
+/// - On Linux 5.6 and later the kernel resolves it again, beneath `root` (`openat2`), refusing a
+///   link anywhere on the way ([`beneath`]): a member, or a directory on the way, swapped for a
+///   link since it resolved is refused uniformly, and nothing outside the root is opened or has its
+///   type told. What it locates is confirmed under `root` by its own path before its type is looked
+///   at, so a file found through the root itself swapped for a link is refused the same way.
+/// - Where `openat2` is not offered (an older kernel, or a sandbox that refuses it), and on macOS,
+///   the resolved path is opened without following a link in its last place (`O_NOFOLLOW`): a
+///   member swapped for a link since is refused uniformly. A directory on the way swapped for a
+///   link in that instant is still followed, so what it leads to outside the root has its type
+///   checked, and a regular file there is opened. On Windows the resolved path is opened as it is.
+/// - On Linux, the opened file's own path (`/proc/self/fd`) is checked under `root` too, so a file
+///   opened outside it by that path is refused, unread. Where that path cannot be read back, the
+///   file is refused, naming `/proc/self/fd`: the check fails closed. Elsewhere a file reached
+///   through a directory swapped in that instant is read.
 /// - A member that is not there (gone since its directory was listed) is that `io` error, which a
 ///   caller may report as it reports any unreadable file. A link that resolves to nothing is
 ///   refused uniformly: where it points is not told.
+///
+/// With a root or without, a member must be a regular file: a pipe, a device or a socket named
+/// `*.parquet` is an `io` error. That is checked before the file is opened, so none is opened, as
+/// opening a device can have effects (a tape rewinds, a watchdog starts). With `openat2` it is
+/// checked on the file the kernel located, once that is confirmed under the root, and that file is
+/// the one then opened. Otherwise it is checked on the path and again on what was opened, for one
+/// swapped in between, and that open does not wait (`O_NONBLOCK`) or take a terminal as this
+/// process's own (`O_NOCTTY`). Under a root the type is
+/// checked after the root is, so what lies outside it is not told, but for the directory swapped
+/// in that instant where `openat2` is not offered.
 pub fn open(root: Option<&Path>, path: &Path) -> Result<std::fs::File> {
     let Some(root) = root else {
-        return Ok(std::fs::File::open(path)?);
+        // A link is followed, as the reader asks.
+        regular_before(path, std::fs::metadata(path))?;
+        let file = open_without_waiting(path, false)?;
+        regular(&file, path)?;
+        return Ok(file);
     };
     let real = match std::fs::canonicalize(path) {
         Ok(real) => real,
@@ -133,27 +157,304 @@ pub fn open(root: Option<&Path>, path: &Path) -> Result<std::fs::File> {
     if !real.starts_with(root) {
         return Err(out_of_root());
     }
-    let file = std::fs::File::open(&real)?;
+    open_resolved(root, &real, path)
+}
+
+/// Open `real`, the canonical path of `path`, found under `root`. On Linux the kernel resolves it
+/// beneath the root ([`beneath`]), so nothing swapped in on the way since it resolved is followed
+/// out. Where it cannot, the type is checked on the path, then the file opened without following
+/// a link in its last place: a directory on the way swapped for a link between the two can lead
+/// that open out of the root, where the check after it refuses what was opened.
+fn open_resolved(root: &Path, real: &Path, path: &Path) -> Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    if let Some(opened) = beneath(root, real, path) {
+        return opened;
+    }
+    by_path(root, real, path)
+}
+
+/// Open `real` (canonical, under `root`) by its path, where the kernel cannot resolve it beneath
+/// the root: its type checked first without following a link in its last place, then opened that
+/// way, then on Linux confirmed under the root by its own path, then its type checked again.
+fn by_path(root: &Path, real: &Path, path: &Path) -> Result<std::fs::File> {
+    regular_before(path, std::fs::symlink_metadata(real))?;
+    let file = open_without_waiting(real, true)?;
     opened_within(root, &file)?;
+    regular(&file, path)?;
     Ok(file)
+}
+
+/// Open `real` (canonical, under `root`) for reading by having the kernel resolve it beneath the
+/// root (`openat2`, Linux 5.6), refusing a link anywhere on the way (`RESOLVE_NO_SYMLINKS`) and
+/// any step out of it (`RESOLVE_BENEATH`): the path is canonical, so a link on it is one swapped in
+/// since it resolved, and is refused uniformly. It is first only located (`O_PATH`), which opens
+/// nothing (no device's open runs) and reads nothing. Its own path is read back from
+/// `/proc/self/fd` and checked under the root first ([`within`]: where it cannot be read back, the
+/// file is refused), so a file found beneath the root's path swapped for a link since it was
+/// canonicalized (which takes write access above the root) is refused uniformly, whatever it is.
+/// Its type is then checked on what was located: what is not a regular file is refused, unopened.
+/// It is then opened for reading through that same `/proc/self/fd` entry, so the same
+/// file is opened, not whatever has its name by then; that open's own error (a file this process
+/// may not read: `EACCES`, which locating it did not need) is its `io` error, as an open by path
+/// gives it.
+///
+/// `None` where the kernel, or a sandbox in front of it, does not offer `openat2` (`ENOSYS`, or
+/// `EPERM` from a seccomp filter): the caller checks and opens by path instead. The root is held
+/// for the call (`O_PATH | O_DIRECTORY`) first, and a root that cannot be held is this file's own
+/// `io` error ([`beneath_dir`]), not a reason to open it by path.
+#[cfg(target_os = "linux")]
+fn beneath(root: &Path, real: &Path, path: &Path) -> Option<Result<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root);
+    beneath_dir(dir, root, real, path)
+}
+
+/// [`beneath`] with the root held, or the error holding it, which is the file's own `io` error
+/// whatever it is: only `openat2`'s own error can say that the call is not offered
+/// ([`beneath_failed`]).
+#[cfg(target_os = "linux")]
+fn beneath_dir(
+    dir: std::io::Result<std::fs::File>,
+    root: &Path,
+    real: &Path,
+    path: &Path,
+) -> Option<Result<std::fs::File>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = match dir {
+        Ok(dir) => dir,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let located = (|| {
+        let rel = real.strip_prefix(root).unwrap_or(real);
+        let rel = if rel.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            rel
+        };
+        let rel = std::ffi::CString::new(rel.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: `open_how` is plain integers; all-zero is a valid value, set field by field.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: `dir` is open, `rel` is NUL-terminated, and `how` is an `open_how` of the size
+        // passed; all outlive the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                rel.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the call returned a new descriptor, owned from here on.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    })();
+    let located = match located {
+        Ok(located) => located,
+        Err(e) => return beneath_failed(e).map(Err),
+    };
+    Some((|| {
+        let located = std::fs::File::from(located);
+        // Under the root before its type is looked at: the root was held by its path, so one
+        // swapped for a link since leads this lookup outside it, and what is there is not told.
+        let own = format!("/proc/self/fd/{}", located.as_raw_fd());
+        within(root, std::fs::read_link(&own))?;
+        if !located.metadata()?.is_file() {
+            return Err(not_regular(path));
+        }
+        Ok(std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&own)?)
+    })())
+}
+
+/// What a failed `openat2` in [`beneath`] means: `None` where it is not offered, so the caller
+/// opens by path; the uniform refusal for a link on the way (`ELOOP`), a step out of the root
+/// (`EXDEV`) or a `..` on the way raced by a rename or mount (`EAGAIN`, which the path given, the
+/// canonical path's part under the root, has no `..` to cause: a folder renamed while it is read
+/// does not bring it); anything else (a file gone since it was listed: `ENOENT`) is its own `io`
+/// error.
+#[cfg(target_os = "linux")]
+fn beneath_failed(e: std::io::Error) -> Option<EngineError> {
+    match e.raw_os_error() {
+        Some(libc::ENOSYS | libc::EPERM) => None,
+        Some(libc::ELOOP | libc::EXDEV | libc::EAGAIN) => Some(out_of_root()),
+        _ => Some(e.into()),
+    }
+}
+
+/// Open `path` for reading without waiting on it, so a pipe in a file's place returns at once
+/// rather than holding its reader until something writes to it. With `no_link`, a link in its last
+/// place is not followed but refused uniformly, as one swapped in after the path was resolved.
+///
+/// `O_NONBLOCK` stays set on the file. It changes nothing for a regular file, whose reads never
+/// wait, and [`regular`] refuses anything else. `O_NOCTTY`: a terminal swapped in after the check
+/// before the open does not become this process's controlling terminal.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path, no_link: bool) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if no_link { libc::O_NOFOLLOW } else { 0 };
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| open_failed(e, no_link))
+}
+
+/// What a failed open means. Not following a link (`no_link`), a link in the last place fails the
+/// open with `ELOOP` on Linux and macOS and with `EMLINK` on FreeBSD: either is the uniform
+/// refusal. Anything else is the open's own error.
+#[cfg(unix)]
+fn open_failed(e: std::io::Error, no_link: bool) -> EngineError {
+    match e.raw_os_error() {
+        Some(libc::ELOOP | libc::EMLINK) if no_link => out_of_root(),
+        _ => e.into(),
+    }
+}
+
+/// Elsewhere a file is opened as it always was.
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path, _no_link: bool) -> Result<std::fs::File> {
+    Ok(std::fs::File::open(path)?)
+}
+
+/// Refuse, before it is opened, what `path` was found to be (`found`) if it is not a regular file.
+/// Found without following a link in its last place (under a root), a link is one swapped in since
+/// the path resolved: refused uniformly, as the open would refuse it.
+fn regular_before(path: &Path, found: std::io::Result<std::fs::Metadata>) -> Result<()> {
+    let found = found?;
+    if found.file_type().is_symlink() {
+        Err(out_of_root())
+    } else if found.is_file() {
+        Ok(())
+    } else {
+        Err(not_regular(path))
+    }
+}
+
+/// Refuse what an open reached that is not a regular file: a pipe, a device or a socket. Its
+/// reads would wait or have effects, and none of them holds a table.
+fn regular(file: &std::fs::File, path: &Path) -> Result<()> {
+    if file.metadata()?.is_file() {
+        Ok(())
+    } else {
+        Err(not_regular(path))
+    }
+}
+
+/// The refusal of a file that is not a regular file, naming it.
+fn not_regular(path: &Path) -> EngineError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file", path.display()),
+    )
+    .into()
+}
+
+/// The refusal of a file whose own path could not be read back under a root: whether it lies
+/// under the root cannot be told, so it is not read. It names `/proc`, not the file, so an operator
+/// can tell why every read under `--root` is refused where `/proc` is not mounted.
+#[cfg(target_os = "linux")]
+fn unconfirmed() -> EngineError {
+    EngineError::Forbidden(
+        "cannot confirm the file is under the server root (--root): /proc/self/fd cannot be read"
+            .to_string(),
+    )
 }
 
 /// Whether an opened file is under `root`, by its own path: Linux's `/proc/self/fd`.
 #[cfg(target_os = "linux")]
 fn opened_within(root: &Path, file: &std::fs::File) -> Result<()> {
     use std::os::fd::AsRawFd;
-    match std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+    within(
+        root,
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())),
+    )
+}
+
+/// Whether the path an opened file was read back as lies under `root`. One that could not be
+/// read back is refused: the check fails closed.
+#[cfg(target_os = "linux")]
+fn within(root: &Path, read_back: std::io::Result<std::path::PathBuf>) -> Result<()> {
+    match read_back {
         Ok(real) if real.starts_with(root) => Ok(()),
         Ok(_) => Err(out_of_root()),
-        // No /proc to ask: the check before the open stands.
-        Err(_) => Ok(()),
+        Err(_) => Err(unconfirmed()),
     }
 }
 
-/// Elsewhere the check before the open is the one made.
+/// Elsewhere the checks before the open, and the open's own refusal of a link, are the ones made.
 #[cfg(not(target_os = "linux"))]
 fn opened_within(_: &Path, _: &std::fs::File) -> Result<()> {
     Ok(())
+}
+
+/// What to warn an operator of when a server starts with `root` (canonical), if anything. On
+/// Linux each file of a folder read under a root is confirmed in it by its own path as it is
+/// opened ([`open`]), and where this process cannot read that path back under the root, every such
+/// file is refused. The root itself is checked that way here, once, so the operator hears why before the
+/// first refusal rather than from a `403` on each read. Nothing changes what is refused.
+pub fn startup_warning(root: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // A root this process cannot reach is not about /proc: each read reports its own error.
+        let dir = probe(root)?;
+        read_back_warning(
+            root,
+            std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+/// The root, held only to read its path back: `O_PATH` opens nothing for reading, so it needs no
+/// read permission (a root that can be passed through but not listed is still checked) and cannot
+/// wait (a pipe swapped in for the root since it was found a directory does not hold the start).
+/// `O_DIRECTORY` refuses anything but a directory.
+#[cfg(target_os = "linux")]
+fn probe(root: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root)
+        .ok()
+}
+
+/// The warning for a root whose own path read back as `read_back`: none where [`within`] would let
+/// a file there be read.
+#[cfg(target_os = "linux")]
+fn read_back_warning(
+    root: &Path,
+    read_back: std::io::Result<std::path::PathBuf>,
+) -> Option<String> {
+    let seen = match &read_back {
+        Ok(path) => format!("reads an opened file's path back as {}", path.display()),
+        Err(e) => format!("cannot read /proc/self/fd ({e})"),
+    };
+    within(root, read_back).err().map(|_| {
+        format!(
+            "--root {}: this process {seen}, so each file of a folder read under --root (a \
+             Parquet folder, drift) will be refused with a 403; a single file is still read",
+            root.display()
+        )
+    })
 }
 
 /// Canonicalize `path` and require it under `root`; refuse (uniformly) on escape or any failure.
@@ -299,8 +600,12 @@ mod tests {
         std::fs::write(root.join("in"), "i").unwrap();
         std::os::unix::fs::symlink(&secret, root.join("out")).unwrap();
         std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        // A link that stays inside the root is read: it is resolved before the open, which only
+        // refuses a link found in the resolved file's own place.
+        std::os::unix::fs::symlink(root.join("in"), root.join("alias")).unwrap();
 
         assert!(open(Some(&root), &root.join("in")).is_ok());
+        assert!(open(Some(&root), &root.join("alias")).is_ok());
         assert!(is_out_of_root(
             open(Some(&root), &root.join("out")).map(|_| ())
         ));
@@ -326,5 +631,409 @@ mod tests {
         assert!(is_out_of_root(opened_within(&root, &file)));
         let file = std::fs::File::open(root.join("in")).unwrap();
         assert!(opened_within(&root, &file).is_ok());
+    }
+
+    /// Where the opened file's own path cannot be read back, the file is refused, naming why: the
+    /// check fails closed rather than leaving the one before the open to stand alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_path_cannot_be_read_back_is_refused() {
+        let (_dir, root) = scratch();
+        let refused = within(&root, Err(std::io::Error::other("no /proc"))).unwrap_err();
+        assert!(
+            matches!(&refused, EngineError::Forbidden(m) if m.contains("/proc/self/fd")),
+            "{refused}"
+        );
+        assert!(within(&root, Ok(root.join("in"))).is_ok());
+        assert!(is_out_of_root(within(
+            &root,
+            Ok(std::path::PathBuf::from("/elsewhere"))
+        )));
+    }
+
+    /// A server started with a root whose files would each be refused that way is warned of once,
+    /// at its start: where `/proc/self/fd` cannot be read, or reads back outside the root. Where it
+    /// reads back the root, as here, nothing is said.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_whose_files_would_all_be_refused_is_warned_of_at_start() {
+        let (_dir, root) = scratch();
+        assert_eq!(startup_warning(&root), None);
+        assert_eq!(read_back_warning(&root, Ok(root.clone())), None);
+        let unread = read_back_warning(&root, Err(std::io::Error::other("no /proc"))).unwrap();
+        assert!(
+            unread.contains("cannot read /proc/self/fd (no /proc)"),
+            "{unread}"
+        );
+        assert!(
+            unread.contains(
+                "each file of a folder read under --root (a Parquet folder, drift) will be refused"
+            ),
+            "{unread}"
+        );
+        let elsewhere =
+            read_back_warning(&root, Ok(std::path::PathBuf::from("/elsewhere"))).unwrap();
+        assert!(elsewhere.contains("back as /elsewhere"), "{elsewhere}");
+    }
+
+    /// The root is checked without opening it for reading. A pipe swapped in for it is refused at
+    /// once, not waited on; so is a file. A root that can be passed through but not listed
+    /// (`0111`) is still checked; run as root, which may list any directory, that holds either way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_is_checked_without_reading_or_waiting_on_it() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let (_dir, root) = scratch();
+        let pipe = root.join("pipe");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe(&p).is_some());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        // A check still waiting for a writer, which this guards against, is let go here.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe);
+        assert_eq!(got, Ok(false), "the check of a pipe returns, refusing it");
+        let file = root.join("file");
+        std::fs::write(&file, "f").unwrap();
+        assert!(probe(&file).is_none());
+        let unlisted = root.join("unlisted");
+        std::fs::create_dir(&unlisted).unwrap();
+        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let checked = probe(&unlisted).is_some();
+        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            checked,
+            "a root that can be passed through but not listed is checked"
+        );
+    }
+
+    /// Not following a link, a link in the last place is refused uniformly whichever error the
+    /// platform gives the open for it: `ELOOP` (Linux, macOS) or `EMLINK` (FreeBSD). Following
+    /// links, or for any other error, the open's own error stands.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_refused_uniformly_whichever_error_the_platform_gives() {
+        let failed = |errno, no_link| {
+            Err::<(), _>(open_failed(
+                std::io::Error::from_raw_os_error(errno),
+                no_link,
+            ))
+        };
+        for errno in [libc::ELOOP, libc::EMLINK] {
+            assert!(is_out_of_root(failed(errno, true)), "{errno}");
+            assert!(!is_out_of_root(failed(errno, false)), "{errno}");
+        }
+        assert!(!is_out_of_root(failed(libc::ENOENT, true)));
+    }
+
+    /// The resolved path is opened without following a link in its last place: one swapped in
+    /// after the path resolved is refused uniformly, not followed out of the root. Without a root,
+    /// a link is followed as the reader asks.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_after_resolving_is_not_followed() {
+        let (_dir, root) = scratch();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        // What `open` holds when a file it resolved has since been swapped for a link.
+        let swapped = root.join("swapped");
+        std::os::unix::fs::symlink(&secret, &swapped).unwrap();
+        assert!(is_out_of_root(
+            open_without_waiting(&swapped, true).map(|_| ())
+        ));
+        assert!(open_without_waiting(&swapped, false).is_ok());
+        // The check before the open, made without following it, refuses it the same way.
+        assert!(is_out_of_root(regular_before(
+            &swapped,
+            std::fs::symlink_metadata(&swapped)
+        )));
+    }
+
+    /// A pipe in a file's place is refused at once, with a root or without: it is not a regular
+    /// file. And one swapped in after the check before the open is refused at once too: its open
+    /// does not wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_a_files_place_is_refused_not_waited_on() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (_dir, root) = scratch();
+        let pipe = root.join("p.parquet");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        type Attempt = fn(Option<&Path>, &Path) -> Result<()>;
+        let attempts: [Attempt; 2] = [
+            |under, p| open(under, p).map(drop),
+            // What `open` does once the check before it has passed: as for a pipe swapped in then.
+            |under, p| open_without_waiting(p, under.is_some()).and_then(|f| regular(&f, p)),
+        ];
+        for (under, attempt) in [Some(root.clone()), None]
+            .into_iter()
+            .flat_map(|under| attempts.map(|a| (under.clone(), a)))
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = pipe.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(attempt(under.as_deref(), &p));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+            // An open still waiting for a writer, which this guards against, is let go here.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe);
+            let err = got
+                .expect("the open returned instead of waiting for a writer")
+                .unwrap_err();
+            assert!(
+                matches!(&err, EngineError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "{err}"
+            );
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+    }
+
+    /// A pipe or a device in a file's place is refused before it is opened, with a root or
+    /// without: opening some devices has effects, so neither is opened at all. inotify tells of
+    /// every open of the pipe; none comes from the refusals, and one from an open made here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_or_device_is_refused_before_it_is_opened() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (_dir, root) = scratch();
+        let pipe = root.join("p.parquet");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path that outlives the calls.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // SAFETY: plain calls; the descriptor is closed below.
+        let watch = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(watch >= 0);
+        // SAFETY: `watch` is open and `c` is a NUL-terminated path.
+        assert!(unsafe { libc::inotify_add_watch(watch, c.as_ptr(), libc::IN_OPEN) } >= 0);
+        // The bytes of the opens told of since last asked; none waiting reads as 0.
+        let opens = || {
+            let mut buf = [0u8; 4096];
+            // SAFETY: `buf` is writable for its length; `watch` is open and does not block.
+            let n = unsafe { libc::read(watch, buf.as_mut_ptr().cast(), buf.len()) };
+            n.max(0)
+        };
+
+        for under in [Some(root.as_path()), None] {
+            let err = open(under, &pipe).unwrap_err();
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+        assert_eq!(opens(), 0, "a refused pipe was opened");
+        // A device, reached through a link a reader follows without a root, is refused the same.
+        let device = root.join("d.parquet");
+        std::os::unix::fs::symlink("/dev/null", &device).unwrap();
+        let err = open(None, &device).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        let _opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe)
+            .unwrap();
+        assert!(opens() > 0, "the watch tells of an open");
+        // SAFETY: `watch` is open and not used after this.
+        unsafe { libc::close(watch) };
+    }
+
+    /// A directory on the way swapped for a link after the path resolved is not followed out of
+    /// the root: what lies outside is refused uniformly, without being opened and without its type
+    /// being told. inotify tells of every open of the outside file; none comes from the refusal.
+    /// A link swapped into the last place is refused the same way, and an untouched file opens.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_swapped_for_a_link_after_resolving_is_not_followed_out() {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        std::fs::write(elsewhere.join("f.parquet"), "outside").unwrap();
+        let pipe =
+            std::ffi::CString::new(elsewhere.join("p.parquet").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        // What `open` holds when `sub`, a directory as the path resolved, is now a link out.
+        std::os::unix::fs::symlink(&elsewhere, root.join("sub")).unwrap();
+        let watched =
+            std::ffi::CString::new(elsewhere.join("f.parquet").as_os_str().as_bytes()).unwrap();
+        // SAFETY: plain calls; the descriptor is closed below.
+        let watch = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(watch >= 0);
+        // SAFETY: `watch` is open and `watched` is a NUL-terminated path.
+        assert!(unsafe { libc::inotify_add_watch(watch, watched.as_ptr(), libc::IN_OPEN) } >= 0);
+        let opens = || {
+            let mut buf = [0u8; 4096];
+            // SAFETY: `buf` is writable for its length; `watch` is open and does not block.
+            let n = unsafe { libc::read(watch, buf.as_mut_ptr().cast(), buf.len()) };
+            n.max(0)
+        };
+
+        std::fs::write(root.join("in.parquet"), "inside").unwrap();
+        let inside = root.join("in.parquet");
+        // Where `openat2` is not offered (an older kernel, or a seccomp filter), `open_resolved`
+        // opens by path, which the second half checks; the first half holds only where the kernel
+        // resolves. A failure from `openat2` other than its not being offered fails here.
+        let offered = match beneath(&root, &inside, &inside) {
+            None => {
+                eprintln!("openat2 is not offered here: the resolve-beneath half is not run");
+                false
+            }
+            Some(opened) => {
+                opened.expect("openat2 opens the file inside the root");
+                true
+            }
+        };
+        if offered {
+            for name in ["f.parquet", "p.parquet"] {
+                let real = root.join("sub").join(name);
+                let refused = open_resolved(&root, &real, &real).map(drop);
+                assert_eq!(opens(), 0, "{name}, outside the root, was opened");
+                assert!(
+                    is_out_of_root(refused),
+                    "{name} was not refused as outside the root"
+                );
+            }
+            let swapped = root.join("swapped");
+            std::os::unix::fs::symlink(elsewhere.join("f.parquet"), &swapped).unwrap();
+            assert!(is_out_of_root(
+                open_resolved(&root, &swapped, &swapped).map(drop)
+            ));
+            assert_eq!(opens(), 0, "a file outside the root was opened");
+        }
+        let mut read = String::new();
+        open_resolved(&root, &inside, &inside)
+            .unwrap()
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "inside");
+
+        // Where it is not offered, the open by path is what is left, and it shows what the docs
+        // say remains: the outside regular file is opened, then refused by its own path, unread,
+        // and the pipe is refused as not a regular file, unopened. A file inside opens.
+        let real = root.join("sub").join("f.parquet");
+        assert!(is_out_of_root(by_path(&root, &real, &real).map(drop)));
+        assert!(
+            opens() > 0,
+            "by path, the outside file is opened before it is refused"
+        );
+        let real = root.join("sub").join("p.parquet");
+        let told = by_path(&root, &real, &real).map(drop).unwrap_err();
+        assert!(matches!(told, EngineError::Io(_)), "{told}");
+        assert!(by_path(&root, &inside, &inside).is_ok());
+        // SAFETY: `watch` is open and not used after this.
+        unsafe { libc::close(watch) };
+    }
+
+    /// A root swapped for a link after it was canonicalized (which takes write access above it)
+    /// is held as the link leads, and a file is found beneath that. It is refused as outside the
+    /// root before its type is looked at, so a pipe there and a regular file there are refused
+    /// alike: neither is opened, and nothing tells which is which.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_found_through_a_swapped_root_is_refused_before_its_type_is_told() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, base) = scratch();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let (_other, elsewhere) = scratch();
+        std::fs::write(elsewhere.join("f.parquet"), "outside").unwrap();
+        let pipe =
+            std::ffi::CString::new(elsewhere.join("p.parquet").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        // The root as it was canonicalized, moved aside, with a link out in its place.
+        std::fs::rename(&root, base.join("was-root")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        for name in ["f.parquet", "p.parquet"] {
+            let real = root.join(name);
+            match beneath(&root, &real, &real) {
+                None => {
+                    eprintln!("openat2 is not offered here: the root swap is not checked");
+                    return;
+                }
+                Some(found) => assert!(
+                    is_out_of_root(found.map(drop)),
+                    "{name}, found through a swapped root, was not refused as outside it"
+                ),
+            }
+        }
+    }
+
+    /// A file this process may not read is its own `io` error under a root, as without one. With
+    /// `openat2` it is located without being read, so it is its open that fails, and that is not
+    /// taken for `/proc/self/fd` being unreadable, which would refuse a whole drift (`403`). Root
+    /// reads such a file anyway, so run as root this has nothing to check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_this_process_may_not_read_is_its_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: a plain call.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("run as root, which reads a mode 000 file: nothing to check");
+            return;
+        }
+        let (_dir, root) = scratch();
+        let shut = root.join("shut.parquet");
+        std::fs::write(&shut, "s").unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for (how, refused) in [
+            ("beneath the root", open(Some(&root), &shut)),
+            ("by path", by_path(&root, &shut, &shut)),
+            ("without a root", open(None, &shut)),
+        ] {
+            match refused.map(drop) {
+                Err(EngineError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{how}: {e}")
+                }
+                other => panic!("{how}: {other:?}"),
+            }
+        }
+    }
+
+    /// A root that cannot be held for `openat2` is the file's own error, whatever it is: even an
+    /// `ENOSYS` or `EPERM` there does not have the file opened by path, which only `openat2`'s own
+    /// error can.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_that_cannot_be_held_is_the_files_error_not_a_fallback() {
+        let (_dir, root) = scratch();
+        let inside = root.join("in.parquet");
+        std::fs::write(&inside, "inside").unwrap();
+        for errno in [libc::ENOSYS, libc::EPERM, libc::EACCES] {
+            let held = Err(std::io::Error::from_raw_os_error(errno));
+            match beneath_dir(held, &root, &inside, &inside) {
+                Some(Err(EngineError::Io(e))) => assert_eq!(e.raw_os_error(), Some(errno)),
+                other => panic!("{errno}: {other:?}"),
+            }
+        }
+    }
+
+    /// Where `openat2` is not offered the file is opened by path; a link or a step out found on
+    /// the way is the uniform refusal; anything else is the open's own error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_resolve_beneath_the_root_is_told_apart() {
+        let failed = |errno| beneath_failed(std::io::Error::from_raw_os_error(errno));
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            assert!(failed(errno).is_none(), "{errno}");
+        }
+        for errno in [libc::ELOOP, libc::EXDEV, libc::EAGAIN] {
+            assert!(is_out_of_root(Err(failed(errno).unwrap())), "{errno}");
+        }
+        assert!(matches!(failed(libc::ENOENT), Some(EngineError::Io(_))));
     }
 }

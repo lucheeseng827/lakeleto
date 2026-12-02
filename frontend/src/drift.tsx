@@ -15,8 +15,8 @@ import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react
 import { displayPath, type Backend, type DriftFile } from "./api";
 import { Banner, Button, Chip } from "./components";
 import {
-  conflictFiles, diffLines, FILES_PAGE, filesByVariant, foundLabel, memberPath, partitionText, plural, rangeText,
-  referenceHow, summaryLine, thousands,
+  askedNote, conflictFiles, diffLines, FILES_PAGE, filesByVariant, foundLabel, memberPath, partitionText, plural,
+  rangeText, referenceHow, summaryLine, thousands,
 } from "./drifts";
 import { sizeText } from "./marts";
 import type { OpenTab } from "./workspace";
@@ -51,7 +51,9 @@ export function DriftView({ backend, tab, onPatch, onOpenFile }: {
     if (!backend.drift || busy || asking.current) return;
     asking.current = true;
     const started = performance.now();
-    onPatch({ driftRef: nextRef, driftBusy: true });
+    // The last refusal goes as the next asks: kept, it would read as this one's, its note naming
+    // the reference now asked for.
+    onPatch({ driftRef: nextRef, driftBusy: true, driftErr: null });
     // Patched by the tab's id, so an answer that comes after the view has gone still lands.
     backend.drift(tab.path, nextRef)
       .then((r) => onPatch({ driftOut: r, driftErr: null, driftMs: performance.now() - started, driftBusy: false }))
@@ -138,7 +140,11 @@ export function DriftView({ backend, tab, onPatch, onOpenFile }: {
         <Button size="sm" onClick={() => load(ref)} disabled={busy}
           title="Read the footers again: the files may have changed">{busy ? "Reading footers…" : report || err ? "Ask again" : "Read"}</Button>
       </div>
-      {err && <Banner tone="err">{err}</Banner>}
+      {err && (() => {
+        // A refused "Use as reference" leaves the earlier report shown: say which one was asked for.
+        const note = askedNote(ref, report);
+        return <Banner tone="err">{err}{note && <div style={{ marginTop: 6 }}>{note}</div>}</Banner>;
+      })()}
       {report && (() => {
         const reference = report.reference;
         return (

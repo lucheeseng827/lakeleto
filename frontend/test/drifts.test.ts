@@ -11,8 +11,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { DriftReport } from "../src/api.ts";
 import {
-  conflictFiles, diffLines, filesByVariant, foundLabel, isSchemaMismatch, memberPath, partitionText, plural, rangeText,
-  referenceHow, SCHEMA_MISMATCH, summaryLine,
+  askedNote, conflictFiles, diffLines, filesByVariant, foundLabel, isSchemaMismatch, memberPath, partitionText, plural,
+  rangeText, referenceHow, reportRef, SCHEMA_MISMATCH, summaryLine,
 } from "../src/drifts.ts";
 
 const fixture = (name: string): DriftReport =>
@@ -131,4 +131,23 @@ test("a directory's read failing on a retyped column is what offers the Drift vi
 test("a kind of difference is named here, and one not known here as it is", () => {
   assert.deepEqual(byMost.found.map(foundLabel), ["columns added", "columns dropped", "a column retyped", "columns reordered", "unreadable files"]);
   assert.equal(foundLabel("nullability"), "nullability");
+});
+
+test("a refused request says which reference it asked for when the report shown was made with another", () => {
+  assert.equal(reportRef(byMost), null);
+  assert.equal(reportRef(byNamed), "year=2024/month=05/part-0.parquet");
+  // "Use as reference" refused (a busy server's 429) over the default report.
+  assert.equal(
+    askedNote("year=2024/month=05/part-0.parquet", byMost),
+    "That asked to compare with year=2024/month=05/part-0.parquet. The report below is the one before.",
+  );
+  // "Compare with the most-held variant" refused over a report made with a chosen file.
+  assert.equal(
+    askedNote(null, byNamed),
+    "That asked to compare with the variant the most files hold. The report below is the one before.",
+  );
+  // "Ask again" refused with the reference the shown report was made with, or nothing shown: no note.
+  assert.equal(askedNote(null, byMost), null);
+  assert.equal(askedNote("year=2024/month=05/part-0.parquet", byNamed), null);
+  assert.equal(askedNote("year=2024/month=05/part-0.parquet", null), null);
 });

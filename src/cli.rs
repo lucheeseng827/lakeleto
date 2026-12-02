@@ -1921,6 +1921,10 @@ fn canon_root(root: &Option<PathBuf>) -> Result<Option<PathBuf>> {
             r.display()
         )));
     }
+    // The server still starts: what it refuses is unchanged, but the operator hears why now.
+    if let Some(warning) = crate::confine::startup_warning(&canon) {
+        eprintln!("lakeleto: WARNING {warning}");
+    }
     Ok(Some(canon))
 }
 

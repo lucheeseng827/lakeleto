@@ -27,14 +27,46 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads a public bucket unsigned. Reads with this machine's own variables are unchanged; GCS and
   Azure reads are not held to this yet.
 - **Under `--root`, each file of a Parquet directory is confined as it is opened**, not only when
-  the directory was listed. The path it resolves to must be under the root and is the one opened;
-  on Linux the opened file's own path is read back and checked too. So a link put in the directory
-  between its listing and its read, to a file outside the root, is refused (`403`, or a `forbidden`
-  error over MCP) instead of read. Off Linux, or where `/proc` cannot be read, a link swapped in at
-  the instant between that check and the open is still followed. This holds for a directory's
-  schema, its rows, SQL over it and its drift, on `serve` and `mcp`. A single file, and the data
-  files an Iceberg or Delta table's metadata names, are checked when the read is planned, as
-  before; a directory's file sizes and times are read through its listing.
+  the directory was listed. The path it resolves to must be under the root and is the one opened. On
+  Linux 5.6 and later the kernel resolves that path again beneath the root (`openat2`), refusing a
+  link anywhere on the way, and the opened file's own path is read back and checked too. So a link
+  put in the directory between its listing and its read, to a file outside the root, is refused
+  (`403`, or a `forbidden` error over MCP) instead of read, and so is a folder above the file
+  swapped for a link: nothing outside the root is opened or has its type told. What the kernel
+  locates is checked under the root by its own path before its type is looked at, so the same holds
+  for the root itself swapped for a link after the server started (which takes write access above
+  it). Where `openat2` is not offered (an older kernel, or a sandbox that refuses it) and on macOS,
+  the path is opened without following a link in its place (`O_NOFOLLOW`), and a folder above the
+  file swapped for a link at the instant between that check and the open is still followed: on Linux
+  that can show one thing about what the link reaches outside the root, whether it is a regular file
+  (a pipe or device there is reported as not a regular file; a regular file there is opened, then
+  refused by the read-back), and nothing outside the root is read; on macOS, which reads no path
+  back, the file there is read. On Windows any part of the path is followed. Such a swap takes write
+  access inside the root. This holds for a directory's schema, its rows, SQL over it and its drift,
+  on `serve` and `mcp`. A single file, and the data files an Iceberg or Delta table's metadata
+  names, are checked when the read is planned, as before; a directory's file sizes and times are
+  read through its listing.
+  - **What may stop reading after upgrading:** on Linux, a server under `--root` that cannot read
+    its own `/proc/self/fd` refuses each file of a directory (`403`, naming `/proc/self/fd`)
+    rather than reading it with only the check before the open. A container's `/proc`, the
+    images' unprivileged user included, can be read. Such a server, `open` or `mcp` says so once
+    as it starts (`lakeleto: WARNING --root …: this process cannot read /proc/self/fd …`) and
+    still starts; a single file under the root is still read. That check holds the root without
+    reading it (`O_PATH`), so a root that can be passed through but not listed is checked, and
+    nothing swapped in for the root holds the start. No flag turns the read-back off: without it,
+    what is left is the open by path, whose check a folder swapped for a link at that instant gets
+    past. On such a host, make `/proc` readable; running without `--root` instead lifts the
+    confinement from every read, not only these.
+- **A pipe, device or socket named `*.parquet` in a directory no longer holds its read, and is
+  checked before it is opened.** With `--root` or without, a directory's file that is not a regular
+  file is an error, found before the file is opened: drift lists it as unreadable, and a read of the
+  folder fails naming it. Opening a device can have effects (a tape rewinds, a watchdog starts), so
+  none is opened. Under `--root` on Linux 5.6 and later it is checked on the file the kernel located
+  beneath the root, which is the one then opened. Otherwise one swapped in after that check is
+  refused once opened, and on Linux and macOS that open does not wait (`O_NONBLOCK`) and takes no
+  terminal as the process's own (`O_NOCTTY`). This holds on the command line (`lakeleto drift`, a
+  read of the folder) as well as on a server. Before, the file was opened: a pipe's open waited for
+  something to write to it, and over HTTP held the drift's or the read's place until then.
 
 ### Added
 - **`lakeleto drift <dir>`: which files of a Parquet folder changed shape.** It reads every file's

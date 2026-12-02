@@ -179,6 +179,12 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 tray-icon = { version = "0.24", optional = true }
 winit = { version = "0.30", optional = true }
 
+# The flags a directory's file is opened with (`O_NOFOLLOW`, `O_NONBLOCK`; src/confine.rs), whose
+# values differ by system, and `openat2` (`open_how`, `RESOLVE_*`, `SYS_openat2`: in 0.2.186, what
+# ee/Cargo.lock holds). Every build already links it (getrandom does), so no crate is added.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.186"
+
 [features]
 default = []
 # `tokio/time` + `tokio/macros` are for the cancellation watchdog in `engine::sql::guarded`

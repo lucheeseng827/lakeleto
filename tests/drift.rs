@@ -436,6 +436,51 @@ fn under_a_root_each_file_is_confined_as_it_is_opened() {
     assert_eq!(r.files.len(), 1);
 }
 
+/// A pipe named like one of the folder's files is listed as unreadable, with a root or without,
+/// and the walk ends: opening it does not wait for a writer, which would hold the walk (and over
+/// HTTP, its place) for as long as none came.
+#[cfg(unix)]
+#[test]
+fn a_pipe_among_the_files_is_listed_unreadable() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root_path = std::fs::canonicalize(root.path()).unwrap();
+    let data = root_path.join("t");
+    write(&data, "a.parquet", &[("x", DataType::Int64)], 1);
+    let pipe = data.join("b.parquet");
+    let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let source = Source::detect(&data).unwrap();
+    for ctx in [
+        RequestContext::detached(),
+        RequestContext::detached().with_root(Some(&root_path)),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = source.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(drift(&ctx, &s, None));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        // A walk still waiting on the pipe, which this guards against, is let go here.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe);
+        let r = got.expect("the walk ended").unwrap();
+        assert_eq!(r.files.len(), 1, "{:?}", r.files);
+        assert_eq!(r.unreadable.len(), 1, "{:?}", r.unreadable);
+        assert_eq!(r.unreadable[0].path, "b.parquet");
+        assert!(
+            r.unreadable[0].error.contains("not a regular file"),
+            "{}",
+            r.unreadable[0].error
+        );
+    }
+}
+
 /// A server reads the drift of a bounded number of files: past it, the report is refused as too
 /// large, before a footer is read.
 #[test]

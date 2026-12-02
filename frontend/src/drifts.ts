@@ -80,6 +80,22 @@ export function referenceHow(chosen: string): string {
   }
 }
 
+/** The reference a report was made with, as a request names it: the file asked for, or `null` for
+ *  the variant the most files hold. */
+export function reportRef(r: DriftReport): string | null {
+  return r.reference?.chosen === "named" ? r.reference.file : null;
+}
+
+/** What to say under a refused request's error when the report still shown was made with another
+ *  reference than the one asked for, so the two are not read as one: `null` when they agree, or no
+ *  report is shown. "Ask again" asks for the reference asked for. */
+export function askedNote(asked: string | null, shown: DriftReport | null): string | null {
+  if (!shown || reportRef(shown) === asked) return null;
+  return asked === null
+    ? "That asked to compare with the variant the most files hold. The report below is the one before."
+    : `That asked to compare with ${asked}. The report below is the one before.`;
+}
+
 /** What a kind of difference the report found is called here, from its `--fail-on` name; one this
  *  client does not know, as it is. */
 export function foundLabel(kind: string): string {

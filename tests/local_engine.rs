@@ -1403,6 +1403,85 @@ fn sql_keeps_hive_partition_columns_and_scans_a_parquet_file_itself() {
     assert!(plan.contains("file_type=parquet"), "{plan}");
 }
 
+/// A pipe named like one of a Parquet folder's files fails the folder's read, naming it, with a
+/// root or without, and the read ends: opening it does not wait for a writer, which would hold the
+/// read (and over HTTP, its place) for as long as none came. The folder's schema, its rows and SQL
+/// over it each read it that way.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_a_parquet_folder_fails_its_read_naming_it() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let data = root.join("t");
+    std::fs::create_dir_all(&data).unwrap();
+    write_pq(
+        &data.join("a.parquet"),
+        vec![Field::new("id", DataType::Int64, false)],
+        vec![Arc::new(Int64Array::from(vec![1])) as ArrayRef],
+    );
+    let pipe = data.join("b.parquet");
+    let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let source = Source::detect(&data).unwrap();
+    assert_eq!(source.format, Format::Parquet);
+
+    type Read = fn(&RequestContext, &Source) -> Result<(), String>;
+    #[allow(unused_mut)] // Without `sql`, nothing more is pushed.
+    let mut reads: Vec<(&str, Read)> = vec![
+        ("schema", |ctx, s| {
+            LocalReaderEngine::default()
+                .schema(ctx, s)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }),
+        ("preview", |ctx, s| {
+            LocalReaderEngine::default()
+                .preview(ctx, s, 100)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }),
+    ];
+    #[cfg(feature = "sql")]
+    reads.push(("sql", |ctx, s| {
+        use lakeleto::engine::sql::DataFusionEngine;
+        use lakeleto::engine::NamedSource;
+        let table = [NamedSource {
+            name: "t".to_string(),
+            source: s.clone(),
+        }];
+        DataFusionEngine::new()
+            .query(ctx, "SELECT count(*) FROM t", &table)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }));
+    for (name, read) in reads {
+        for ctx in [
+            RequestContext::detached(),
+            RequestContext::detached().with_root(Some(&root)),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = source.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read(&ctx, &s));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            // A read still waiting on the pipe, which this guards against, is let go here.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe);
+            let err = got
+                .unwrap_or_else(|_| panic!("{name}: the read ended"))
+                .expect_err(name);
+            assert!(err.contains("b.parquet"), "{name}: {err}");
+            assert!(err.contains("not a regular file"), "{name}: {err}");
+        }
+    }
+}
+
 #[test]
 fn dataset_partition_key_does_not_shadow_a_real_column() {
     let dir = tempfile::tempdir().unwrap();

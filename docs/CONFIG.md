@@ -58,7 +58,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
 | `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
-| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened (its schema, its rows, SQL over it and its drift): the path it resolves to must be under the root and is the one opened, and on Linux the opened file's own path is checked too. Off Linux, or with no `/proc`, a link swapped in at the instant between that check and the open is still followed. |
+| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened (its schema, its rows, SQL over it and its drift): the path it resolves to must be under the root and is the one opened. On Linux 5.6 and later the kernel resolves it again beneath the root (`openat2`), refusing a link anywhere on the way, so a folder above the file swapped for a link since is refused too, and nothing outside the root is opened or has its type told; the located file's own path is read back and checked before its type is, so the root itself swapped for a link since the start is refused the same way (where `/proc/self/fd` cannot be read, the file is refused, and the server warns of it once as it starts; no flag turns this off, since without it what is left is the open by path, whose check a folder swapped for a link at that instant gets past: on such a host, make `/proc` readable; running without `--root` instead lifts the confinement from every read). Where `openat2` is not offered (an older kernel, or a sandbox that refuses it) and on macOS, the file is opened without following a link in its place, and a folder above it swapped for a link at the instant between that check and the open is still followed: on Linux that can show whether what the link reaches outside the root is a regular file, and the read-back refuses it unread; macOS reads it. On Windows any part of the path is followed. A file of a directory that is not a regular file (a pipe or a device named `*.parquet`) is an error, found before it is opened (on Linux 5.6 and later, on the file the kernel located beneath the root, which is the one then opened). Where a file is opened by its path, one swapped in at the instant between that check and the open is opened, then refused: on Linux and macOS that open does not wait (`O_NONBLOCK`) and takes no terminal (`O_NOCTTY`). |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
@@ -700,7 +700,7 @@ says why on stderr. The OpenLineage conventions name a local file `file://<host>
 `lakeleto serve` (and `open`) bind `--addr` (default `127.0.0.1:8080`). Errors return
 `{ "error": ... }` with a mapped status: `400` bad request/format, `403` outside
 `--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap or a drift
-over too many files,
+over too many files, `429` both of the places diffs and drifts share are taken,
 `501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `503` too many
 queries running or streamed answers being delivered (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
 
@@ -888,15 +888,23 @@ than 100,000 Parquet files (about 30 MB of report) is refused with `413` before 
 run `lakeleto drift` where the files are.
 
 **Over HTTP:** the directory is confined to `--root` as any read is, each of its files included, and
-each again as it is opened: the path a file resolves to must be under the root, that path is the one
-opened, and on Linux the opened file's own path is read back and checked as well, so a link put in
-the directory after it was listed leads nowhere outside the root (off Linux, or with no `/proc`, one
-swapped in at the instant between that check and the open still would). A file refused there refuses
-the whole drift (`403`); one that is gone by then is listed as unreadable. A drift takes one of the
-two places a diff takes ([Diff over HTTP](#diff-over-http)): another is refused with `429`; the
-place is taken before the directory is listed. Footers are read on up to 16 threads. A server sets
-no deadline: a drift runs to its end whether or not its client still waits, and holds its place
-until then. 4,000 files take about 1.7 s from a cold page cache on 4 cores, and about 0.13 s warm: a
+each again as it is opened: the path a file resolves to must be under the root and is the one
+opened, resolved again beneath the root by the kernel on Linux 5.6 and later (`openat2`, refusing a
+link anywhere on the way), and on Linux the opened file's own path is read back and checked as well
+(a file whose path cannot be read back is refused), so a link put in the directory after it was
+listed leads nowhere outside the root. Where `openat2` is not offered, and on macOS, the file is
+opened without following a link in its place, so a folder above it swapped for a link at the
+instant between that check and the open still leads there (on Linux, refused once opened, unread);
+on Windows any part of the path does. A file refused there refuses the whole drift (`403`); one that is gone by then, or
+is not a regular file (a pipe or a device named `*.parquet`, found before it is opened; one swapped
+in after that check where a file is opened by its path is opened without waiting, then refused), is
+listed as unreadable. A drift takes one of the two places a diff takes ([Diff over HTTP](#diff-over-http)):
+another is refused with `429`; the place is taken before the directory is listed. So with both
+taken, a path that names nothing, or names a single file, is refused with `429` too, not looked for:
+only a malformed request or one with no `path`, a path outside `--root` and an object-store URI are
+refused before a place is asked for. Footers are read on up to 16 threads. A server sets no
+deadline: a drift runs to its end whether or not its client still waits, and holds its place until
+then. 4,000 files take about 1.7 s from a cold page cache on 4 cores, and about 0.13 s warm: a
 release build over four-column files of 10 rows under `day=/hour=` partitions, one of them retyped
 (the layout `tests/drift.rs`'s ignored `four_thousand_files` writes), with
 `/proc/sys/vm/drop_caches` written before the cold run.

@@ -3521,7 +3521,7 @@ mod tests {
         assert_eq!(state.ctx().root(), Some(root.as_path()));
         let uri = format!(
             "/v1/drift?path={}",
-            data.display().to_string().replace('/', "%2F")
+            encode_query(&data.display().to_string())
         );
         let ask = || {
             let req = axum::http::Request::builder()
@@ -3539,10 +3539,7 @@ mod tests {
         // free, a path that names nothing is refused for want of a place, not looked for.
         let missing = format!(
             "/v1/drift?path={}",
-            root.join("missing")
-                .display()
-                .to_string()
-                .replace('/', "%2F")
+            encode_query(&root.join("missing").display().to_string())
         );
         let req = axum::http::Request::builder()
             .uri(&missing)
@@ -3702,7 +3699,7 @@ mod tests {
         };
         let uri = format!(
             "/v1/export?fmt=csv&path={}",
-            csv.display().to_string().replace('/', "%2F")
+            encode_query(&csv.display().to_string())
         );
         let ask = |method: &str, places: usize| {
             let req = axum::http::Request::builder()
