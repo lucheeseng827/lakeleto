@@ -1017,6 +1017,8 @@ mod tests {
     /// a *file* in `/usr/local/bin` — it puts a symlink into `../Cellar`. Reading
     /// that as a stale link of ours would delete a user's working Homebrew CLI,
     /// which is the one outcome the install menu item promises never to cause.
+    // Unix only: it makes a symlink, which `make_symlink` itself makes only on Unix.
+    #[cfg(unix)]
     #[test]
     fn a_live_homebrew_style_symlink_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1043,6 +1045,8 @@ mod tests {
 
     /// The case that *is* ours: the `Lakeleto.app` a previous install linked has
     /// been moved or deleted, so the link resolves to nothing.
+    // Unix only, as above.
+    #[cfg(unix)]
     #[test]
     fn a_dangling_link_is_replaced() {
         let dir = tempfile::tempdir().unwrap();

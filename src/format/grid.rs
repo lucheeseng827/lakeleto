@@ -846,7 +846,8 @@ impl Encoding {
 
 /// The UTF-8 bytes UTF-16 `bytes` decode to, a lone surrogate as the replacement character.
 fn utf16_bytes(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> u64 {
-    char::decode_utf16(bytes.chunks_exact(2).map(|c| unit([c[0], c[1]])))
+    // A trailing odd byte is no code unit and is left out, as `chunks_exact` would leave it.
+    char::decode_utf16(bytes.as_chunks::<2>().0.iter().map(|&c| unit(c)))
         .map(|c| c.map_or(3, |c| c.len_utf8() as u64))
         .sum()
 }
@@ -2198,5 +2199,31 @@ mod tests {
         assert_eq!(grids.cells, 19 + 102 + 10 * 8 + 1002 * 101);
         assert_eq!(grids.formulas, 19 + 102 + 3 * 4);
         assert_eq!(grids.written, 6);
+    }
+
+    /// UTF-16 counts as the UTF-8 it decodes to: one byte for `A`, two for `é`, four for a
+    /// surrogate pair, three for a lone surrogate's replacement character; a trailing odd byte
+    /// is no code unit and counts nothing.
+    #[test]
+    fn utf16_counts_as_the_utf8_it_decodes_to() {
+        let le = |units: &[u16]| {
+            units
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let be = |units: &[u16]| {
+            units
+                .iter()
+                .flat_map(|u| u.to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let units = [0x0041, 0x00E9, 0xD83D, 0xDE00, 0xD800];
+        assert_eq!(utf16_bytes(&le(&units), u16::from_le_bytes), 1 + 2 + 4 + 3);
+        assert_eq!(utf16_bytes(&be(&units), u16::from_be_bytes), 1 + 2 + 4 + 3);
+        let mut odd = le(&[0x0041]);
+        odd.push(0x42);
+        assert_eq!(utf16_bytes(&odd, u16::from_le_bytes), 1);
+        assert_eq!(utf16_bytes(&[], u16::from_le_bytes), 0);
     }
 }
