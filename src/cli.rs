@@ -264,6 +264,26 @@ pub enum Cmd {
         fail_on: Vec<crate::diff::FailOn>,
     },
 
+    /// The schema variants across the files of a directory of Parquet files, from their footers:
+    /// which files and partitions hold each, how each differs from a reference — columns added,
+    /// dropped, retyped or reordered — and every column the files give more than one type, which
+    /// a read of the directory fails on. No row is read. Exits 3 when a kind of difference
+    /// `--fail-on` names is found, 0 otherwise. `-o table` (the default) or `json`.
+    Drift {
+        /// The directory.
+        path: PathBuf,
+        /// The file whose columns the others are compared with, by its path below the directory
+        /// (`year=2024/part-0.parquet`) or as a path to it. Without it, the variant the most files
+        /// hold. Where columns have only been added over time, name the oldest file: each new
+        /// column then shows as added, and not as dropped from the files that predate it.
+        #[arg(long = "ref", value_name = "FILE")]
+        reference: Option<String>,
+        /// Exit 3 when any of these kinds is found. Without it, drift reports and exits 0.
+        /// Comma-separated or repeated.
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
+        fail_on: Vec<crate::drift::FailOn>,
+    },
+
     /// Check a table against a baseline file of what it was, and how long ago it changed: a gate
     /// for CI and pipelines. Fails (exit 3) on a column removed, retyped or changed in
     /// nullability, rows dropping by more than `--max-row-drop`, a column's share of nulls rising
@@ -949,6 +969,45 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 code = crate::diff::EXIT_FOUND;
             }
         }
+        Cmd::Drift {
+            path,
+            reference,
+            fail_on,
+        } => {
+            // A server's files are its own to walk: `GET /v1/drift` asks it.
+            if uses_remote(cli) {
+                return Err(EngineError::UnsupportedOperation {
+                    engine: "remote".to_string(),
+                    op: "read a dataset's drift".to_string(),
+                    hint: "run `lakeleto drift` where the files are, or ask the server's \
+                           `GET /v1/drift`"
+                        .to_string(),
+                });
+            }
+            let name = path.to_string_lossy();
+            if crate::source::is_object_uri(&name) {
+                return Err(crate::drift::remote_refused(&name));
+            }
+            let source = resolve_local(cli, path, cli.format.as_deref())?;
+            // `--ref` may be typed as a path from here: as its path below the directory, if it is
+            // one; otherwise as given, for the dataset's own names to match.
+            let reference = reference.as_deref().map(|r| {
+                crate::drift::below(&source.path, Path::new(r)).unwrap_or_else(|| r.to_string())
+            });
+            let report = crate::drift::drift(&ctx, &source, reference.as_deref())?;
+            let text = match output {
+                Output::Json => {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Other(format!("encode the drift: {e}")))?
+                        + "\n"
+                }
+                _ => crate::drift::render_text(&report),
+            };
+            write!(sink, "{text}")?;
+            if report.fails(fail_on) {
+                code = crate::drift::EXIT_FOUND;
+            }
+        }
         Cmd::Check {
             path,
             baseline,
@@ -1502,6 +1561,13 @@ fn check_output(cmd: &Cmd, output: Output, out: bool, stdout_is_terminal: bool) 
             output.name()
         ));
     }
+    // A drift is a report with two forms.
+    if name == "drift" && !matches!(output, Output::Table | Output::Json) {
+        return refuse(format!(
+            "`drift` prints a report: `-o table` or `json`, not `{}`",
+            output.name()
+        ));
+    }
     // A check is a report with three forms; JUnit is only a check's.
     if name == "check" && !matches!(output, Output::Table | Output::Json | Output::Junit) {
         return refuse(format!(
@@ -1642,6 +1708,7 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Profile { .. } => "profile",
         Cmd::Info { .. } => "info",
         Cmd::Diff { .. } => "diff",
+        Cmd::Drift { .. } => "drift",
         Cmd::Check { .. } => "check",
         Cmd::Engines => "engines",
         #[cfg(feature = "catalog")]

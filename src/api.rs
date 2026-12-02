@@ -126,9 +126,15 @@ const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
 /// [`EXPORT_CAP`] and [`MAX_EXPORT_BYTES`] and rendered as a stream-shaped format rather than JSON.
 const QUERY_CAP: usize = 100_000;
 
-/// How many `GET /v1/diff`s run at once. A diff with exact statistics reads both tables whole, and
-/// a client that gives up does not stop it: what bounds the work is how many may run, and a diff
-/// asked for past it is refused (429) rather than queued behind the others.
+/// The most files `GET /v1/drift` reads the footers of: past it, `413`. The report holds an entry a
+/// file (about 300 bytes of JSON) and is sent whole, so this bounds it near 30 MB; `lakeleto drift`
+/// on the machine has no bound.
+const DRIFT_FILES_CAP: usize = 100_000;
+
+/// How many `GET /v1/diff`s and `GET /v1/drift`s run at once. A diff with exact statistics reads
+/// both tables whole, a drift every footer of a directory, and a client that gives up stops
+/// neither: what bounds the work is how many may run, and one asked for past it is refused (429)
+/// rather than queued behind the others.
 const DIFFS_AT_ONCE: usize = 2;
 
 /// How many requests that run a query over a source run at once: `POST /v1/query`, `GET
@@ -255,6 +261,7 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b",
     "GET /v1/stats?path=&filter=col:op:value",
     "GET /v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=",
+    "GET /v1/drift?path=&ref=",
     "GET /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "HEAD /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
@@ -425,7 +432,8 @@ impl AppState {
     /// SQL engine runs its query under a watchdog, the remote engine turns a deadline into its
     /// HTTP timeout — so what is missing is a server-side policy, not engine support.
     fn ctx(&self) -> RequestContext {
-        RequestContext::detached()
+        // Confined to --root: each file a directory read opens is checked as it is opened.
+        RequestContext::detached().with_root(self.root.as_deref().map(PathBuf::as_path))
     }
 
     /// The catalog this server resolves and browses caller-supplied paths through: a
@@ -570,8 +578,8 @@ fn too_many_diffs() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({ "error": format!(
-            "this server is already running {DIFFS_AT_ONCE} diffs (one a client stopped waiting \
-             for still runs to its end): try again when one finishes"
+            "this server is already running {DIFFS_AT_ONCE} diffs and drifts (one a client \
+             stopped waiting for still runs to its end): try again when one finishes"
         ) })),
     )
         .into_response()
@@ -710,6 +718,7 @@ fn routes(state: AppState) -> Router {
         .route("/v1/rows", get(rows))
         .route("/v1/stats", get(stats))
         .route("/v1/diff", get(diff))
+        .route("/v1/drift", get(drift))
         .route("/v1/export", get(export).head(export_head))
         .route("/v1/list", get(list))
         .route("/v1/mart", get(mart))
@@ -2084,6 +2093,59 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
     Ok(Json(report).into_response())
 }
 
+/// `GET /v1/drift`: the schema variants across a directory of Parquet files, as `lakeleto drift
+/// -o json` prints them (the same [`crate::drift::DriftReport`], `format_version: 1`), read from
+/// their footers with no row read.
+///
+/// - `path`: the directory. It is confined to `--root` as any read is, each of its files included.
+/// - `ref`: the file the others are compared with, by its path below the directory; without it,
+///   the variant the most files hold. It is matched against the directory's own files, so it
+///   opens nothing they do not.
+///
+/// An object-store prefix is refused, as `lakeleto drift` refuses one, and so is a read through a
+/// remote engine. A drift takes one of the [`DIFFS_AT_ONCE`] places a diff takes; another is
+/// refused with 429.
+async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
+    let mut path = None;
+    let mut reference = None;
+    for (name, value) in decode_pairs(&q.unwrap_or_default())? {
+        match name.as_str() {
+            "path" => path = Some(value),
+            "ref" => reference = Some(value),
+            _ => {}
+        }
+    }
+    let Some(path) = path else {
+        return Err(ApiError(EngineError::Other(
+            "a drift needs `path`, a directory of Parquet files".to_string(),
+        )));
+    };
+    confine_entry(&st.root, &path)?;
+    if crate::source::is_object_uri(&path) {
+        return Err(ApiError(crate::drift::remote_refused(&path)));
+    }
+    let source = st.resolve(&path, &ReadAs::default())?;
+    confine_members(&st.root, &source)?;
+    if st.engine(Need::Read(&source))?.name() == "remote" {
+        return Err(ApiError(EngineError::UnsupportedOperation {
+            engine: "remote".to_string(),
+            op: "read a dataset's drift".to_string(),
+            hint: "run `lakeleto drift` where the files are".to_string(),
+        }));
+    }
+    let Some(permit) = admit_diff(&st.diffs) else {
+        return Ok(too_many_diffs());
+    };
+    let ctx = st.ctx();
+    let report = blocking(move || {
+        // Held by the work, not the request: a client that gives up does not free its place.
+        let _permit = permit;
+        crate::drift::drift_at_most(&ctx, &source, reference.as_deref(), DRIFT_FILES_CAP)
+    })
+    .await?;
+    Ok(Json(report).into_response())
+}
+
 /// `GET /v1/export` — the current view (same sort/filter) as a downloadable CSV/JSON/Parquet.
 async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     let mut params = parse_scan_params(&q.unwrap_or_default())?;
@@ -3407,6 +3469,73 @@ mod tests {
         assert_eq!(too_many_diffs().status(), StatusCode::TOO_MANY_REQUESTS);
         drop(running);
         assert!(admit_diff(&diffs).is_some());
+    }
+
+    /// A drift takes one of the places a diff takes: with every one held, `/v1/drift` is refused
+    /// with 429 before it reads a footer, and with one given back it answers. Under a root, as a
+    /// server with `--root` runs, whose requests carry it to where each file is opened.
+    #[tokio::test]
+    async fn drifts_and_diffs_share_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let data = root.join("t");
+        std::fs::create_dir_all(&data).unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            true,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64])) as arrow_array::ArrayRef],
+        )
+        .unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(data.join("a.parquet")).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let diffs = Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE));
+        let state = AppState {
+            engines: EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+            default_scan: 10,
+            token: None,
+            root: Some(Arc::new(root.clone())),
+            loopback: true,
+            store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
+            write_dir: None,
+            #[cfg(feature = "catalog")]
+            catalogs: crate::catalog::Catalogs::configured(),
+            lineage: None,
+            diffs: diffs.clone(),
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
+            streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            streaming: StreamLimits::default(),
+        };
+        // Each request's reads carry the root down to where files are opened.
+        assert_eq!(state.ctx().root(), Some(root.as_path()));
+        let uri = format!(
+            "/v1/drift?path={}",
+            data.display().to_string().replace('/', "%2F")
+        );
+        let ask = || {
+            let req = axum::http::Request::builder()
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(routes(state.clone()), req)
+        };
+        // Every place taken, as running diffs take them.
+        let running: Vec<_> = (0..DIFFS_AT_ONCE)
+            .map(|_| admit_diff(&diffs).expect("a place"))
+            .collect();
+        assert_eq!(ask().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(running);
+        assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
     }
 
     /// An engine that answers `query` with eight batches of 50 000 rows, big enough that an

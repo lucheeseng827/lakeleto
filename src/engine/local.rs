@@ -573,7 +573,7 @@ impl LocalReaderEngine {
             return self.remote_schema(ctx, source);
         }
         if is_parquet_dataset(source) {
-            return self.dataset_schema(source);
+            return self.dataset_schema(ctx, source);
         }
         match source.format {
             Format::Parquet => {
@@ -735,8 +735,12 @@ impl LocalReaderEngine {
     /// union of every file's columns in first-seen order (all nullable, since a file may omit a
     /// column), plus the summed row count. A column that appears with **conflicting types** across
     /// files is a schema mismatch and errors — the cross-file schema diff.
-    fn dataset_schema(&self, source: &Source) -> Result<(SchemaRef, Option<u64>)> {
-        let layout = self.dataset_layout(source)?;
+    fn dataset_schema(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> Result<(SchemaRef, Option<u64>)> {
+        let layout = self.dataset_layout(ctx, source)?;
         Ok((layout.full, layout.rows))
     }
 
@@ -745,7 +749,9 @@ impl LocalReaderEngine {
     /// `key=value` directory names (as `Utf8`, appended after the data columns). Conflicting types
     /// for a data column across files is an error. A partition key that collides with a real data
     /// column is dropped (the file's own column wins), so partition names never shadow data.
-    fn dataset_layout(&self, source: &Source) -> Result<DatasetLayout> {
+    /// Each file is opened through [`crate::confine::open`], confined to `ctx`'s root as it is
+    /// opened.
+    fn dataset_layout(&self, ctx: &RequestContext, source: &Source) -> Result<DatasetLayout> {
         let files = crate::source::list_parquet_files(&source.path);
         if files.is_empty() {
             return Err(EngineError::UnsupportedFormat {
@@ -757,8 +763,9 @@ impl LocalReaderEngine {
         let mut part_keys: Vec<String> = Vec::new();
         let mut total: i64 = 0;
         for f in &files {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)
-                .map_err(EngineError::parquet)?;
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
+                    .map_err(EngineError::parquet)?;
             total += builder.metadata().file_metadata().num_rows().max(0);
             for field in builder.schema().fields() {
                 match index.get(field.name()) {
@@ -810,7 +817,7 @@ impl LocalReaderEngine {
         offset: usize,
         limit: usize,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let layout = self.dataset_layout(source)?;
+        let layout = self.dataset_layout(ctx, source)?;
         let files = crate::source::list_parquet_files(&source.path);
         let mut batches = Vec::new();
         let mut to_skip = offset;
@@ -822,8 +829,9 @@ impl LocalReaderEngine {
             // Per file, not per row: a dataset can be thousands of files, and this is the
             // boundary at which abandoning the read costs nothing already read.
             ctx.check()?;
-            let mut builder = ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)
-                .map_err(EngineError::parquet)?;
+            let mut builder =
+                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
+                    .map_err(EngineError::parquet)?;
             let frows = builder.metadata().file_metadata().num_rows().max(0) as usize;
             if to_skip >= frows {
                 to_skip -= frows; // whole file precedes the window

@@ -124,6 +124,11 @@ impl Tools {
         self.limits.timeout
     }
 
+    /// The directory reads are confined to: `--root`.
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     /// The tools this build and configuration can run. `query` needs an SQL engine, and
     /// `catalog_ls` the `catalog` feature and no `--root`, which refuses every catalog reference.
     fn names(&self) -> Vec<&'static str> {

@@ -26,8 +26,30 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   token alone) are refused whether or not they read the environment. `aws_skip_signature = true`
   reads a public bucket unsigned. Reads with this machine's own variables are unchanged; GCS and
   Azure reads are not held to this yet.
+- **Under `--root`, each file of a Parquet directory is confined as it is opened**, not only when
+  the directory was listed. The path it resolves to must be under the root and is the one opened;
+  on Linux the opened file's own path is read back and checked too. So a link put in the directory
+  between its listing and its read, to a file outside the root, is refused (`403`, or a `forbidden`
+  error over MCP) instead of read. Off Linux, or where `/proc` cannot be read, a link swapped in at
+  the instant between that check and the open is still followed. This holds for a directory's
+  schema, its rows, SQL over it and its drift, on `serve` and `mcp`. A single file, and the data
+  files an Iceberg or Delta table's metadata names, are checked when the read is planned, as
+  before; a directory's file sizes and times are read through its listing.
 
 ### Added
+- **`lakeleto drift <dir>`: which files of a Parquet folder changed shape.** It reads every file's
+  footer, and no row, and reports the distinct schemas the files hold (columns, types, order),
+  which files and partition values hold each, how each differs from a reference (columns added,
+  dropped, retyped, reordered), and every column the files give more than one type, which is what
+  fails a read of the folder. Files whose footers cannot be read are listed, not fatal. The
+  reference is the schema most files hold, or the file `--ref` names. `--fail-on` exits 3 on the
+  kinds it names, and drift exits 0 without it, so a folder whose columns have only been added to
+  passes. `-o json` is a versioned report (`format_version: 1`). 4,000 files take about 1.7 s cold.
+  See the guide's [`drift`](docs/GUIDE.md#which-files-changed-shape-drift).
+- **`GET /v1/drift?path=&ref=` (protocol 1.8)**: the same report over HTTP, confined to `--root`
+  with each of the folder's files, and sharing the two places a diff takes. A folder of more than
+  100,000 Parquet files is refused with `413`. A file whose footer reader panics is listed as
+  unreadable.
 - **Open data opens as it is downloaded.** A UCI Machine Learning Repository download (its
   phishing websites dataset among them), or another portal's file shaped like one: a ZIP holding a
   header-less `.data`, a `;`-separated CSV, a Weka `.arff` or a spreadsheet. Checked against

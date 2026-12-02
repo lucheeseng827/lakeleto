@@ -38,6 +38,7 @@ Available on every subcommand (clap `global = true`).
 | `profile <path>` | `path` | `--scan <N>` (default `10000`), `--fast` | Per-column null %, distinct, min/max, samples from a bounded scan of `--scan` rows. `--fast` uses the Parquet footer statistics (no row scan; exact nulls/min/max over the whole file, distinct/samples not computed). |
 | `info <path>` | `path` | — | Quick source info: path, format, engine, size (a table directory: the files under it), row count, column count. |
 | `engines` | — | — | List the engine backends compiled into this binary and their capabilities. |
+| `drift <dir>` | `dir` | `--ref <file>`, `--fail-on <kinds>`, `-o table\|json` | The schema variants across a directory of Parquet files, read from their footers with no row read: which files and partitions hold each, how each differs from a reference, and every column the files give more than one type. Exits 3 on a kind `--fail-on` names. See [Schema drift across a directory](#schema-drift-across-a-directory). |
 | `query <sql>` | `sql` | `--file <path>`, `--table <NAME=PATH>` (repeatable) | Run read-only SQL over one or more tables. Needs `--engine sql` (`--features sql`) or `--engine remote`. `--file` registers the source as table `t`; `--table name=path` registers a named table. Rejects non-`SELECT`/`WITH`/`EXPLAIN`. |
 | `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable), or `--check-report <file>…` | Write a query's result, a copy of one table, or `check -o json` reports as rows ([Check reports as a table](#check-reports-as-a-table)), as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
 | `serve` | — | see [`serve` flags](#serve-flags) | Serve the HTTP/JSON API + embedded SPA. **Needs `--features serve`.** |
@@ -57,7 +58,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
 | `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
-| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. |
+| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened (its schema, its rows, SQL over it and its drift): the path it resolves to must be under the root and is the one opened, and on Linux the opened file's own path is checked too. Off Linux, or with no `/proc`, a link swapped in at the instant between that check and the open is still followed. |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
@@ -698,7 +699,8 @@ says why on stderr. The OpenLineage conventions name a local file `file://<host>
 
 `lakeleto serve` (and `open`) bind `--addr` (default `127.0.0.1:8080`). Errors return
 `{ "error": ... }` with a mapped status: `400` bad request/format, `403` outside
-`--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap,
+`--root`, `404` not found / unknown `/v1/*` endpoint, `413` export over the byte cap or a drift
+over too many files,
 `501` a needed feature (e.g. `sql`) wasn't compiled in, `502` remote engine, `503` too many
 queries running or streamed answers being delivered (see below), `500` other IO. Non-API paths fall back to the SPA's `index.html`.
 
@@ -750,6 +752,7 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
 | `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
+| `GET` | `/v1/drift?path=&ref=` | The schema variants across a directory of Parquet files: the report `lakeleto drift -o json` prints (see [below](#schema-drift-across-a-directory)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
 | `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat` is listed only in a folder with no other table. |
@@ -816,8 +819,9 @@ two tables. The web app's **Diff** view is built on it.
 - **Cost.** With `sql` and none of `fast` or `scan`, statistics are exact: both tables are read
   whole, and with `distributions` each is read twice more. A key holds the left side's key and compared columns in memory. A server sets no deadline
   on a diff, and a client that gives up does not stop it, as with every other buffered endpoint.
-  So **at most two diffs run at once**: another is refused with `429` until one ends, a diff its
-  client stopped waiting for included. On large tables, use `fast` or `scan`.
+  So **at most two diffs run at once**, [drifts](#schema-drift-across-a-directory) counted with
+  them: another is refused with `429` until one ends, a diff its client stopped waiting for
+  included. On large tables, use `fast` or `scan`.
 - **Under `--root`.** Both sides are confined like any read. A snapshot address is refused (`403`):
   an Iceberg snapshot's manifests can name files anywhere, and only the table as it is now is
   confined.
@@ -842,6 +846,60 @@ a store downloaded once: the first pass keeps the rows it reads in a temporary f
 in the system's temporary directory (`TMPDIR` moves it), for the second to read back — 120 MiB for
 a 256 MB CSV — and the source is read again if that file can't be written. A Parquet object's
 first pass downloads only the columns it sorts and filters by.)
+
+#### Schema drift across a directory
+
+`lakeleto drift <dir>` and `GET /v1/drift?path=` read the footer of every Parquet file a read of
+the directory reads, and no row (`scanned_rows: 0`). They report the same thing, `lakeleto drift -o
+json` and the endpoint field for field, with `format_version: 1`:
+
+- **`variants`:** the distinct schemas the files hold, the most files first. A variant is its
+  columns, their types (Arrow's, as a read meets them) and their order. Each has its files, rows,
+  bytes, first file, and the values each `key=value` partition takes among its files (the least,
+  the greatest, numbers compared as numbers, and how many).
+- **`reference`:** the variant the others are compared with: the one most files hold, ties going to
+  the one whose first file sorts first, or the file `--ref` / `ref=` names. Each other variant's
+  `diff` lists the columns it adds, drops and retypes against it, and whether the columns they
+  share are in another order.
+- **`conflicts`:** every column the files give more than one type, each type with its file count
+  and first file. A read of the directory fails on exactly these.
+- **`files`, `unreadable`:** every file, by its path below the directory, with its variant, rows,
+  bytes, row groups, partition values and the columns it declares required; and every file whose
+  footer could not be read, with why. An unreadable file does not stop the walk.
+- **`found`:** the kinds of difference found, as `--fail-on` names them: `added-column`,
+  `removed-column` and `column-order` against the reference, `type-change` for a conflict, and
+  `unreadable`.
+
+**`--fail-on`** takes those names, `schema` (`added-column`, `removed-column` and `type-change`:
+not `column-order`, which a reader that finds columns by name never sees) and `any`, and exits 3
+when one is found; without it the command exits 0. `type-conflict` and `dropped-column` are taken for
+`type-change` and `removed-column`. **`--ref`** names a file by its path below the directory, or,
+on the command line, as a path to it; over HTTP, `ref=` is matched against the directory's own
+files by name and opens nothing else.
+
+**What it refuses:** a single file, a Delta or Iceberg table (its columns are its metadata's), a
+directory with no `.parquet` file, an object-store prefix (remote drift is a later item), and
+`--remote-url` (ask the server's `GET /v1/drift`).
+
+**Size:** the report has an entry for every file, about 300 bytes of JSON each, so a directory of
+a million files answers about 300 MB, held whole while it is written. The text report shows at
+most 50 variants and 10 files of each; `-o json` has every one. Over HTTP, a directory of more
+than 100,000 Parquet files (about 30 MB of report) is refused with `413` before a footer is read:
+run `lakeleto drift` where the files are.
+
+**Over HTTP:** the directory is confined to `--root` as any read is, each of its files included,
+and each again as it is opened: the path a file resolves to must be under the root, that path is
+the one opened, and on Linux the opened file's own path is read back and checked as well, so a
+link put in the directory after it was listed leads nowhere outside the root (off Linux, or with
+no `/proc`, one swapped in at the instant between that check and the open still would). A file
+refused there
+refuses the whole drift (`403`); one that is gone by then is listed as unreadable. A drift takes
+one of the two places a diff takes ([Diff over HTTP](#diff-over-http)): another is refused with
+`429`. Footers are read on up to 16 threads, and a server's deadline is checked
+between files. 4,000 files take about 1.7 s from a cold page cache on 4 cores, and about 0.13 s
+warm: a release build over four-column files of 10 rows under `day=/hour=` partitions, one of
+them retyped (the layout `tests/drift.rs`'s ignored `four_thousand_files` writes), with
+`/proc/sys/vm/drop_caches` written before the cold run.
 
 #### Provenance on an export
 
@@ -887,7 +945,8 @@ one minor that changed what a path means: a file literally named `…@latest` is
 that name, and a directory holding a mart is no longer read as one table. `1.6` added
 [`GET /v1/mart`](#a-marts-versions) and `format: "mart"` in a listing. `1.7` added
 [`HEAD /v1/export`](#following-a-mart-head-and-etag), which reads no row, and a mart version's
-`ETag` on its export.
+`ETag` on its export. `1.8` added [`GET /v1/drift`](#schema-drift-across-a-directory), the
+schema variants across a directory's files.
 
 `GET /v1/engines` says what the server is and does:
 

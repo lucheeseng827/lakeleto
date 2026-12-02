@@ -280,6 +280,65 @@ one, otherwise the latest time its log records.
   a ref sent with `--remote-url`, and a store object named with another format (`--format csv`) are
   always taken whole.
 
+### Which files changed shape (`drift`)
+
+A folder of Parquet files written over months is read as one table only while every file agrees on
+its columns' types. When one file says `amount` is a whole number and the rest say a decimal, the
+read fails, and the error names the first pair of files it met. `lakeleto drift` reads every
+file's footer, and no row, and says what the files hold:
+
+```bash
+lakeleto drift orders
+```
+
+```text
+drift      orders  (7 files, 7,000 rows, from their footers: no row read)
+reference  variant 1, day=2026-07-01/part-0.parquet  (the one most files hold; --ref names another)
+variants   3
+
+variant 1 (reference)  5 files, 5,000 rows
+  columns     order_id Int64, amount Float64, status Utf8
+  partitions  day 2026-07-01–2026-07-05 (5 values)
+
+variant 2  1 file, 1,000 rows
+  added       channel Utf8
+  partitions  day=2026-07-06
+  files       day=2026-07-06/part-0.parquet
+
+variant 3  1 file, 1,000 rows
+  retyped     amount: Float64 in the reference, Int32 here
+  added       channel Utf8
+  partitions  day=2026-07-07
+  files       day=2026-07-07/part-0.parquet
+
+conflicts  1 column the files give more than one type, so a read of the directory fails:
+  amount: Float64 in 6 files (first day=2026-07-01/part-0.parquet); Int32 in 1 file (first day=2026-07-07/part-0.parquet)
+
+found      added-column, type-change
+```
+
+- **A variant** is a set of columns, of the same types, in the same order. A file's nullability is
+  not part of it: a read of the folder makes every column nullable.
+- **The reference** is the variant most files hold. `--ref day=2026-07-01/part-0.parquet` names
+  another, by its path below the folder or as a path to it.
+- **In CI**, `--fail-on` exits 3 on the kinds it names: `added-column`, `removed-column`,
+  `type-change` (a column the files give two types: the read would fail), `column-order`,
+  `unreadable` (a file whose footer could not be read), or `schema` and `any`. Without it, drift
+  reports and exits 0. Columns that have only been added over time are healthy. To gate on a
+  column going missing without failing on that, name the oldest file:
+
+  ```bash
+  lakeleto drift orders --ref day=2026-07-01/part-0.parquet --fail-on type-change,removed-column
+  ```
+
+  Against the oldest file, a new column reads as added, not as missing from every older file.
+- **`-o json`** writes the whole report, every file with its variant, rows, bytes and partition
+  values. It carries `format_version: 1`, so a tool that keeps reports to compare later can tell
+  one of another version.
+- **What it reads:** a local folder of Parquet files, the same files a read of it reads. A Delta or
+  Iceberg table's columns are its metadata's (`lakeleto diff t@1 t@2` compares two of its
+  versions), and an object-store prefix is not read yet.
+
 ### Is the table still what it was? (`check`)
 
 `lakeleto check` is a gate for a CI job or a pipeline step: it measures a table and compares it

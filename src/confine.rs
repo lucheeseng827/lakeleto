@@ -107,6 +107,55 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
     Ok(())
 }
 
+/// Open the file at `path`, a member a directory read reaches, confined to `root`: the check is
+/// made as the file is opened, not only when its directory was listed ([`members`]), so a link put
+/// in a member's place since is not followed out of the root. No check without a root.
+///
+/// - The path is resolved, links and all, and must lie under `root`: the uniform refusal if not.
+/// - The resolved path is what is opened, so a member swapped for a link after it resolved is not
+///   followed.
+/// - On Linux, the opened file's own path (`/proc/self/fd`) is checked under `root` too, so a
+///   directory on the way swapped for a link in that instant is caught. Where that path cannot be
+///   read (no `/proc`), and on other systems, the check before the open is the one made.
+/// - A member that is not there (gone since its directory was listed) is that `io` error, which a
+///   caller may report as it reports any unreadable file. A link that resolves to nothing is
+///   refused uniformly: where it points is not told.
+pub fn open(root: Option<&Path>, path: &Path) -> Result<std::fs::File> {
+    let Some(root) = root else {
+        return Ok(std::fs::File::open(path)?);
+    };
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        // Not there at all: no link to follow, and nothing outside the root told.
+        Err(e) if std::fs::symlink_metadata(path).is_err() => return Err(e.into()),
+        Err(_) => return Err(out_of_root()),
+    };
+    if !real.starts_with(root) {
+        return Err(out_of_root());
+    }
+    let file = std::fs::File::open(&real)?;
+    opened_within(root, &file)?;
+    Ok(file)
+}
+
+/// Whether an opened file is under `root`, by its own path: Linux's `/proc/self/fd`.
+#[cfg(target_os = "linux")]
+fn opened_within(root: &Path, file: &std::fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    match std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+        Ok(real) if real.starts_with(root) => Ok(()),
+        Ok(_) => Err(out_of_root()),
+        // No /proc to ask: the check before the open stands.
+        Err(_) => Ok(()),
+    }
+}
+
+/// Elsewhere the check before the open is the one made.
+#[cfg(not(target_os = "linux"))]
+fn opened_within(_: &Path, _: &std::fs::File) -> Result<()> {
+    Ok(())
+}
+
 /// Canonicalize `path` and require it under `root`; refuse (uniformly) on escape or any failure.
 fn canonical(root: &Path, path: &Path) -> Result<()> {
     match std::fs::canonicalize(path) {
@@ -235,5 +284,47 @@ mod tests {
         // Without the escaping member, the dataset is fine.
         std::fs::remove_file(dataset.join("part-2.parquet")).unwrap();
         assert!(members(Some(&root), &source).is_ok());
+    }
+
+    /// A member is opened only under the root: a link out is refused, a file that is not there is
+    /// its own `io` error, a link to nothing is refused without saying where it pointed, and
+    /// without a root anything opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_is_opened_only_under_the_root() {
+        let (_dir, root) = scratch();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::write(root.join("in"), "i").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("out")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+
+        assert!(open(Some(&root), &root.join("in")).is_ok());
+        assert!(is_out_of_root(
+            open(Some(&root), &root.join("out")).map(|_| ())
+        ));
+        assert!(is_out_of_root(
+            open(Some(&root), &root.join("dangling")).map(|_| ())
+        ));
+        let gone = open(Some(&root), &root.join("gone")).unwrap_err();
+        assert!(matches!(gone, EngineError::Io(_)), "{gone}");
+        assert!(open(None, &root.join("out")).is_ok());
+    }
+
+    /// The opened file's own path is checked too: a file opened outside the root is refused,
+    /// whatever path reached it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_opened_file_is_checked_by_its_own_path() {
+        let (_dir, root) = scratch();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::write(root.join("in"), "i").unwrap();
+        let file = std::fs::File::open(&secret).unwrap();
+        assert!(is_out_of_root(opened_within(&root, &file)));
+        let file = std::fs::File::open(root.join("in")).unwrap();
+        assert!(opened_within(&root, &file).is_ok());
     }
 }

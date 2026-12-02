@@ -50,9 +50,12 @@
 //!   URL reads does and never comes back to a value it had: a dashboard reading `<mart>@latest`
 //!   asks a `HEAD` before each refresh and reads the rows only when it moved. Sent for a mart's
 //!   version only, and only when it can be made; a client must not require it.
+//! - `1.8` — `GET /v1/drift?path=&ref=`: the schema variants across a directory of Parquet files,
+//!   read from their footers, as `lakeleto drift -o json` prints them ([`crate::drift`]). A client
+//!   shows it only when `GET /v1/engines` lists it in `endpoints`.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.7";
+pub const PROTOCOL_VERSION: &str = "1.8";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -265,7 +268,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 7)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 8)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

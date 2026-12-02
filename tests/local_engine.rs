@@ -2480,3 +2480,73 @@ fn a_sorted_sql_window_keeps_ties_in_file_order_across_batches_and_files() {
         }
     }
 }
+
+/// Under a root (a server's `--root`), each file a directory read opens is confined to it as it is
+/// opened, not only when the directory was listed: a link to a Parquet file outside the root,
+/// with the same columns, so only the check can tell it from a member, is refused by the schema,
+/// the window and SQL over the directory alike. Nothing here confines the listing first, so the
+/// check at the open is the only one made. Without a root the same directory reads, link and all.
+#[cfg(unix)]
+#[test]
+fn a_directory_read_under_a_root_confines_each_file_as_it_is_opened() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = std::fs::canonicalize(root.path()).unwrap();
+    let data = root_path.join("t");
+    std::fs::create_dir_all(&data).unwrap();
+    let column = || vec![Field::new("id", DataType::Int64, true)];
+    let ids = |v: Vec<i64>| vec![Arc::new(Int64Array::from(v)) as ArrayRef];
+    write_pq(&data.join("a.parquet"), column(), ids(vec![1, 2]));
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.parquet");
+    write_pq(&secret, column(), ids(vec![42]));
+    std::os::unix::fs::symlink(&secret, data.join("b.parquet")).unwrap();
+
+    let source = Source::detect(&data).unwrap();
+    let engine = LocalReaderEngine::default();
+    let within = RequestContext::detached().with_root(Some(&root_path));
+    let refused = |what: &str, r: Result<(), lakeleto::EngineError>| {
+        let err = r.expect_err(what);
+        assert!(
+            matches!(err, lakeleto::EngineError::Forbidden(_)),
+            "{what}: {err}"
+        );
+    };
+    refused("schema", engine.schema(&within, &source).map(|_| ()));
+    refused("preview", engine.preview(&within, &source, 10).map(|_| ()));
+    #[cfg(feature = "sql")]
+    {
+        let named = [lakeleto::engine::NamedSource {
+            name: "t".to_string(),
+            source: source.clone(),
+        }];
+        let sql = lakeleto::engine::sql::DataFusionEngine::new();
+        refused(
+            "sql",
+            sql.query(&within, "SELECT count(*) FROM t", &named)
+                .map(|_| ()),
+        );
+        sql.query(
+            &RequestContext::detached(),
+            "SELECT count(*) FROM t",
+            &named,
+        )
+        .expect("without a root, SQL reads the directory");
+    }
+
+    // Without a root, as a command reads, the link is followed: the check is what refused.
+    let ctx = RequestContext::detached();
+    assert_eq!(engine.schema(&ctx, &source).unwrap().row_count, Some(3));
+    assert_eq!(
+        engine
+            .preview(&ctx, &source, 10)
+            .unwrap()
+            .batches
+            .iter()
+            .map(|b| b.num_rows())
+            .sum::<usize>(),
+        3
+    );
+    // With the link gone, the directory reads under the root.
+    std::fs::remove_file(data.join("b.parquet")).unwrap();
+    assert_eq!(engine.schema(&within, &source).unwrap().row_count, Some(2));
+}

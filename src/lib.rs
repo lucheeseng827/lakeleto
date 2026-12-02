@@ -40,6 +40,8 @@ pub mod context;
 #[cfg(feature = "serve")]
 pub mod desktop;
 pub mod diff;
+/// `lakeleto drift`: the schema variants across the files of a Parquet dataset directory.
+pub mod drift;
 pub mod engine;
 pub mod error;
 /// `lakeleto flight`: the tables named on its command line, read-only, to Flight SQL clients.

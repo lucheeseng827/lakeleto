@@ -334,7 +334,7 @@ impl Column {
                         Some(Cap::Distinct) => format!(
                             "more than {} distinct values on the {label} side: its most frequent \
                              are not known",
-                            thousands(DISTINCT_CAP)
+                            thousands(DISTINCT_CAP as u64)
                         ),
                         Some(Cap::Bytes) => format!(
                             "its distinct values on the {label} side outgrew the {} MiB a diff \
@@ -429,7 +429,7 @@ fn count_values(
 }
 
 /// `n` with a comma between each three digits: `50,000`.
-fn thousands(n: usize) -> String {
+pub(crate) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -574,6 +574,16 @@ pub(crate) fn over_sql(
 
 #[cfg(test)]
 mod tests {
+    use super::thousands;
+
+    #[test]
+    fn thousands_are_grouped() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
     use super::*;
     use arrow_array::{BooleanArray, Date32Array, Float64Array, Int64Array, StringArray};
     use arrow_schema::{Field, Schema};

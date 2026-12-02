@@ -197,6 +197,9 @@ pub struct RequestContext {
     /// Whether this caller may read a mart's unpromoted versions ([`crate::mart`]): the CLI's
     /// `--unpromoted`, and nothing a server sets.
     unpromoted: bool,
+    /// The directory this caller's reads are confined to: a server's `--root`. Each file a
+    /// directory read opens is checked against it as it is opened ([`crate::confine::open`]).
+    root: Option<Arc<std::path::Path>>,
 }
 
 impl RequestContext {
@@ -304,6 +307,18 @@ impl RequestContext {
     /// Whether this caller may read a mart's unpromoted versions.
     pub fn unpromoted(&self) -> bool {
         self.unpromoted
+    }
+
+    /// Confine the files this caller's directory reads open to `root`, a canonical directory: a
+    /// server's `--root`. `None` confines nothing, as a one-shot command reads.
+    pub fn with_root(mut self, root: Option<&std::path::Path>) -> Self {
+        self.root = root.map(Arc::from);
+        self
+    }
+
+    /// The directory this caller's reads are confined to, if any.
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
     }
 
     /// What this caller may connect to a database as, if the caller said.

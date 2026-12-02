@@ -2163,7 +2163,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.7");
+    assert_eq!(engines["protocol"], "1.8");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);
@@ -3750,6 +3750,194 @@ async fn diff_endpoint_refuses_what_the_command_refuses() {
     let (status, body) = get_json(&format!("/v1/diff?left={a}&right={a}&key=id")).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert!(body["error"].as_str().unwrap().contains("sql"), "{body}");
+}
+
+// ---- GET /v1/drift --------------------------------------------------------------------------
+
+/// A one-column Parquet file of `t` at `path`, its directories made.
+fn write_typed_parquet(path: &std::path::Path, t: arrow_schema::DataType) {
+    use arrow_array::{new_null_array, RecordBatch};
+    use arrow_schema::{Field, Schema};
+    let schema = Arc::new(Schema::new(vec![Field::new("amount", t.clone(), true)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![new_null_array(&t, 2)]).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// `/v1/drift` answers with the report `lakeleto drift -o json` prints for the same directory,
+/// field for field, names the file, the column, both types and the partition, and the server lists
+/// it among its endpoints.
+#[tokio::test]
+async fn drift_endpoint_answers_what_lakeleto_drift_reports() {
+    use arrow_schema::DataType;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("events");
+    for day in ["01", "02", "03"] {
+        write_typed_parquet(
+            &data.join(format!("day={day}/p.parquet")),
+            DataType::Float64,
+        );
+    }
+    write_typed_parquet(&data.join("day=04/p.parquet"), DataType::Int32);
+
+    let (status, report) = get_json(&format!(
+        "/v1/drift?path={}",
+        enc(&data.display().to_string())
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let direct = lakeleto::drift::drift(
+        &RequestContext::detached(),
+        &lakeleto::Source::resolve(&data, None).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report, serde_json::to_value(&direct).unwrap());
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["scanned_rows"], 0);
+    let conflict = &report["conflicts"][0];
+    assert_eq!(conflict["column"], "amount");
+    assert_eq!(conflict["types"][0]["data_type"], "Float64");
+    assert_eq!(conflict["types"][1]["data_type"], "Int32");
+    assert_eq!(conflict["types"][1]["first_file"], "day=04/p.parquet");
+    let odd = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "day=04/p.parquet")
+        .unwrap();
+    assert_eq!(odd["partitions"][0]["value"], "04");
+
+    // `ref` names the file the others are compared with, by its path below the directory.
+    let (status, named) = get_json(&format!(
+        "/v1/drift?path={}&ref={}",
+        enc(&data.display().to_string()),
+        enc("day=04/p.parquet")
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{named}");
+    assert_eq!(named["reference"]["chosen"], "named");
+    assert_eq!(named["reference"]["file"], "day=04/p.parquet");
+
+    let (_, engines) = get_json("/v1/engines").await;
+    assert!(
+        engines["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().starts_with("GET /v1/drift")),
+        "{engines}"
+    );
+}
+
+/// What `/v1/drift` refuses: no `path`; a single file; an object-store prefix; a `ref` that is not
+/// one of the directory's files, a path outside it among them, which is matched by name and never
+/// opened.
+#[tokio::test]
+async fn drift_endpoint_refuses_what_it_cannot_read() {
+    use arrow_schema::DataType;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("t");
+    write_typed_parquet(&data.join("a.parquet"), DataType::Int64);
+    let outside = tempfile::tempdir().unwrap();
+    let stray = outside.path().join("x.parquet");
+    write_typed_parquet(&stray, DataType::Int64);
+    let d = enc(&data.display().to_string());
+
+    for (query, says) in [
+        (String::new(), "needs `path`"),
+        (
+            format!(
+                "path={}",
+                enc(&data.join("a.parquet").display().to_string())
+            ),
+            "is one file",
+        ),
+        (
+            format!("path={d}&ref={}", enc(&stray.display().to_string())),
+            "not one of the dataset's files",
+        ),
+        (
+            format!("path={d}&ref=../t/a.parquet"),
+            "not one of the dataset's files",
+        ),
+    ] {
+        let (status, body) = get_json(&format!("/v1/drift?{query}")).await;
+        assert!(status.is_client_error(), "{query}: {status} {body}");
+        assert!(
+            body["error"].as_str().unwrap_or_default().contains(says),
+            "{query}: {body}"
+        );
+    }
+    let (status, body) = get_json("/v1/drift?path=s3%3A%2F%2Fbucket%2Fevents%2F").await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not yet of an object store's"),
+        "{body}"
+    );
+}
+
+/// Under `--root`, a directory outside it is refused as any read is, and so is a directory inside
+/// it whose files lead out of it: each of its files is confined, a symlinked one included.
+#[cfg(unix)]
+#[tokio::test]
+async fn drift_endpoint_is_confined_to_the_root() {
+    use arrow_schema::DataType;
+    let root = tempfile::tempdir().unwrap();
+    let inside = root.path().join("in");
+    write_typed_parquet(&inside.join("a.parquet"), DataType::Int64);
+    let other = tempfile::tempdir().unwrap();
+    let out = other.path().join("out");
+    write_typed_parquet(&out.join("b.parquet"), DataType::Int64);
+
+    let app = || app_root(root.path().to_path_buf());
+    let (status, body) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&inside.display().to_string())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&out.display().to_string())),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a directory outside the root"
+    );
+
+    std::os::unix::fs::symlink(out.join("b.parquet"), inside.join("leak.parquet")).unwrap();
+    let (status, _) = get_json_on(
+        app(),
+        &format!("/v1/drift?path={}", enc(&inside.display().to_string())),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a file of it leading out of the root"
+    );
+
+    // An object-store prefix under --root is refused as every reference is there: the root is
+    // local paths only, and the refusal is the same whatever is named.
+    let (status, body) = get_json_on(app(), "/v1/drift?path=s3%3A%2F%2Fbucket%2Fevents%2F").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside the server root"),
+        "{body}"
+    );
 }
 
 /// A copy of the Delta table delta-rs wrote (versions 2 and 3, from a checkpoint), at `to`.
