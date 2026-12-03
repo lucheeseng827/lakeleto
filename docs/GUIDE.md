@@ -11,8 +11,9 @@ no account or server.
 > The prebuilt release binary already includes every optional engine (`serve`,
 > `sql`, `iceberg`, `object-store`, `catalog`, `delta`, the `sqlite`/`postgres`/`mysql`
 > database connectors, and `remote`, a client for another Lakeleto server) on top of the
-> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), data contracts
-> (`contracts`, from 0.6) and the zstd, bzip2, xz and Brotli decoders (`compression`), so the commands below
+> built-in `local` reader, the MCP server (`mcp`), Parquet output (`parquet-out`), the zstd,
+> bzip2, xz and Brotli decoders (`compression`) and, from 0.6.0, data contracts (`contracts`) and
+> the ZIP, spreadsheet and XML readers (`zip`, `excel`, `xml`), so the commands below
 > are just `lakeleto …` — no `--features` flag needed. If you build from source, add
 > `--features serve,sql,iceberg,object-store,catalog,delta,sqlite,postgres,mysql,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`.
 
@@ -843,6 +844,11 @@ dagpane run revenue.dagpane.toml      # serves the dashboard at http://127.0.0.1
   last good version. To show one version for good, as a pack does, put the version's file in the URL in
   place of `@latest`.
 - **Nothing promoted, nothing offered.** While `@latest` names no version the button is off.
+- **The file names where the mart is.** Its URL holds the server's address and the mart's path on
+  the server, the one its tab was opened by (`/srv/tables/marts/revenue@latest`, percent-encoded),
+  so whoever reads the file learns that much of the server's folders. Share it as you would the
+  server's address. It holds no token: with one set, `bearer_env` names the variable dagpane reads
+  it from.
 - **A table, to start.** A mart has no chart of its own, so the pane is the mart as a table; the
   file says how to make it a bar or a line.
 - **Whole or refused.** An export holds at most 1,000,000 rows and says nothing when a table has

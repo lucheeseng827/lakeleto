@@ -14,7 +14,7 @@ locked-down CI runner. (`.tsv` is read tab-delimited; `--format tsv` forces it f
 [![Image size](https://img.shields.io/docker/image-size/mancube/lakeleto?sort=semver&label=image)](https://hub.docker.com/r/mancube/lakeleto)
 [![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-informational)](https://github.com/lucheeseng827/lakeleto/releases)
 
-**Status: released.** The current release is **0.5.1** (2026-12-02). Each tagged release
+**Status: released.** The current release is **0.6.0** (2026-12-02). Each tagged release
 publishes:
 - signed binaries for Linux (musl, `x86_64` and `aarch64`), macOS (`x86_64` and `aarch64`) and
   Windows (`x86_64`), a macOS `.dmg` and a Windows `.msi`, with `SHA256SUMS` and an SBOM, on the
@@ -38,9 +38,9 @@ remote`).
 `lakeleto serve` opens the workspace in a browser: a virtualized grid over the file, its schema
 and column profiles with each column's distribution, and a SQL tab that charts its answer, with
 saved sources, saved queries, variables and a run history. A mart opens on its versions. The UI
-is embedded in the binary, so it works offline. The profile, the charts and the mart are of the
-unreleased 0.6 (built before its version bump, so its header still says 0.5.0) reading 6,000
-sample orders; the rest are of 0.4.0 reading a folder of Parquet, CSV and TSV files.
+is embedded in the binary, so it works offline. The profile, the charts and the mart are of a
+0.6.0 build from before its version bump, whose header still reads 0.5.0, reading 6,000 sample
+orders; the rest are of 0.4.0 reading a folder of Parquet, CSV and TSV files.
 
 | Grid — virtualized, with per-column filters and sorting done by the server | Schema — every column's type and nullability | Profile — nulls, distinct values, min and max, and each column's distribution |
 |---|---|---|

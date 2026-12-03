@@ -577,7 +577,7 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 
 The release binaries and the published image are built with
 `--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`
-(`contracts` from 0.6), and the Windows and macOS installers add `desktop`. The container image the
+(`contracts`, `zip`, `excel` and `xml` from 0.6.0), and the Windows and macOS installers add `desktop`. The container image the
 [`Dockerfile`](../Dockerfile) builds from source has
 `--features serve,sql,iceberg,object-store,catalog,mcp,compression`.
 
@@ -1341,7 +1341,8 @@ refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows
 stops at that many rows without saying so, and dagpane refuses one that may have been cut. A
 server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
 right. It is offered only while `@latest` names a version, and reads nothing else to write the
-file. The tab writes
+file. The file names the server's address and the mart's path on the server, as `/v1/mart`
+gives it (the path the tab was opened by); it holds no token. The tab writes
 nothing: a version is withdrawn with `lakeleto create-table <mart> --withdraw <version>`.
 
 #### A mart's version on an export

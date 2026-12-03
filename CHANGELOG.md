@@ -6,6 +6,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+Query and present: a chart of a SQL result, distributions in Profile, Save as table from the SQL
+tab, "Open in dagpane", and marts, tables refreshed by versions that a dashboard follows
+([guide](docs/GUIDE.md#refresh-a-table-every-day-a-mart)). Also in this release: DuckLake catalogs,
+SigV4-signed REST catalogs (Glue, S3 Tables), open data as it is downloaded (ZIP, Excel,
+OpenDocument, XML), a Parquet folder's schema drift, and `--root` confining each file of a folder as
+it is opened. The release binaries gain `contracts`, `zip`, `excel` and `xml`.
+
 ### Security
 - **A DuckLake catalog's Postgres off this machine is reached over verified TLS only.** Its
   connections are `sslmode=verify-full` whatever `metadata` (or `PGSSLMODE`) asks, never sqlx's
@@ -374,13 +383,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A mart's directory is not read as one table**, nor is a directory holding one: a directory is
   read with every Parquet file under it, which would union every version. And no table is written
   inside a mart (`409` from `POST /v1/tables`).
-- **The protocol is `1.5`**: `@latest`, the `403` for an unpromoted version, and the
-  `lakeleto-mart` header.
+- **The protocol is `1.8`** (0.5.x speaks `1.3`), each step a new minor:
+  - `1.4`: distributions in a profile, a chart saved on a query, and a saved query's export;
+  - `1.5`: `@latest`, the `403` for an unpromoted version, and the `lakeleto-mart` header;
+  - `1.6`: `GET /v1/mart`, and format `mart` in `GET /v1/list`;
+  - `1.7`: `HEAD /v1/export`, and a mart version's `ETag`;
+  - `1.8`: `GET /v1/drift`.
 
 ### Fixed
-- **A DuckLake catalog's refusal no longer names a version.** It said the type "arrives in
-  Lakeleto 0.5.0", and 0.5.0 shipped without it. It now says `ducklake` is not read yet, and that
-  this release reads `rest` catalogs.
 - **A `UNION ALL` with a literal row can be kept as a table.** `create-table` and
   `POST /v1/tables` refused one: `a batch of the result does not have the result's columns`. When
   the literal changed a column's type (`SELECT id FROM t UNION ALL SELECT 2.5`), `query --out`
@@ -1563,7 +1573,8 @@ one pluggable trait.
 - Release scaffolding: `LICENSE` (Apache-2.0), `NOTICE`, `CONTRIBUTING.md` (DCO),
   `SECURITY.md`, `CODE_OF_CONDUCT.md`, and this changelog.
 
-[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.4.0...v0.4.1
