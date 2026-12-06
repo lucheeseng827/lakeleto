@@ -16,24 +16,7 @@ and serves the page that browses it. It owns the read-and-render hop and nothing
 no cluster, no daemon, no coordinator, no write path. One process reads the bytes and
 serves the UI.
 
-```
-   SOURCES                 LAKELETO serve                THE UI
-   (tables & files)        (this image)                 (your browser)
-
- ┌──────────────┐
- │ Local files  │──┐   .parquet .csv .json .arrow
- │ (disk · CI)  │  │
- └──────────────┘  │
- ┌──────────────┐  │     ┌───────────────┐
- │ Iceberg ·    │──┼───▶ │ lakeleto serve │      ┌──────────────────┐
- │ Delta tables │  │     │ Engine trait  │      │ your browser:    │
- └──────────────┘  │     │ reads + serves│───▶  │ virtualized grid │
- ┌──────────────┐  │     │ embedded SPA  │      │ schema·profile·  │
- │ Object store │──┘     │ + /v1/* JSON  │      │ SQL tabs         │
- │ (BYO creds)  │ s3://  └───────┬───────┘      └──────────────────┘
- └──────────────┘ gs:// az://    │
-                                 └──▶ export .csv / .json / .parquet
-```
+![lakeleto serve reads local files, Iceberg and Delta tables, and object-store URIs through one Engine trait, serves an embedded single-page UI and /v1/* JSON to your browser's virtualized grid with schema, profile and SQL tabs, and exports the current view to CSV, JSON or Parquet.](https://mancube.net/assets/dockerhub/lakeleto.svg)
 
 - **Upstream** — anything Lakeleto can open as a table: local Parquet, CSV/TSV, JSON or
   Arrow IPC files (text gzip-, zstd-, bzip2- or xz-compressed too), an Iceberg table
