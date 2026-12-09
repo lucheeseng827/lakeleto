@@ -73,6 +73,16 @@ pub fn named(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
     })
 }
 
+/// A name [`named`] gave, as it is sent: its parts joined by `/` whatever the server's system,
+/// so a client reads `sub/a.csv` from a server on Windows as from one on Linux, and can send it
+/// back to either.
+pub fn wire_name(name: &Path) -> String {
+    name.iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// `listing`, of a folder read under `root`, with the folder, its parent and its entries
 /// [`named`] from the root, and no parent for the root itself: what is above it can't be read.
 /// As listed when there is no root.
@@ -95,14 +105,14 @@ pub fn named_listing(
             Err(_) => named(root, Path::new(&entry.path)),
         };
         if let Some(name) = name {
-            entry.path = name.display().to_string();
+            entry.path = wire_name(&name);
         }
     }
     listing.parent = (!top).then(|| match dir.parent() {
-        Some(up) if !up.as_os_str().is_empty() => up.display().to_string(),
+        Some(up) if !up.as_os_str().is_empty() => wire_name(up),
         _ => ".".to_string(),
     });
-    listing.dir = dir.display().to_string();
+    listing.dir = wire_name(&dir);
     listing
 }
 
@@ -645,6 +655,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         (dir, root)
+    }
+
+    /// A name is sent with `/` between its folders on every system: a path joined natively (with
+    /// `\` on Windows) goes out as a Linux server would send it. Only Windows tells the two apart.
+    #[test]
+    fn a_name_is_sent_with_slashes_on_every_system() {
+        let name = Path::new("archive").join("2026").join("old.csv");
+        assert_eq!(wire_name(&name), "archive/2026/old.csv");
+        assert_eq!(wire_name(Path::new(".")), ".");
+        assert_eq!(wire_name(Path::new("a.csv")), "a.csv");
+        #[cfg(windows)]
+        assert_eq!(wire_name(Path::new(r"archive\old.csv")), "archive/old.csv");
+
+        // A listing of a folder two down names its entries, itself and its parent so.
+        let (_dir, root) = scratch();
+        let deep = root.join("archive").join("2026");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("old.csv"), "a\n1\n").unwrap();
+        let listing = crate::source::list_dir(&deep.to_string_lossy()).unwrap();
+        let named = named_listing(listing, Some(&root));
+        assert_eq!(named.dir, "archive/2026");
+        assert_eq!(named.parent.as_deref(), Some("archive"));
+        let paths: Vec<&str> = named.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["archive/2026/old.csv"]);
     }
 
     #[test]

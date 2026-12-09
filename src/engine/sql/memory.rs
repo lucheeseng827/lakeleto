@@ -173,8 +173,9 @@ pub(super) fn or_out_of_memory(e: EngineError) -> EngineError {
     }
 }
 
-/// The machine's memory as this process may use it: the smaller of its cgroup's limit and the
-/// physical memory, on Linux; the physical memory on macOS. `None` where it cannot be read.
+/// The machine's memory as this process may use it: the smaller of its cgroup's limit (its own
+/// cgroup's, or a tighter one above it: [`cgroup_limit`]) and the physical memory, on Linux; the
+/// physical memory on macOS. `None` where it cannot be read.
 ///
 /// Public so a server that runs several queries at once can split it between them, as the
 /// plane does, rather than give each the half [`SqlMemory::default`] gives one.
@@ -184,13 +185,9 @@ pub fn machine_memory() -> Option<usize> {
         let total = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|text| meminfo_total(&text));
-        let cgroup = [
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ]
-        .iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| text.trim().parse::<usize>().ok());
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let cgroup = cgroup_limit(std::path::Path::new("/sys/fs/cgroup"), &own, &mounts);
         match (total, cgroup) {
             (Some(total), Some(cgroup)) => Some(total.min(cgroup)),
             (total, cgroup) => total.or(cgroup),
@@ -219,6 +216,99 @@ pub fn machine_memory() -> Option<usize> {
     }
 }
 
+/// The memory limit this process is held to, from the cgroup filesystem mounted at `mount`
+/// (`/sys/fs/cgroup`): the smallest of the limits on its own cgroup and each one above it, as the
+/// kernel applies them. `own` is `/proc/self/cgroup`'s text, which names the process's cgroup:
+/// `0::<path>` under cgroup v2, `<n>:<controllers>:<path>` for v1's memory controller. `mounts`
+/// is `/proc/self/mountinfo`'s, which says which cgroup each mount shows at its root.
+///
+/// The mount's root is always read. In a container with a cgroup namespace of its own the process
+/// is there, and that is its limit; so too in one given a mount of its own cgroup, the cgroup
+/// `own` names being the mount's root. A cgroup below the root (systemd's `MemoryMax=`, a container
+/// sharing the host's namespace, or a worker under a container's own cgroup) is read where the
+/// mount shows it, as are those between it and the root. A limit of `max` (v2) is none; v1's
+/// "none" is a number past any machine, which the physical memory then bounds.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_limit(mount: &std::path::Path, own: &str, mounts: &str) -> Option<usize> {
+    use std::path::{Component, Path, PathBuf};
+
+    // The cgroup a mount at `at` shows at its root: the last mount there of v2's hierarchy, or of
+    // one with v1's memory controller, in mountinfo's `<id> <parent> <dev> <root> <mount point>
+    // <options> [<tag>…] - <type> <source> <super options>`. Unlisted, it is the hierarchy's `/`.
+    // (A path with a space or the like is written escaped, matches nothing and reads as `/`.)
+    let shown = |at: &Path, v1: bool| -> String {
+        mounts
+            .lines()
+            .filter_map(|line| {
+                let (mount, fs) = line.split_once(" - ")?;
+                let mut mount = mount.split(' ').skip(3);
+                let (root, point) = (mount.next()?, mount.next()?);
+                let mut fs = fs.split(' ');
+                let (kind, options) = (fs.next()?, fs.nth(1).unwrap_or_default());
+                let cgroup = if v1 {
+                    kind == "cgroup" && options.split(',').any(|o| o == "memory")
+                } else {
+                    kind == "cgroup2"
+                };
+                (cgroup && Path::new(point) == at).then(|| root.to_string())
+            })
+            .next_back()
+            .unwrap_or_else(|| "/".to_string())
+    };
+
+    // The folders from the process's cgroup up to the mount's root, the root included: `path`'s
+    // part below the cgroup the mount shows. A path not plainly below it (a cgroup outside this
+    // namespace shows as `/../…`; one outside the mount's own cgroup is not there) reads the root
+    // alone.
+    fn upwards(root: &Path, shown: &str, path: &str) -> Vec<PathBuf> {
+        let parts: Option<Vec<_>> = Path::new(path).strip_prefix(shown).ok().and_then(|below| {
+            below
+                .components()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .map(|c| match c {
+                    Component::Normal(part) => Some(part),
+                    _ => None,
+                })
+                .collect()
+        });
+        let mut at = root.to_path_buf();
+        let mut folders = vec![at.clone()];
+        for part in parts.unwrap_or_default() {
+            at.push(part);
+            folders.push(at.clone());
+        }
+        folders
+    }
+
+    let mut v2 = "/";
+    let mut v1 = "/";
+    for line in own.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if id == "0" && controllers.is_empty() {
+            v2 = path;
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1 = path;
+        }
+    }
+    let v1_root = mount.join("memory");
+    upwards(mount, &shown(mount, false), v2)
+        .into_iter()
+        .map(|folder| folder.join("memory.max"))
+        .chain(
+            upwards(&v1_root, &shown(&v1_root, true), v1)
+                .into_iter()
+                .map(|folder| folder.join("memory.limit_in_bytes")),
+        )
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .filter_map(|text| text.trim().parse::<usize>().ok())
+        .min()
+}
+
 /// `MemTotal` in `/proc/meminfo`'s text, in bytes.
 #[cfg(any(target_os = "linux", test))]
 fn meminfo_total(text: &str) -> Option<usize> {
@@ -242,6 +332,159 @@ mod tests {
         let text = "MemTotal:       16473296 kB\nMemFree:  1 kB\n";
         assert_eq!(meminfo_total(text), Some(16_473_296 * 1024));
         assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
+    }
+
+    /// A cgroup filesystem under `dir`: each `(path, file, limit)` written, its folders made.
+    fn cgroups(dir: &std::path::Path, files: &[(&str, &str, &str)]) {
+        for (path, file, limit) in files {
+            let at = dir.join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join(file), format!("{limit}\n")).unwrap();
+        }
+    }
+
+    const GIB: usize = 1024 * 1024 * 1024;
+
+    /// A service given a limit of its own (systemd's `MemoryMax=`, or a container sharing the
+    /// host's cgroup namespace) is held to it, not to the root's `max`, which would leave it the
+    /// host's memory and a pool it is killed before it fills.
+    #[test]
+    fn the_limit_is_the_cgroup_the_process_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[
+                ("/", "memory.max", "max"),
+                ("/system.slice", "memory.max", "max"),
+                ("/system.slice/lake.service", "memory.max", "1073741824"),
+            ],
+        );
+        let own = "0::/system.slice/lake.service\n";
+        assert_eq!(cgroup_limit(dir.path(), own, ""), Some(GIB));
+    }
+
+    /// Limits nest: a folder above the process's that is tighter is the one that holds.
+    #[test]
+    fn a_tighter_limit_above_the_process_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[
+                ("/", "memory.max", "max"),
+                ("/batch", "memory.max", "536870912"),
+                ("/batch/lake", "memory.max", "max"),
+            ],
+        );
+        assert_eq!(
+            cgroup_limit(dir.path(), "0::/batch/lake\n", ""),
+            Some(GIB / 2)
+        );
+    }
+
+    /// In a container with a cgroup namespace of its own, the process's cgroup is the mount's
+    /// root, and its limit is there.
+    #[test]
+    fn a_containers_limit_is_at_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(dir.path(), &[("/", "memory.max", "2147483648")]);
+        assert_eq!(cgroup_limit(dir.path(), "0::/\n", ""), Some(2 * GIB));
+    }
+
+    /// cgroup v1: the memory controller's own line and folder. A container without a namespace
+    /// names its host path, which its mount does not show: the root it does show is its limit.
+    #[test]
+    fn cgroup_v1_reads_the_memory_controllers_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[
+                ("/memory", "memory.limit_in_bytes", "9223372036854771712"),
+                ("/memory/user.slice", "memory.limit_in_bytes", "268435456"),
+            ],
+        );
+        let own = "12:pids:/user.slice\n4:cpu,memory:/user.slice\n";
+        assert_eq!(cgroup_limit(dir.path(), own, ""), Some(GIB / 4));
+
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[("/memory", "memory.limit_in_bytes", "536870912")],
+        );
+        let own = "9:memory:/docker/0123abcd\n";
+        assert_eq!(cgroup_limit(dir.path(), own, ""), Some(GIB / 2));
+    }
+
+    /// `mountinfo` lines for a cgroup filesystem showing the hierarchy from `root`: v2's mounted at
+    /// `dir`, v1's memory controller at `dir/memory`.
+    fn mounted(dir: &std::path::Path, root: &str) -> String {
+        let at = dir.display();
+        format!(
+            "30 24 0:26 {root} {at} rw,nosuid - cgroup2 cgroup2 rw\n\
+             31 24 0:27 {root} {at}/memory rw,nosuid - cgroup cgroup rw,memory\n"
+        )
+    }
+
+    /// A container sharing the host's hierarchy can be given a mount of its own cgroup only
+    /// (`/docker/id` at `/sys/fs/cgroup`) while `/proc/self/cgroup` names the host's path. A
+    /// cgroup below it is found under the mount by the path past the mount's root, so a worker's
+    /// tighter limit is not missed for the container's.
+    #[test]
+    fn a_mount_of_a_cgroup_below_the_root_is_read_from_its_own_root() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[
+                ("/", "memory.max", "8589934592"),
+                ("/worker", "memory.max", "1073741824"),
+            ],
+        );
+        let mounts = mounted(dir.path(), "/docker/id");
+        let own = "0::/docker/id/worker\n";
+        assert_eq!(cgroup_limit(dir.path(), own, &mounts), Some(GIB));
+        // The mount's own cgroup is its root.
+        assert_eq!(
+            cgroup_limit(dir.path(), "0::/docker/id\n", &mounts),
+            Some(8 * GIB)
+        );
+        // A cgroup the mount does not show reads the root alone.
+        cgroups(dir.path(), &[("/other", "memory.max", "1024")]);
+        assert_eq!(
+            cgroup_limit(dir.path(), "0::/other\n", &mounts),
+            Some(8 * GIB)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[
+                ("/memory", "memory.limit_in_bytes", "8589934592"),
+                ("/memory/worker", "memory.limit_in_bytes", "536870912"),
+            ],
+        );
+        let mounts = mounted(dir.path(), "/docker/id");
+        let own = "9:memory:/docker/id/worker\n";
+        assert_eq!(cgroup_limit(dir.path(), own, &mounts), Some(GIB / 2));
+    }
+
+    /// No limit anywhere is no limit; a path that climbs above the namespace reads the root only.
+    #[test]
+    fn no_limit_is_none_and_a_climbing_path_reads_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        cgroups(
+            dir.path(),
+            &[("/", "memory.max", "max"), ("/a", "memory.max", "max")],
+        );
+        assert_eq!(cgroup_limit(dir.path(), "0::/a\n", ""), None);
+        assert_eq!(cgroup_limit(dir.path(), "", ""), None);
+
+        cgroups(
+            dir.path(),
+            &[
+                ("/", "memory.max", "4294967296"),
+                ("/b", "memory.max", "1024"),
+            ],
+        );
+        assert_eq!(cgroup_limit(dir.path(), "0::/../b\n", ""), Some(4 * GIB));
     }
 
     #[test]

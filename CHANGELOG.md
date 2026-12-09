@@ -171,8 +171,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a traced server answers byte for byte as an untraced one. The collector is `https`, or
   `http` to this machine only. Not in the release binaries yet.
 - **SQL queries spill to disk instead of growing without end.** A query's sorts, aggregates and
-  joins hold at most `--sql-memory` (`LAKELETO_SQL_MEMORY`), by default half the machine's memory.
-  Past it a sort or an aggregate writes to `--spill-dir` (`LAKELETO_SPILL_DIR`, by default the
+  joins hold at most `--sql-memory` (`LAKELETO_SQL_MEMORY`), by default half the machine's memory,
+  or of the process's cgroup limit where that is smaller: a container's, or a cgroup below the
+  root such as a systemd service's `MemoryMax=`, the tightest from the process's own cgroup up
+  (found where its mount shows it, a container given a mount of its own cgroup included). Past it
+  a sort or an aggregate writes to `--spill-dir` (`LAKELETO_SPILL_DIR`, by default the
   system's temporary directory) and finishes with every row; a join, which cannot spill, stops
   with a `too large` error (HTTP 413) naming the flag. `--sql-memory unlimited` keeps the old
   behaviour. An `ORDER BY` over 600,000 rows under an 8 MiB limit held 11 MB at most, against
@@ -309,7 +312,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dir`, `parent` and entries, MCP's `list`, `GET /v1/info`'s `path` and `GET /v1/drift`'s
   `dataset` were absolute, so an answer said where the root sits on the server's machine. A
   listing of `/srv/lake/sales` is now `dir: "sales"` with `sales/orders.parquet` in it, however
-  the folder was asked for; the root itself is `.`, with no `parent` (protocol `1.13`). The web
+  the folder was asked for; the root itself is `.`, with no `parent` (protocol `1.13`). A name
+  has `/` between its folders whatever the server's system, a server on Windows included. The web
   app's **Open a source** box suggests from such a listing. A relative path reads the root's, so
   each still opens what it names. A workspace run's source, a new table's origin and lineage
   event names stay absolute, as records the server keeps. Without `--root`, nothing changes.

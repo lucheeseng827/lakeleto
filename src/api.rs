@@ -2997,7 +2997,7 @@ async fn list(
 fn shown_path(root: &Option<Arc<PathBuf>>, path: String) -> String {
     match root.as_deref() {
         Some(root) => crate::confine::named(root, Path::new(&path))
-            .map_or(path, |name| name.display().to_string()),
+            .map_or(path, |name| crate::confine::wire_name(&name)),
         None => path,
     }
 }
