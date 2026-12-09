@@ -53,9 +53,36 @@
 //! - `1.8` — `GET /v1/drift?path=&ref=`: the schema variants across a directory of Parquet files,
 //!   read from their footers, as `lakeleto drift -o json` prints them ([`crate::drift`]). A client
 //!   shows it only when `GET /v1/engines` lists it in `endpoints`.
+//! - `1.9` — `GET /v1/files?path=`: the data files a server reads for a table, how many, their
+//!   bytes and when the table last changed, as far as it can tell without reading a row
+//!   ([`crate::engine::TableFiles`]), so `lakeleto check --remote-url` gates on them as a check
+//!   run here does. A client asks it only of a server that says `1.9` or later, and takes an
+//!   older one's files as unknown, as it did before.
+//! - `1.10` — `GET /v1/lineage?path=`: which jobs wrote a table and which read it, as the lineage
+//!   server `serve --lineage-from` names (Marquez or dagron) knows them, as `lakeleto lineage -o
+//!   json` prints them. Listed in `endpoints` only by a server that has a lineage server to ask;
+//!   a client shows it only then.
+//! - `1.11` — `POST /v1/mcp`: the MCP tools of `lakeleto mcp`, on MCP's streamable HTTP
+//!   transport, under the server's token: one JSON-RPC message per request, answered as JSON.
+//!   Listed in `endpoints` by a build with the `mcp` feature.
+//! - `1.12` — under `--root`, a relative path is the root's on every route that takes one (a
+//!   table's `path`, `/v1/list`'s `dir`, `/v1/diff`'s sides, a query's `file` and `tables`, a
+//!   workspace run's `path`), as it already was over `/v1/mcp`; before, it was the server's
+//!   working directory's. And `GET /v1/mart` names the mart and its versions relative to the root
+//!   however the mart was asked for (`.` when the root is the mart), so the names a client keeps,
+//!   a dagpane file's export URL among them, read the same table wherever the server is started.
+//!   With no root, nothing changes. A client sending a relative path to an older server reads
+//!   what that server's working directory holds.
+//! - `1.13` — under `--root`, the paths a server sends back are named from the root, as a client
+//!   names them on the way in: `GET /v1/list`'s `dir`, `parent` and each entry's `path` (`dir` is
+//!   `.` for the root itself, which has no `parent`), `GET /v1/info`'s `path` and
+//!   `GET /v1/drift`'s `dataset`, and MCP's `list` likewise. Before, they were absolute, which
+//!   showed where the root sits on the server's machine. A client that joins an entry's name to
+//!   the folder it typed must accept a `dir` named this way for what it asked (`sub` for
+//!   `/srv/data/sub/`). With no root, nothing changes.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.8";
+pub const PROTOCOL_VERSION: &str = "1.13";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -224,6 +251,104 @@ pub fn parse_scan_query(pairs: &[(String, String)]) -> crate::error::Result<Scan
     })
 }
 
+/// The query pairs [`parse_scan_query`] reads back as `spec`: `offset`, `limit`, `sort` and
+/// `desc`, a `filter` per filter ([`FilterSpec::to_wire`](crate::engine::FilterSpec::to_wire)),
+/// and `cols`. For a client asking a server for a grid window (`GET /v1/rows`), or for the
+/// filters alone (`GET /v1/stats`).
+///
+/// **Refused, before anything is sent, when the grammar cannot carry `spec`.** The parser drops
+/// what it cannot read, so a request it read differently would show other rows than were asked
+/// for, with nothing to say so:
+/// - a filter on a column whose name holds `:` (the parser takes the column up to the first one),
+///   or that has no name;
+/// - a column to show whose name holds `,` (`cols` is a comma-separated list), or that has none;
+/// - a sort on a column with no name;
+/// - a window of no rows, or of more than [`ROWS_MAX_LIMIT`]: a server holds `limit` to
+///   `1..=`[`ROWS_MAX_LIMIT`], so it would read one row for none, and a short window for a long
+///   one. A caller reading a whole table through a window (an export asks for one row past its
+///   cap, and takes fewer as the whole table) would take a short one as complete.
+///
+/// So the pairs are read back through [`parse_scan_query`] itself, the parser every server uses,
+/// and refused unless they say exactly what `spec` does.
+pub fn encode_scan_query(
+    spec: &crate::engine::ScanSpec,
+) -> crate::error::Result<Vec<(&'static str, String)>> {
+    use crate::error::EngineError;
+    // Not the caller's mistake, and not the server's: a window this engine cannot ask for. A
+    // server reading through it answers 501, as it did before the engine asked for windows.
+    let refuse = |op: String| {
+        Err(EngineError::UnsupportedOperation {
+            engine: "remote".to_string(),
+            op,
+            hint: "a server's grid grammar (`GET /v1/rows`) cannot carry it, and would read \
+                   another window than the one asked for"
+                .to_string(),
+        })
+    };
+    for filter in &spec.filters {
+        if filter.column.is_empty() {
+            return refuse("filter on a column with no name".to_string());
+        }
+        if filter.column.contains(':') {
+            return refuse(format!(
+                "filter on the column `{}`, whose name holds `:`",
+                filter.column
+            ));
+        }
+    }
+    for column in spec.projection.iter().flatten() {
+        if column.is_empty() {
+            return refuse("show a column with no name".to_string());
+        }
+        if column.contains(',') {
+            return refuse(format!("show the column `{column}`, whose name holds `,`"));
+        }
+    }
+    if spec.sort.as_ref().is_some_and(|s| s.column.is_empty()) {
+        return refuse("sort on a column with no name".to_string());
+    }
+    if !(1..=ROWS_MAX_LIMIT).contains(&spec.limit) {
+        return refuse(format!(
+            "read a window of {} rows, where a server serves 1 to {ROWS_MAX_LIMIT} at a time",
+            spec.limit
+        ));
+    }
+
+    let mut pairs = vec![
+        ("offset", spec.offset.to_string()),
+        ("limit", spec.limit.to_string()),
+    ];
+    if let Some(sort) = &spec.sort {
+        pairs.push(("sort", sort.column.clone()));
+        pairs.push(("desc", sort.descending.to_string()));
+    }
+    for filter in &spec.filters {
+        pairs.push(("filter", filter.to_wire()));
+    }
+    if let Some(columns) = spec.projection.as_ref().filter(|c| !c.is_empty()) {
+        pairs.push(("cols", columns.join(",")));
+    }
+
+    // Read back as a server reads it. The checks above name the cases known; this catches any
+    // the grammar grows that they do not.
+    let mut sent: Vec<(String, String)> = vec![("path".to_string(), String::new())];
+    sent.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    let read = parse_scan_query(&sent)?.spec;
+    let asked = crate::engine::ScanSpec {
+        // No columns named is every column, as `cols` left out is.
+        projection: spec.projection.clone().filter(|c| !c.is_empty()),
+        ..spec.clone()
+    };
+    let json = |s: &crate::engine::ScanSpec| serde_json::to_value(s).ok();
+    if json(&read) != json(&asked) {
+        return refuse(format!(
+            "read the window {}",
+            serde_json::to_string(spec).unwrap_or_default()
+        ));
+    }
+    Ok(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,15 +391,141 @@ mod tests {
         assert!(parse_scan_query(&pairs(&[("limit", "5")])).is_err());
     }
 
+    fn filter(column: &str, op: crate::engine::FilterOp, value: &str) -> crate::engine::FilterSpec {
+        crate::engine::FilterSpec {
+            column: column.to_string(),
+            op,
+            value: value.to_string(),
+        }
+    }
+
+    /// Every operator, values the grammar must carry verbatim (`:`, `,`, `=`, `&`, `%`, `+`,
+    /// spaces, an empty one, non-ASCII), a sort each way and a projection: encoded, sent through
+    /// the URL encoding a client and both servers use (`serde_urlencoded`), and read back by
+    /// [`parse_scan_query`] itself as the same window.
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_window_encoded_is_read_back_as_the_same_window() {
+        use crate::engine::{FilterOp, ScanSpec, SortSpec};
+        let ops = [
+            FilterOp::Eq,
+            FilterOp::Ne,
+            FilterOp::Lt,
+            FilterOp::Le,
+            FilterOp::Gt,
+            FilterOp::Ge,
+            FilterOp::Contains,
+            FilterOp::NotContains,
+            FilterOp::StartsWith,
+            FilterOp::EndsWith,
+            FilterOp::In,
+            FilterOp::IsNull,
+            FilterOp::NotNull,
+        ];
+        let values = [
+            "plain",
+            "a:b:c",
+            "x,y,z",
+            "k=v&w",
+            "100%",
+            "a+b c",
+            "",
+            "naïve ✓",
+        ];
+        for (i, op) in ops.into_iter().enumerate() {
+            for (j, value) in values.into_iter().enumerate() {
+                let spec = ScanSpec {
+                    offset: i * 7 + j,
+                    limit: 25,
+                    sort: Some(SortSpec {
+                        column: "sold at".to_string(),
+                        descending: j % 2 == 0,
+                    }),
+                    filters: vec![filter("city", op, value), filter("n", FilterOp::Ge, "2")],
+                    projection: Some(vec!["city".to_string(), "sold at".to_string()]),
+                };
+                let pairs = encode_scan_query(&spec).unwrap();
+                let mut url = vec![("path".to_string(), "cat://a/b/c".to_string())];
+                url.extend(pairs.into_iter().map(|(k, v)| (k.to_string(), v)));
+                let query = serde_urlencoded::to_string(&url).unwrap();
+                let decoded: Vec<(String, String)> = serde_urlencoded::from_str(&query).unwrap();
+                let read = parse_scan_query(&decoded).unwrap();
+                assert_eq!(read.path, "cat://a/b/c");
+                assert_eq!(
+                    serde_json::to_value(&read.spec).unwrap(),
+                    serde_json::to_value(&spec).unwrap(),
+                    "{query}"
+                );
+            }
+        }
+    }
+
+    /// What the grammar cannot carry is refused, by name, before a request is built, rather than
+    /// read by the server as another window.
+    #[test]
+    fn a_window_the_grammar_cannot_carry_is_refused() {
+        use crate::engine::{FilterOp, ScanSpec, SortSpec};
+        let window = |f: &dyn Fn(&mut ScanSpec)| {
+            let mut spec = ScanSpec {
+                limit: 10,
+                ..Default::default()
+            };
+            f(&mut spec);
+            encode_scan_query(&spec)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        let err = window(&|s| s.filters.push(filter("a:b", FilterOp::Eq, "1")));
+        assert!(err.contains("`a:b`") && err.contains("`:`"), "{err}");
+        let err = window(&|s| s.filters.push(filter("", FilterOp::IsNull, "")));
+        assert!(err.contains("no name"), "{err}");
+        let err = window(&|s| s.projection = Some(vec!["a,b".to_string()]));
+        assert!(err.contains("`a,b`") && err.contains("`,`"), "{err}");
+        let err = window(&|s| s.projection = Some(vec![String::new()]));
+        assert!(err.contains("no name"), "{err}");
+        let err = window(&|s| {
+            s.sort = Some(SortSpec {
+                column: String::new(),
+                descending: false,
+            })
+        });
+        assert!(err.contains("sort"), "{err}");
+
+        // A window the server would clamp: none read as one, a long one read short.
+        for limit in [0, ROWS_MAX_LIMIT + 1] {
+            let err = window(&|s| s.limit = limit);
+            assert!(err.contains(&format!("a window of {limit} rows")), "{err}");
+        }
+
+        // What it can: a sort column holding `:` or `,` (sent whole), no columns named (every
+        // column), and the largest window a server serves.
+        let spec = ScanSpec {
+            offset: 3,
+            limit: ROWS_MAX_LIMIT,
+            sort: Some(SortSpec {
+                column: "a:b,c".to_string(),
+                descending: true,
+            }),
+            filters: vec![],
+            projection: Some(vec![]),
+        };
+        let pairs = encode_scan_query(&spec).unwrap();
+        assert!(pairs.contains(&("sort", "a:b,c".to_string())));
+        assert!(!pairs.iter().any(|(k, _)| *k == "cols"));
+    }
+
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 8)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 13)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");
         }
         assert!(compatible("1.0"));
         assert!(compatible("1.9"), "a later minor only adds");
+        assert!(compatible("1.10"), "minors compare as numbers, not text");
+        assert!(parse("1.10") > parse("1.9"));
         assert!(!compatible("2.0"));
         assert!(!compatible("garbage"));
     }

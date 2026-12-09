@@ -134,6 +134,18 @@ test("a mart's export URL reads <mart>@latest, its path encoded, whatever its sl
   );
 });
 
+test("a mart named from the server's --root keeps its relative name, the mart that is the root included", () => {
+  // As `GET /v1/mart` names a mart under `--root` (protocol 1.12); tests/marts.rs asks these URLs.
+  assert.equal(
+    martExportUrl({ base: "http://127.0.0.1:7979", mart: "marts/orders" }),
+    "http://127.0.0.1:7979/v1/export?fmt=parquet&path=marts%2Forders%40latest",
+  );
+  assert.equal(
+    martExportUrl({ base: "http://127.0.0.1:7979", mart: "." }),
+    "http://127.0.0.1:7979/v1/export?fmt=parquet&path=.%40latest",
+  );
+});
+
 test("a mart's source takes one row under the export's most, so a cut-off export is refused", () => {
   assert.equal(martMaxRows(1_000_000), 999_999);
   assert.equal(martMaxRows(250), 249);

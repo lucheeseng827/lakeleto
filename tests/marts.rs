@@ -1389,6 +1389,102 @@ mod server {
         assert!(body.contains("outside the server root"), "{body}");
     }
 
+    /// Under `--root`, a mart and its versions are named from the root however the mart was asked
+    /// for: by a relative path, by an absolute one, or through a symlink to the root. The names
+    /// read back on the same server: a version opens, and the mart's `@latest` answers the export
+    /// a dagpane file names, `GET` and `HEAD`. A root that is the mart names it `.`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn under_the_root_a_mart_is_named_from_it_and_its_names_read_back() {
+        let (_d, wd) = write_dir();
+        refresh(&wd, "marts/orders", &batch(4, false));
+        let newest = refresh(&wd, "marts/orders", &batch(4, true));
+        let dir = wd.path().join("marts/orders");
+        let file = Path::new(&newest.table.path)
+            .strip_prefix(&dir)
+            .unwrap()
+            .display()
+            .to_string();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("root");
+        std::os::unix::fs::symlink(wd.path(), &link).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let through_link = link.join("marts/orders");
+
+        for (root, asked) in [
+            (wd.path(), Path::new("marts/orders")),
+            (wd.path(), canonical.as_path()),
+            (wd.path(), dir.as_path()),
+            (link.as_path(), Path::new("marts/orders")),
+            (link.as_path(), through_link.as_path()),
+        ] {
+            let what = format!("--root {} asked {}", root.display(), asked.display());
+            let server = app(Some(root), None);
+            let (st, _, body) = call(
+                server.clone(),
+                "GET",
+                &format!("/v1/mart?path={}", q(asked)),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{what}: {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["mart"], "marts/orders", "{what}: {body}");
+            assert_eq!(v["latest"], newest.version, "{what}: {body}");
+            let version = v["versions"][0]["path"].as_str().unwrap();
+            assert_eq!(version, format!("marts/orders/{file}"), "{what}: {body}");
+
+            let (st, _, body) = call(
+                server.clone(),
+                "GET",
+                &format!("/v1/schema?path={}", q(Path::new(version))),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{what}: {body}");
+            // What the web app's dagpane file names: the mart's `@latest` as Parquet, encoded as
+            // frontend/test/dagpane.test.ts shows `martExportUrl` encoding it.
+            let export = "/v1/export?fmt=parquet&path=marts%2Forders%40latest";
+            for method in ["GET", "HEAD"] {
+                let (st, headers, body) = call(server.clone(), method, export, None).await;
+                assert_eq!(st, StatusCode::OK, "{what} {method}: {body}");
+                assert!(headers.contains_key("etag"), "{what} {method}");
+            }
+        }
+
+        // The mart is the root: it is `.`, and so are its names.
+        let server = app(Some(&dir), None);
+        let (st, _, body) = call(server.clone(), "GET", "/v1/mart?path=.", None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mart"], ".", "{body}");
+        let version = v["versions"][0]["path"].as_str().unwrap();
+        let (st, _, body) = call(
+            server.clone(),
+            "GET",
+            &format!("/v1/schema?path={}", q(Path::new(version))),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{version}: {body}");
+        let export = "/v1/export?fmt=parquet&path=.%40latest";
+        let (st, _, body) = call(server, "GET", export, None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // Without a root, the mart is named as it was asked.
+        let (st, _, body) = call(
+            app(None, None),
+            "GET",
+            &format!("/v1/mart?path={}", q(&dir)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mart"], dir.display().to_string(), "{body}");
+        assert_eq!(v["versions"][0]["path"], newest.table.path, "{body}");
+    }
+
     #[tokio::test]
     async fn a_table_is_not_written_inside_a_mart_over_http() {
         let (_d, wd) = write_dir();

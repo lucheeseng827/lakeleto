@@ -22,7 +22,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 
 use lakeleto::api::router;
 use lakeleto::engine::remote::RemoteEngine;
-use lakeleto::engine::{Engine, ProfileOptions};
+use lakeleto::engine::{Engine, FilterOp, FilterSpec, ProfileOptions, ScanSpec, SortSpec};
 use lakeleto::workspace::{LocalStore, WorkspaceStore};
 use lakeleto::RequestContext;
 use lakeleto::{EngineRegistry, LocalReaderEngine, NamedSource, Source};
@@ -637,8 +637,8 @@ async fn serve_app(app: axum::Router) -> std::net::SocketAddr {
     addr
 }
 
-/// The client's capabilities are the server's, as `GET /v1/engines` reports them, less what the
-/// client doesn't implement. None of it is made up.
+/// The client's capabilities are the server's, as `GET /v1/engines` reports them. None of it is
+/// made up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_are_the_servers_as_v1_engines_reports_them() {
     let addr = serve(None).await;
@@ -651,8 +651,8 @@ async fn capabilities_are_the_servers_as_v1_engines_reports_them() {
         assert!(!caps.sql, "the server has no SQL engine");
         assert!(caps.profile && caps.remote);
         assert!(
-            !caps.scan && !caps.filtered_stats,
-            "this client implements neither, whatever the server does"
+            caps.scan && caps.filtered_stats,
+            "the server's read engine does both, and so this client asks it to"
         );
 
         let server = engine.server(&RequestContext::detached()).unwrap();
@@ -683,7 +683,11 @@ async fn engines_lists_a_live_server() {
             json_path: None,
             flatten: None,
             max_decompressed: lakeleto::source::DEFAULT_MAX_DECOMPRESSED,
+            sql_memory: None,
+            spill_dir: None,
             openlineage: None,
+            #[cfg(feature = "openlineage")]
+            lineage_from: None,
             unpromoted: false,
             cmd: lakeleto::cli::Cmd::Engines,
         };
@@ -1033,9 +1037,1243 @@ async fn a_check_through_a_server_counts_every_row_past_its_caps() {
         assert_eq!(far.nulls, near.nulls);
         let name = far.nulls.iter().find(|c| c.name == "name").unwrap();
         assert_eq!(name.nulls, Some(120_000 / 7 + 1));
-        assert_eq!(far.files, None, "the server's files are not seen from here");
+        // The server's files, as `GET /v1/files` says: the same the check counts here, so its
+        // files and freshness gates answer through a server too.
         assert!(near.files.is_some());
+        assert_eq!(
+            (far.files, far.bytes, far.updated_ms),
+            (near.files, near.bytes, near.updated_ms)
+        );
     })
     .await
     .unwrap();
+}
+
+// ---- the grid's window over `GET /v1/rows` -----------------------------------------------
+
+/// Forty rows with nulls in the columns the windows sort on, a city whose name holds `:` and `,`
+/// (the grammar's own separators), and a column whose name holds a space.
+fn write_window_fixture(path: &Path) {
+    let cities = ["London", "Paris", "St. Louis, MO: east", "Berlin"];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("city", DataType::Utf8, true),
+        Field::new("n", DataType::Int64, true),
+        Field::new("sold at", DataType::Float64, true),
+    ]));
+    let ids: Vec<i64> = (0..40).collect();
+    let city: Vec<Option<&str>> = ids
+        .iter()
+        .map(|i| (i % 5 != 0).then(|| cities[*i as usize % 4]))
+        .collect();
+    let n: Vec<Option<i64>> = ids
+        .iter()
+        .map(|i| (i % 7 != 3).then_some((i * 37) % 11))
+        .collect();
+    let sold: Vec<Option<f64>> = ids
+        .iter()
+        .map(|i| (i % 6 != 1).then_some(*i as f64 * 1.25 - 10.0))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)) as ArrayRef,
+            Arc::new(StringArray::from(city)) as ArrayRef,
+            Arc::new(Int64Array::from(n)) as ArrayRef,
+            Arc::new(Float64Array::from(sold)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut w =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+fn filter(column: &str, op: FilterOp, value: &str) -> FilterSpec {
+    FilterSpec {
+        column: column.to_string(),
+        op,
+        value: value.to_string(),
+    }
+}
+
+fn sort(column: &str, descending: bool) -> Option<SortSpec> {
+    Some(SortSpec {
+        column: column.to_string(),
+        descending,
+    })
+}
+
+/// The windows the grid asks for, the awkward ones included: a descending sort over nulls, a
+/// filter value holding the grammar's separators, a projection, a window of one row, the largest
+/// a server serves, and one past the end.
+fn windows() -> Vec<ScanSpec> {
+    let window = |offset: usize, limit: usize| ScanSpec {
+        offset,
+        limit,
+        ..Default::default()
+    };
+    vec![
+        window(0, 100),
+        ScanSpec {
+            sort: sort("n", true),
+            ..window(3, 5)
+        },
+        ScanSpec {
+            sort: sort("n", false),
+            ..window(30, 10)
+        },
+        ScanSpec {
+            sort: sort("city", true),
+            filters: vec![filter("n", FilterOp::Gt, "3")],
+            ..window(0, 100)
+        },
+        ScanSpec {
+            filters: vec![filter("city", FilterOp::Eq, "St. Louis, MO: east")],
+            projection: Some(vec!["sold at".to_string(), "id".to_string()]),
+            ..window(0, 100)
+        },
+        ScanSpec {
+            filters: vec![
+                filter("city", FilterOp::Contains, "o"),
+                filter("sold at", FilterOp::NotNull, ""),
+            ],
+            sort: sort("sold at", true),
+            ..window(2, 4)
+        },
+        ScanSpec {
+            filters: vec![filter("city", FilterOp::IsNull, "")],
+            ..window(0, 100)
+        },
+        ScanSpec {
+            filters: vec![filter("city", FilterOp::In, "London,Paris")],
+            sort: sort("id", true),
+            ..window(1, 3)
+        },
+        window(7, 1),
+        window(0, lakeleto::protocol::ROWS_MAX_LIMIT),
+        window(100, 10),
+    ]
+}
+
+fn concat(batch: &lakeleto::RowBatch) -> RecordBatch {
+    arrow_select::concat::concat_batches(&batch.schema, &batch.batches).unwrap()
+}
+
+/// A window read through a server is the window the server's engine reads itself: the same
+/// rows in the same order, the same columns, the same counts. The local read is the oracle, so
+/// what is checked is the wire, both halves of it: the request the client encodes and the
+/// answer it decodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_read_through_a_server_is_the_window_read_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    write_window_fixture(&path);
+    let addr = serve(None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let local = LocalReaderEngine::default();
+        let source = Source::resolve(&path, None).unwrap();
+        let ctx = RequestContext::detached();
+        for spec in windows() {
+            let want = local.scan(&ctx, &source, &spec).unwrap();
+            let got = remote
+                .scan(&ctx, &source, &spec)
+                .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
+            assert_eq!(concat(&got.batch), concat(&want.batch), "{spec:?}");
+            assert_eq!(
+                (
+                    got.matched_rows,
+                    got.total_known,
+                    got.scanned_rows,
+                    got.bounded,
+                    got.offset
+                ),
+                (
+                    want.matched_rows,
+                    want.total_known,
+                    want.scanned_rows,
+                    want.bounded,
+                    want.offset
+                ),
+                "{spec:?}"
+            );
+        }
+        // Not vacuous: the windows read rows, and the sorted ones put nulls last.
+        let sorted = remote
+            .scan(
+                &ctx,
+                &source,
+                &ScanSpec {
+                    sort: sort("n", true),
+                    ..ScanSpec {
+                        offset: 0,
+                        limit: 100,
+                        ..Default::default()
+                    }
+                },
+            )
+            .unwrap();
+        let n = concat(&sorted.batch);
+        let n = n
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .clone();
+        assert_eq!(n.len(), 40);
+        assert!(n.is_null(39) && !n.is_null(0), "nulls sort last");
+        assert_eq!(n.value(0), 10);
+    })
+    .await
+    .unwrap();
+}
+
+/// The profile of a filtered table read through a server is the one read here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_stats_through_a_server_are_the_stats_read_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    write_window_fixture(&path);
+    let addr = serve(None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let local = LocalReaderEngine::default();
+        let source = Source::resolve(&path, None).unwrap();
+        let ctx = RequestContext::detached();
+        for filters in [
+            vec![],
+            vec![filter("city", FilterOp::Eq, "St. Louis, MO: east")],
+            vec![
+                filter("n", FilterOp::Ge, "4"),
+                filter("sold at", FilterOp::NotNull, ""),
+            ],
+        ] {
+            let want = local.stats(&ctx, &source, &filters, 10_000).unwrap();
+            let got = remote.stats(&ctx, &source, &filters, 10_000).unwrap();
+            // Compared whole, fractions too: serde_json is built with `float_roundtrip`, so a
+            // float comes back the number it was sent as.
+            let whole = |p: &lakeleto::engine::TableProfile| serde_json::to_value(p).unwrap();
+            assert_eq!(whole(&got), whole(&want), "{filters:?}");
+            let fractions = |p: &lakeleto::engine::TableProfile| -> Vec<u64> {
+                p.columns
+                    .iter()
+                    .map(|c| c.null_fraction.to_bits())
+                    .collect()
+            };
+            assert_eq!(fractions(&got), fractions(&want), "{filters:?}");
+        }
+        // With no filters, the scan limit travels: the server profiles five rows, not its own
+        // default.
+        let five = remote.stats(&ctx, &source, &[], 5).unwrap();
+        assert_eq!(five.scanned_rows, 5);
+        assert_eq!(
+            five.scanned_rows,
+            local.stats(&ctx, &source, &[], 5).unwrap().scanned_rows
+        );
+        let all = remote.stats(&ctx, &source, &[], 10_000).unwrap();
+        let some = remote
+            .stats(
+                &ctx,
+                &source,
+                &[filter("city", FilterOp::Eq, "St. Louis, MO: east")],
+                10_000,
+            )
+            .unwrap();
+        let distinct = |p: &lakeleto::engine::TableProfile| {
+            p.columns
+                .iter()
+                .find(|c| c.name == "city")
+                .unwrap()
+                .distinct
+        };
+        assert_eq!(
+            (distinct(&all), distinct(&some)),
+            (4, 1),
+            "the filter travelled"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A window the grammar would carry as another one is refused before anything is sent: the
+/// server here counts every request, and sees none past `/v1/engines`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_the_grammar_cannot_carry_never_leaves_the_client() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let app = axum::Router::new().fallback(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { (axum::http::StatusCode::IM_A_TEAPOT, "asked") }
+    });
+    let addr = serve_app(app).await;
+
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let source = Source::resolve(Path::new("cities.parquet"), None).unwrap();
+        let ctx = RequestContext::detached();
+        let err = remote
+            .scan(
+                &ctx,
+                &source,
+                &ScanSpec {
+                    limit: 10,
+                    filters: vec![filter("a:b", FilterOp::Eq, "x")],
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("a column named `a:b` reads back as the column `a`");
+        assert!(err.to_string().contains("`a:b`"), "{err}");
+        let err = remote
+            .stats(&ctx, &source, &[filter("a:b", FilterOp::Eq, "x")], 100)
+            .expect_err("the same filter, to /v1/stats");
+        assert!(err.to_string().contains("`a:b`"), "{err}");
+        // An export reads a whole table through a window one row past its cap, and takes fewer
+        // rows back as the whole table: a server would cut this one short.
+        let err = remote
+            .scan(
+                &ctx,
+                &source,
+                &ScanSpec {
+                    limit: lakeleto::protocol::ROWS_MAX_LIMIT + 1,
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("more rows than a server serves at a time");
+        assert!(err.to_string().contains("10001 rows"), "{err}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // And a window it can carry is sent, so the count above means something.
+        let err = remote
+            .scan(
+                &ctx,
+                &source,
+                &ScanSpec {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("a teapot serves no rows");
+        assert!(err.to_string().contains("/v1/rows: HTTP 418"), "{err}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// A server that sends rows without the counts the grid is sized by is not speaking the contract,
+/// and its answer is an error, not a window with made-up counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_without_its_counts_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    write_window_fixture(&path);
+    let rows = {
+        let local = LocalReaderEngine::default();
+        let source = Source::resolve(&path, None).unwrap();
+        let rb = local
+            .preview(&RequestContext::detached(), &source, 3)
+            .unwrap();
+        lakeleto::render::to_arrow_ipc(&rb).unwrap()
+    };
+    for (missing, header, value) in [
+        ("x-lakeleto-matched-rows", "x-lakeleto-num-rows", "3"),
+        ("x-lakeleto-num-rows", "x-lakeleto-matched-rows", "40"),
+    ] {
+        let rows = rows.clone();
+        let app = axum::Router::new().route(
+            "/v1/rows",
+            axum::routing::get(move || {
+                let rows = rows.clone();
+                async move {
+                    (
+                        [
+                            (
+                                axum::http::header::CONTENT_TYPE,
+                                "application/vnd.apache.arrow.stream",
+                            ),
+                            (axum::http::HeaderName::from_static(header), value),
+                        ],
+                        rows,
+                    )
+                }
+            }),
+        );
+        let addr = serve_app(app).await;
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let remote = RemoteEngine::new(format!("http://{addr}"), None);
+            let source = Source::resolve(&path, None).unwrap();
+            let err = remote
+                .scan(
+                    &RequestContext::detached(),
+                    &source,
+                    &ScanSpec {
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+                .err()
+                .expect("the counts are missing");
+            assert!(err.to_string().contains(missing), "{err}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// A window whose headers say what its body does not, or say it in other words than the
+/// contract's, is refused: each header is read, none passed over, none guessed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_whose_counts_are_wrong_or_unreadable_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    write_window_fixture(&path);
+    let rows = {
+        let local = LocalReaderEngine::default();
+        let source = Source::resolve(&path, None).unwrap();
+        let rb = local
+            .preview(&RequestContext::detached(), &source, 3)
+            .unwrap();
+        lakeleto::render::to_arrow_ipc(&rb).unwrap()
+    };
+    let good = [
+        ("x-lakeleto-offset", "0"),
+        ("x-lakeleto-num-rows", "3"),
+        ("x-lakeleto-matched-rows", "40"),
+        ("x-lakeleto-total-known", "true"),
+        ("x-lakeleto-scanned-rows", "40"),
+        ("x-lakeleto-bounded", "false"),
+    ];
+    // (the header changed, its value, what the error names, the window's limit)
+    let cases: [(&str, &str, &str, usize); 7] = [
+        ("x-lakeleto-offset", "0", "", 10),
+        ("x-lakeleto-num-rows", "5", "5 rows", 10),
+        (
+            "x-lakeleto-num-rows",
+            "3",
+            "3 rows came back for 2 asked",
+            2,
+        ),
+        (
+            "x-lakeleto-total-known",
+            "yes",
+            "`x-lakeleto-total-known: yes`",
+            10,
+        ),
+        ("x-lakeleto-bounded", "1", "`x-lakeleto-bounded: 1`", 10),
+        (
+            "x-lakeleto-matched-rows",
+            "-1",
+            "`x-lakeleto-matched-rows: -1`",
+            10,
+        ),
+        (
+            "x-lakeleto-scanned-rows",
+            "40.0",
+            "`x-lakeleto-scanned-rows: 40.0`",
+            10,
+        ),
+    ];
+    for (name, value, named, limit) in cases {
+        let headers: Vec<(String, String)> = good
+            .iter()
+            .map(|(k, v)| {
+                let v = if *k == name { value } else { v };
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        let rows = rows.clone();
+        let app = axum::Router::new().route(
+            "/v1/rows",
+            axum::routing::get(move || {
+                let rows = rows.clone();
+                let headers = headers.clone();
+                async move {
+                    let mut r = axum::response::Response::new(axum::body::Body::from(rows));
+                    r.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/vnd.apache.arrow.stream".parse().unwrap(),
+                    );
+                    for (k, v) in headers {
+                        r.headers_mut().insert(
+                            axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                            v.parse().unwrap(),
+                        );
+                    }
+                    r
+                }
+            }),
+        );
+        let addr = serve_app(app).await;
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let remote = RemoteEngine::new(format!("http://{addr}"), None);
+            let source = Source::resolve(&path, None).unwrap();
+            let spec = ScanSpec {
+                limit,
+                ..Default::default()
+            };
+            let got = remote.scan(&RequestContext::detached(), &source, &spec);
+            if named.is_empty() {
+                // The contract's own headers, as a control: read, every count as sent.
+                let got = got.map_err(|e| e.to_string()).unwrap();
+                assert_eq!(
+                    (
+                        got.offset,
+                        got.batch.num_rows(),
+                        got.matched_rows,
+                        got.total_known,
+                        got.scanned_rows,
+                        got.bounded
+                    ),
+                    (0, 3, 40, true, 40, false)
+                );
+            } else {
+                let err = got.err().expect(name).to_string();
+                assert!(err.contains(named), "{name}: {err}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// A server reading through another serves the grid's windows, the far server's own, and
+/// refuses an export, which reads a whole table through one window larger than a server serves,
+/// rather than export the first ten thousand rows as the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_reading_through_another_serves_its_windows_and_refuses_its_exports() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    write_window_fixture(&path);
+    let far = serve(None).await;
+    let remote = remote_to(far).await;
+    let near = router(
+        EngineRegistry::new(remote.clone()),
+        10_000,
+        None,
+        None,
+        true,
+        store(),
+    );
+    let query = serde_urlencoded::to_string([
+        ("path", path.to_str().unwrap()),
+        ("offset", "1"),
+        ("limit", "4"),
+        ("sort", "n"),
+        ("desc", "true"),
+        ("filter", "city:ne:St. Louis, MO: east"),
+        ("cols", "id,n,sold at"),
+    ])
+    .unwrap();
+
+    let ask = |uri: String| {
+        let near = near.clone();
+        async move {
+            let r = near
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let (status, got) = ask(format!("/v1/rows?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let url = format!("http://{far}/v1/rows?{query}");
+    let want: serde_json::Value =
+        tokio::task::spawn_blocking(move || reqwest::blocking::get(url).unwrap().json().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(got, want);
+    assert_eq!(got["rows"].as_array().map(Vec::len), Some(4), "{got}");
+
+    let export =
+        serde_urlencoded::to_string([("path", path.to_str().unwrap()), ("format", "csv")]).unwrap();
+    let (status, err) = ask(format!("/v1/export?{export}")).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap()
+            .contains("a window of 1000000 rows"),
+        "{err}"
+    );
+    drop(near);
+    drop_blocking(remote).await;
+}
+
+// ---- a table's files over `GET /v1/files` ------------------------------------------------
+
+/// A table's files read through a server are the ones read here: counted, sized and dated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tables_files_read_through_a_server_are_the_files_read_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("sales");
+    std::fs::create_dir(&table).unwrap();
+    write_window_fixture(&table.join("a.parquet"));
+    write_window_fixture(&table.join("b.parquet"));
+    let addr = serve(None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let source = Source::resolve(&table, None).unwrap();
+        let ctx = RequestContext::detached();
+        let want = LocalReaderEngine::default().files(&ctx, &source).unwrap();
+        let got = remote.files(&ctx, &source).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got.files, Some(2), "not vacuous: {got:?}");
+        assert!(got.bytes.is_some() && got.updated_ms.is_some(), "{got:?}");
+    })
+    .await
+    .unwrap();
+}
+
+/// A server from before `GET /v1/files` is not asked: its files are unknown, as every server's
+/// were, and nothing is sent that it would answer with a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_from_before_v1_files_is_not_asked_for_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/engines",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "protocol": "1.8",
+                    "engine": {"engine": "local", "formats": ["parquet"], "sql": false,
+                               "profile": true, "remote": false},
+                }))
+            }),
+        )
+        .fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::NOT_FOUND }
+        });
+    let addr = serve_app(app).await;
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let source = Source::resolve(Path::new("t.parquet"), None).unwrap();
+        let files = remote.files(&RequestContext::detached(), &source).unwrap();
+        assert_eq!(files, lakeleto::engine::TableFiles::default());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    })
+    .await
+    .unwrap();
+}
+
+// ---- query_stream: a server's answer read as it arrives ----------------------------------------
+
+/// Two columns, one of them dictionary-encoded, so a stream carries a dictionary message too.
+fn stream_batch(ids: std::ops::Range<i64>) -> RecordBatch {
+    use arrow_array::types::Int32Type;
+    use arrow_array::DictionaryArray;
+    let cities: DictionaryArray<Int32Type> = ids
+        .clone()
+        .map(|i| if i % 2 == 0 { "Berlin" } else { "Lagos" })
+        .collect();
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "city",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(ids.collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(cities) as ArrayRef,
+        ],
+    )
+    .unwrap()
+}
+
+/// An Arrow IPC stream of `batches`, cut at its messages: the schema, each batch (with its
+/// dictionary), and the end-of-stream marker.
+fn stream_parts(batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    stream_parts_with(batches, arrow_ipc::writer::IpcWriteOptions::default())
+}
+
+fn stream_parts_with(
+    batches: &[RecordBatch],
+    options: arrow_ipc::writer::IpcWriteOptions,
+) -> Vec<Vec<u8>> {
+    let mut w = arrow_ipc::writer::StreamWriter::try_new_with_options(
+        Vec::new(),
+        batches[0].schema().as_ref(),
+        options,
+    )
+    .unwrap();
+    let mut ends = vec![w.get_ref().len()];
+    for b in batches {
+        w.write(b).unwrap();
+        ends.push(w.get_ref().len());
+    }
+    w.finish().unwrap();
+    ends.push(w.get_ref().len());
+    let all = w.into_inner().unwrap();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let part = all[start..end].to_vec();
+            start = end;
+            part
+        })
+        .collect()
+}
+
+/// One write of a peer's answer, or the error that cuts it off.
+type Chunk = std::io::Result<Vec<u8>>;
+type Chunks = tokio::sync::mpsc::Sender<Chunk>;
+
+/// A stand-in for a server's `POST /v1/query`: its answer is the chunks sent on the returned
+/// channel, each written as it is sent. Closing the channel ends the response properly; sending
+/// an error cuts it off. The request's body is kept.
+async fn streaming_peer() -> (
+    std::net::SocketAddr,
+    Chunks,
+    Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
+    let rx = Arc::new(std::sync::Mutex::new(Some(rx)));
+    let asked = Arc::new(std::sync::Mutex::new(None));
+    let kept = asked.clone();
+    let app = axum::Router::new().route(
+        "/v1/query",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let rx = rx.lock().unwrap().take();
+            *kept.lock().unwrap() = Some(body);
+            async move {
+                let mut rx = rx.expect("one query per peer");
+                let chunks = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+                axum::response::Response::builder()
+                    .header("content-type", "application/vnd.apache.arrow.stream")
+                    .body(axum::body::Body::from_stream(chunks))
+                    .unwrap()
+            }
+        }),
+    );
+    (serve_app(app).await, tx, asked)
+}
+
+fn streamed(
+    engine: &RemoteEngine,
+    ctx: &RequestContext,
+    cap: Option<usize>,
+) -> lakeleto::Result<lakeleto::engine::RowStream> {
+    let tables = vec![NamedSource {
+        name: "t".to_string(),
+        source: Source::unresolved("sales.parquet", None).unwrap(),
+    }];
+    engine.query_stream(ctx, "SELECT * FROM t", &tables, cap)
+}
+
+/// A context that ends a test that would otherwise wait forever: a client that read the whole
+/// answer before handing over its first batch would wait for bytes the peer is holding back.
+fn bounded() -> RequestContext {
+    RequestContext::detached().with_timeout(std::time::Duration::from_secs(20))
+}
+
+/// Each batch is handed over as it arrives: the first while the peer still holds the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_hands_over_each_batch_as_it_arrives() {
+    let (addr, tx, asked) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let first = stream_batch(0..3);
+        let second = stream_batch(3..5);
+        let parts = stream_parts(&[first.clone(), second.clone()]);
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[1].clone())).unwrap();
+
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        assert!(engine.streams_incrementally());
+        let mut stream = streamed(&engine, &bounded(), None).unwrap();
+        assert_eq!(stream.schema().as_ref(), first.schema().as_ref());
+        assert_eq!(stream.next().unwrap().unwrap(), first);
+
+        // Only now does the peer send the rest.
+        tx.blocking_send(Ok(parts[2].clone())).unwrap();
+        tx.blocking_send(Ok(parts[3].clone())).unwrap();
+        drop(tx);
+        assert_eq!(stream.next().unwrap().unwrap(), second);
+        assert!(stream.next().is_none());
+
+        let asked = asked.lock().unwrap().clone().unwrap();
+        assert_eq!(asked["stream"], serde_json::json!(true), "{asked}");
+        assert!(asked.get("limit").is_none(), "no cap, no limit: {asked}");
+    })
+    .await
+    .unwrap();
+}
+
+/// A result of no rows is its schema and nothing else, and ends at its marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_streamed_result_still_carries_its_columns() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let none = stream_batch(0..0);
+        let parts = stream_parts(std::slice::from_ref(&none));
+        // The schema, then the end-of-stream marker: no batch at all.
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[2].clone())).unwrap();
+        drop(tx);
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let mut stream = streamed(&engine, &bounded(), None).unwrap();
+        assert_eq!(stream.schema().as_ref(), none.schema().as_ref());
+        assert!(stream.next().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+/// What a peer's answer read to its end gave: the batches, then the error it ended in, if any.
+fn drain(stream: lakeleto::engine::RowStream) -> (Vec<RecordBatch>, Option<lakeleto::EngineError>) {
+    let mut batches = Vec::new();
+    let mut stream = stream;
+    while let Some(next) = stream.next() {
+        match next {
+            Ok(batch) => batches.push(batch),
+            Err(e) => {
+                assert!(stream.next().is_none(), "a stream ends at its first error");
+                return (batches, Some(e));
+            }
+        }
+    }
+    (batches, None)
+}
+
+/// A result that stops before its end-of-stream marker is an error, never a shorter result:
+/// whether the response ends properly between two messages, is cut off by the peer, or stops
+/// inside a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_cut_short_is_an_error_not_a_shorter_result() {
+    let first = stream_batch(0..3);
+    let parts = stream_parts(&[first.clone(), stream_batch(3..5)]);
+    // Inside the next message's metadata, and inside its last body (a body's declared length
+    // counts its padding, so three bytes short is always short).
+    let in_meta = parts[2][..12].to_vec();
+    let in_body = parts[2][..parts[2].len() - 3].to_vec();
+    // What the peer sends once the client holds the first batch: a peer that fails before its
+    // answer starts is answered with an error status, not a cut stream.
+    let cases: Vec<(&str, Vec<Chunk>, &str)> = vec![
+        (
+            "ended properly after a whole batch",
+            vec![],
+            "end-of-stream marker",
+        ),
+        (
+            "cut off by the peer after a whole batch",
+            vec![Err(std::io::Error::other("the query failed"))],
+            "reading response",
+        ),
+        (
+            "ended inside a message's metadata",
+            vec![Ok(in_meta)],
+            "inside a message",
+        ),
+        (
+            "ended inside a message's body",
+            vec![Ok(in_body)],
+            "inside a message",
+        ),
+    ];
+    for (case, rest, says) in cases {
+        let (addr, tx, _) = streaming_peer().await;
+        let (schema, batch) = (parts[0].clone(), parts[1].clone());
+        let first = first.clone();
+        tokio::task::spawn_blocking(move || {
+            tx.blocking_send(Ok(schema)).unwrap();
+            tx.blocking_send(Ok(batch)).unwrap();
+            let engine = RemoteEngine::new(format!("http://{addr}"), None);
+            let mut stream = streamed(&engine, &bounded(), None).unwrap();
+            assert_eq!(stream.next().unwrap().unwrap(), first, "{case}");
+            for chunk in rest {
+                tx.blocking_send(chunk).unwrap();
+            }
+            drop(tx);
+            let (batches, error) = drain(stream);
+            assert!(batches.is_empty(), "{case}");
+            let error = error.unwrap_or_else(|| panic!("{case}: read as a whole result"));
+            assert!(error.to_string().contains(says), "{case}: {error}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// A message that declares more than the answer may still take is refused before any of it is
+/// read: the peer here sends the declaration and holds the body back, so a client that read it
+/// would wait for the deadline instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_message_past_the_byte_cap_is_refused_before_it_is_read() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        // No dictionary column: the message after the schema is the batch itself.
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10_000));
+        let parts = stream_parts(&[RecordBatch::try_from_iter([("id", ids)]).unwrap()]);
+        // The batch message's length prefix and metadata: no body.
+        let batch = &parts[1];
+        assert_eq!(batch[..4], [0xff; 4]);
+        let meta_len = i32::from_le_bytes(batch[4..8].try_into().unwrap()) as usize;
+        let declaration = batch[..8 + meta_len].to_vec();
+        assert!(
+            batch.len() > declaration.len() + 50_000,
+            "a body worth refusing"
+        );
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(declaration)).unwrap();
+
+        let cap = parts[0].len() + 2 * (8 + meta_len);
+        let engine = RemoteEngine::new(format!("http://{addr}"), None).with_max_response_bytes(cap);
+        let started = std::time::Instant::now();
+        let (batches, error) = drain(streamed(&engine, &bounded(), None).unwrap());
+        assert!(batches.is_empty());
+        let error = error.expect("refused");
+        assert!(
+            matches!(error, lakeleto::EngineError::TooLarge(_)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop(tx);
+    })
+    .await
+    .unwrap();
+}
+
+/// A compressed stream is refused, as it is when read whole: its declared sizes would size this
+/// client's memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compressed_streamed_result_is_refused() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let options = arrow_ipc::writer::IpcWriteOptions::default()
+            .try_with_compression(Some(arrow_ipc::CompressionType::LZ4_FRAME))
+            .unwrap();
+        for part in stream_parts_with(&[stream_batch(0..3)], options) {
+            tx.blocking_send(Ok(part)).unwrap();
+        }
+        drop(tx);
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let (batches, error) = drain(streamed(&engine, &bounded(), None).unwrap());
+        assert!(batches.is_empty());
+        let error = error.expect("refused").to_string();
+        assert!(error.contains("compressed"), "{error}");
+    })
+    .await
+    .unwrap();
+}
+
+/// The deadline bounds the whole answer: a peer that sends a batch and then stalls is given up
+/// on when it passes, as cancelled rather than as a transport error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_stops_at_its_deadline() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let parts = stream_parts(&[stream_batch(0..3), stream_batch(3..5)]);
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[1].clone())).unwrap();
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let ctx = RequestContext::detached().with_timeout(std::time::Duration::from_millis(800));
+        let started = std::time::Instant::now();
+        let (batches, error) = drain(streamed(&engine, &ctx, None).unwrap());
+        assert_eq!(batches.len(), 1);
+        let error = error.expect("the deadline ends it");
+        assert!(
+            matches!(
+                error,
+                lakeleto::EngineError::Cancelled(lakeleto::CancelReason::Deadline)
+            ),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(tx);
+    })
+    .await
+    .unwrap();
+}
+
+/// A result read whole is held to the deadline too, and says so: the deadline is the request's
+/// timeout, which covers the body as well as the wait for its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffered_query_stops_at_its_deadline_inside_the_body() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let parts = stream_parts(&[stream_batch(0..3), stream_batch(3..5)]);
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[1].clone())).unwrap();
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let ctx = RequestContext::detached().with_timeout(std::time::Duration::from_millis(800));
+        let tables = vec![NamedSource {
+            name: "t".to_string(),
+            source: Source::unresolved("sales.parquet", None).unwrap(),
+        }];
+        let started = std::time::Instant::now();
+        let error = engine
+            .query_capped(&ctx, "SELECT * FROM t", &tables, 10)
+            .err()
+            .expect("the deadline ends it");
+        assert!(
+            matches!(
+                error,
+                lakeleto::EngineError::Cancelled(lakeleto::CancelReason::Deadline)
+            ),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(tx);
+    })
+    .await
+    .unwrap();
+}
+
+/// A caller that cancels between two batches is answered at once, without waiting on the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_stops_when_its_caller_cancels() {
+    let (addr, tx, _) = streaming_peer().await;
+    tokio::task::spawn_blocking(move || {
+        let parts = stream_parts(&[stream_batch(0..3), stream_batch(3..5)]);
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[1].clone())).unwrap();
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let token = lakeleto::CancelToken::new();
+        let ctx = bounded().with_cancel(token.clone());
+        let mut stream = streamed(&engine, &ctx, None).unwrap();
+        assert!(stream.next().unwrap().is_ok());
+        token.cancel();
+        let error = stream.next().unwrap().unwrap_err();
+        assert!(
+            matches!(error, lakeleto::EngineError::Cancelled(_)),
+            "{error:?}"
+        );
+        assert!(stream.next().is_none());
+        drop(tx);
+    })
+    .await
+    .unwrap();
+}
+
+/// The rows are trimmed to the cap asked for, and a cap of none still asks the peer for one row,
+/// the fewest a server serves, so that the schema comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_gives_no_more_rows_than_its_cap() {
+    for (cap, rows, limit) in [(0usize, 0usize, 1usize), (4, 4, 4)] {
+        let (addr, tx, asked) = streaming_peer().await;
+        tokio::task::spawn_blocking(move || {
+            for part in stream_parts(&[stream_batch(0..3), stream_batch(3..6)]) {
+                tx.blocking_send(Ok(part)).unwrap();
+            }
+            drop(tx);
+            let engine = RemoteEngine::new(format!("http://{addr}"), None);
+            let stream = streamed(&engine, &bounded(), Some(cap)).unwrap();
+            assert_eq!(stream.schema().fields().len(), 2);
+            let (batches, error) = drain(stream);
+            assert!(error.is_none(), "{error:?}");
+            let got: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(got, rows, "cap {cap}");
+            let asked = asked.lock().unwrap().clone().unwrap();
+            assert_eq!(asked["limit"], serde_json::json!(limit), "{asked}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// Against a real `lakeleto serve`: a result of several batches streams to the rows a local
+/// engine reads, the cap travels, and a query the server refuses is refused with its message.
+#[cfg(feature = "sql")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_through_a_server_is_the_query_run_here() {
+    use lakeleto::engine::sql::DataFusionEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many.parquet");
+    write_many(&path);
+
+    let sql: Arc<dyn Engine> = Arc::new(DataFusionEngine::new());
+    let addr = serve(Some(sql)).await;
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let local = DataFusionEngine::new();
+        let tables = vec![NamedSource {
+            name: "t".to_string(),
+            source: Source::resolve(&path, None).unwrap(),
+        }];
+        let ctx = bounded();
+        let rows = |stream: lakeleto::engine::RowStream| {
+            let schema = stream.schema().clone();
+            let batches: Vec<RecordBatch> = stream.map(|b| b.unwrap()).collect();
+            (schema, batches)
+        };
+        let sql = "SELECT id, name FROM t WHERE id % 3 <> 1 ORDER BY id DESC";
+
+        let (schema, there) = rows(
+            remote
+                .query_stream(&ctx, sql, &tables, Some(20_000))
+                .unwrap(),
+        );
+        let (_, here) = rows(
+            local
+                .query_stream(&ctx, sql, &tables, Some(20_000))
+                .unwrap(),
+        );
+        assert!(there.len() > 1, "several batches: {}", there.len());
+        let there = arrow_select::concat::concat_batches(&schema, &there).unwrap();
+        let here = arrow_select::concat::concat_batches(&schema, &here).unwrap();
+        assert_eq!(there.num_rows(), 13_333);
+        assert_eq!(there, here);
+
+        // The cap travels: five rows, or none and still the columns.
+        let (_, five) = rows(remote.query_stream(&ctx, sql, &tables, Some(5)).unwrap());
+        assert_eq!(five.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
+        let (columns, none) = rows(remote.query_stream(&ctx, sql, &tables, Some(0)).unwrap());
+        assert_eq!(columns.fields().len(), 2);
+        assert_eq!(none.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        // No cap leaves the server's own default, as `query` does.
+        let (_, default) = rows(remote.query_stream(&ctx, sql, &tables, None).unwrap());
+        assert_eq!(default.iter().map(|b| b.num_rows()).sum::<usize>(), 10_000);
+
+        // The server opens the query before it answers, so a refusal is a status and a message.
+        let error = remote
+            .query_stream(&ctx, "SELECT no_such_column FROM t", &tables, Some(5))
+            .expect_err("refused");
+        assert!(error.to_string().contains("no_such_column"), "{error}");
+    })
+    .await
+    .unwrap();
+}
+
+/// 20,000 rows in row groups of 4,096, so that a query over them answers in several batches.
+#[cfg(feature = "sql")]
+fn write_many(path: &Path) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let ids: Vec<i64> = (0..20_000).collect();
+    let names: Vec<String> = ids.iter().map(|i| format!("n{i}")).collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)) as ArrayRef,
+            Arc::new(StringArray::from(names)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4_096))
+        .build();
+    let mut w = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// A server that reads through another streams what the far one streams: the near server's
+/// engine is a [`RemoteEngine`], as `lakeleto serve --remote-url` builds it, so its streamed
+/// answer is the far server's, read a message at a time on the near server's blocking threads.
+/// A client that stops reading part-way gives the near server's places back, and the far
+/// server's: more streams than either holds at once, each abandoned after its first batch, are
+/// all answered.
+#[cfg(feature = "sql")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_reading_through_another_streams_what_the_far_one_streams() {
+    use lakeleto::engine::sql::DataFusionEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many.parquet");
+    write_many(&path);
+    let far = serve(Some(Arc::new(DataFusionEngine::new()))).await;
+    let remote = remote_to(far).await;
+    let near = serve_app(router(
+        EngineRegistry::new(remote.clone()).with_sql(remote.clone()),
+        10_000,
+        None,
+        None,
+        true,
+        store(),
+    ))
+    .await;
+
+    tokio::task::spawn_blocking(move || {
+        let client = RemoteEngine::new(format!("http://{near}"), None);
+        let tables = vec![NamedSource {
+            name: "t".to_string(),
+            source: Source::resolve(&path, None).unwrap(),
+        }];
+        let ctx = bounded();
+        let sql = "SELECT id, name FROM t WHERE id % 7 <> 2 ORDER BY id";
+        let whole = |stream: lakeleto::engine::RowStream| {
+            let schema = stream.schema().clone();
+            let batches: Vec<RecordBatch> = stream.map(|b| b.unwrap()).collect();
+            arrow_select::concat::concat_batches(&schema, &batches).unwrap()
+        };
+        let here = whole(
+            DataFusionEngine::new()
+                .query_stream(&ctx, sql, &tables, Some(20_000))
+                .unwrap(),
+        );
+        let there = whole(
+            client
+                .query_stream(&ctx, sql, &tables, Some(20_000))
+                .unwrap(),
+        );
+        assert_eq!(there.num_rows(), 17_143);
+        assert_eq!(there, here);
+
+        // Twenty streams, more than the 16 either server delivers at once, each dropped after
+        // its first batch. A place given back late is waited for; one never given back is not.
+        for i in 0..20 {
+            let started = std::time::Instant::now();
+            let mut stream = loop {
+                match client.query_stream(&ctx, sql, &tables, Some(20_000)) {
+                    Ok(stream) => break stream,
+                    Err(e)
+                        if e.to_string().contains("already delivering")
+                            && started.elapsed() < std::time::Duration::from_secs(10) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("stream {i}: {e}"),
+                }
+            };
+            assert!(stream.next().unwrap().unwrap().num_rows() > 0, "stream {i}");
+        }
+        let again = whole(
+            client
+                .query_stream(&ctx, sql, &tables, Some(20_000))
+                .unwrap(),
+        );
+        assert_eq!(again, here);
+    })
+    .await
+    .unwrap();
+    drop_blocking(remote).await;
 }

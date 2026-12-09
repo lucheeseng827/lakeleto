@@ -583,3 +583,106 @@ fn a_diff_side_in_a_store_names_a_snapshot_only_where_its_whole_name_is_nothing(
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("could not tell whether"), "{out}");
 }
+
+/// SQL reads a Delta table's data files for the columns a query uses alone, by ranged requests for
+/// those columns' chunks: a query of a narrow column fetches a fraction of what a query of every
+/// column does, and a count, or a query of a partition column alone, fetches the files' footers
+/// and no column at all.
+#[cfg(feature = "sql")]
+#[test]
+fn sql_fetches_only_the_columns_a_query_uses() {
+    use arrow_array::ArrayRef;
+    use lakeleto::engine::sql::DataFusionEngine;
+    use lakeleto::NamedSource;
+    use parquet::arrow::ArrowWriter;
+
+    const PREFIX: &str = "warehouse/delta/wide";
+    let s3 = FakeS3::start();
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+        arrow_schema::Field::new("pad", arrow_schema::DataType::Utf8, false),
+    ]));
+    let mut actions = vec![serde_json::json!({"metaData": {
+        "id": "wide",
+        "format": {"provider": "parquet", "options": {}},
+        "schemaString": serde_json::json!({"type": "struct", "fields": [
+            {"name": "id", "type": "long", "nullable": false, "metadata": {}},
+            {"name": "pad", "type": "string", "nullable": false, "metadata": {}},
+            {"name": "part", "type": "integer", "nullable": true, "metadata": {}}
+        ]}).to_string(),
+        "partitionColumns": ["part"],
+        "configuration": {},
+        "createdTime": 0
+    }})];
+    for part in 0..3i64 {
+        let ids: Vec<i64> = (part * 30_000..(part + 1) * 30_000).collect();
+        let pads: Vec<String> = ids.iter().map(|i| format!("{i:0>64}")).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)) as ArrayRef,
+                Arc::new(StringArray::from(pads)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut body = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut body, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let name = format!("part={part}/data.parquet");
+        actions.push(serde_json::json!({"add": {
+            "path": name,
+            "partitionValues": {"part": part.to_string()},
+            "size": body.len(),
+            "modificationTime": 0,
+            "dataChange": true
+        }}));
+        s3.put(&format!("{PREFIX}/{name}"), body);
+    }
+    let lines: Vec<String> = actions.iter().map(|a| a.to_string()).collect();
+    s3.put(
+        &format!("{PREFIX}/_delta_log/00000000000000000000.json"),
+        lines.join("\n") + "\n",
+    );
+    let engine = DataFusionEngine::with_store_options(s3.options());
+    let sent = |sql: &str| {
+        s3.reset();
+        let rows = engine
+            .query(
+                &RequestContext::detached(),
+                sql,
+                &[NamedSource {
+                    name: "t".to_string(),
+                    source: Source::with_format(uri(PREFIX), Format::Delta),
+                }],
+            )
+            .unwrap();
+        let first = rows.batches[0].column(0).clone();
+        (s3.sent(), first)
+    };
+    let value = |a: &ArrayRef| {
+        let a = arrow_cast::cast(a, &arrow_schema::DataType::Int64).unwrap();
+        a.as_any().downcast_ref::<Int64Array>().unwrap().value(0)
+    };
+    let (every, _) = sent("SELECT max(id), max(pad), max(part) FROM t");
+    let (id, max) = sent("SELECT max(id) FROM t");
+    let (count, n) = sent("SELECT count(*) FROM t");
+    let (part, parts) = sent("SELECT count(DISTINCT part) FROM t");
+    eprintln!(
+        "fetched: every column {every} bytes, id alone {id}, a count {count}, the partition column \
+         {part}"
+    );
+    assert_eq!((value(&max), value(&n), value(&parts)), (89_999, 90_000, 3));
+    assert!(
+        id * 4 < every,
+        "a query of id fetched {id} bytes, of every column {every}"
+    );
+    assert!(
+        count * 4 < id,
+        "a count fetched {count} bytes, a query of id {id}"
+    );
+    assert!(
+        part * 4 < id,
+        "a query of the partition column fetched {part} bytes, a query of id {id}"
+    );
+}

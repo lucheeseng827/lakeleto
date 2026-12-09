@@ -24,7 +24,15 @@
 //! one. Adding the hosted engine later is a new impl + a base-URL swap, not a rewrite. See
 //! `the design notes`.
 
-#[cfg(all(test, any(feature = "excel", feature = "xml")))]
+#[cfg(all(
+    test,
+    any(
+        feature = "excel",
+        feature = "xml",
+        feature = "yaml",
+        feature = "contracts"
+    )
+))]
 mod alloc_watch;
 #[cfg(feature = "serve")]
 pub mod api;
@@ -36,12 +44,17 @@ pub mod check_table;
 pub mod cli;
 pub mod confine;
 pub mod context;
+#[cfg(feature = "contracts")]
+pub mod contract_text;
 /// The double-click launcher's port/reuse logic (see `bin/lakeleto-desktop.rs`).
 #[cfg(feature = "serve")]
 pub mod desktop;
 pub mod diff;
 /// `lakeleto drift`: the schema variants across the files of a Parquet dataset directory.
 pub mod drift;
+/// A service this process sends to (an OpenLineage endpoint, Pulse): the URL rule and the client.
+#[cfg(any(feature = "openlineage", feature = "observe"))]
+pub mod endpoint;
 pub mod engine;
 pub mod error;
 /// `lakeleto flight`: the tables named on its command line, read-only, to Flight SQL clients.
@@ -56,6 +69,7 @@ pub mod icon;
 /// OpenLineage events: a run of `check`, `diff` or an export, sent where one is asked for.
 #[cfg(feature = "openlineage")]
 pub mod lineage;
+pub mod link;
 /// Marts: a table refreshed by versions, none replaced, read by `@latest`.
 pub mod mart;
 /// `lakeleto mcp`: the tables, read-only, to an AI agent over the Model Context Protocol.
@@ -63,12 +77,20 @@ pub mod mart;
 pub mod mcp;
 #[cfg(feature = "object-store")]
 pub mod objstore;
+/// `lakeleto observe`: a table's row count, size and last change, sent to a Pulse monitor.
+#[cfg(feature = "observe")]
+pub mod observe;
+/// OpenTelemetry traces from `serve`, sent to an OTLP collector when `--otlp-endpoint` names one.
+#[cfg(feature = "otel")]
+pub mod otel;
 pub mod protocol;
 pub mod render;
 pub mod shift;
 pub mod snapshot;
 pub mod source;
 pub mod table_out;
+/// W3C trace context: a span's place in a trace, as `traceparent` carries it.
+pub mod trace;
 pub mod workspace;
 #[cfg(feature = "remote")]
 pub mod workspace_remote;

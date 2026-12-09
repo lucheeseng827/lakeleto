@@ -119,6 +119,26 @@ pub struct Cli {
     )]
     pub max_decompressed: u64,
 
+    /// The most memory one SQL query's sorts, aggregates and joins hold. Past it a sort or an
+    /// aggregate spills to disk (`--spill-dir`) and goes on; a join, which cannot, stops the query
+    /// with an error naming this. A size as for `--max-decompressed`, or `unlimited` for no limit
+    /// (nothing then spills). Defaults to half the machine's memory, or of its container's limit
+    /// in one. Env: LAKELETO_SQL_MEMORY. In builds with the `sql` feature.
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        env = "LAKELETO_SQL_MEMORY",
+        value_parser = parse_memory_limit
+    )]
+    pub sql_memory: Option<MemoryLimit>,
+
+    /// The directory SQL queries spill to past `--sql-memory`: an existing one, on a disk with room
+    /// for what a query sorts. Defaults to the system's temporary directory. Env:
+    /// LAKELETO_SPILL_DIR. In builds with the `sql` feature.
+    #[arg(long, global = true, value_name = "DIR", env = "LAKELETO_SPILL_DIR")]
+    pub spill_dir: Option<PathBuf>,
+
     /// Send this run to an OpenLineage endpoint (Marquez's `/api/v1/lineage`, say) as START and
     /// COMPLETE, or FAIL, events naming the datasets it read and wrote: for `check` (with each
     /// gate and contract rule as an assertion, and what it measured), `diff`, `head` or `query`
@@ -128,11 +148,56 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "URL")]
     pub openlineage: Option<String>,
 
+    /// The lineage server `lineage` asks which jobs wrote a table and which read it:
+    /// `marquez:<url>` (an OpenLineage backend's root) or `dagron:<url>` (dagron's gateway). https,
+    /// or plain http only to this machine. The key is LAKELETO_LINEAGE_TOKEN's (for Marquez,
+    /// OPENLINEAGE_API_KEY's when that is not set). Env: LAKELETO_LINEAGE_FROM. In builds with the
+    /// `openlineage` feature.
+    #[cfg(feature = "openlineage")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "KIND:URL",
+        env = "LAKELETO_LINEAGE_FROM"
+    )]
+    pub lineage_from: Option<String>,
+
     #[command(subcommand)]
     pub cmd: Cmd,
 }
 
+/// `--sql-memory`: a number of bytes, or no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLimit {
+    Bytes(u64),
+    Unlimited,
+}
+
 impl Cli {
+    /// What one SQL query may hold and where it spills: `--sql-memory` and `--spill-dir`, refused
+    /// here if the directory is not one, rather than at a query's first spill.
+    #[cfg(feature = "sql")]
+    pub fn sql_memory(&self) -> Result<crate::engine::sql::SqlMemory> {
+        let mut memory = crate::engine::sql::SqlMemory::default();
+        match self.sql_memory {
+            None => {}
+            Some(MemoryLimit::Unlimited) => memory.limit = None,
+            Some(MemoryLimit::Bytes(bytes)) => {
+                memory.limit = Some(usize::try_from(bytes).unwrap_or(usize::MAX))
+            }
+        }
+        if let Some(dir) = &self.spill_dir {
+            if !dir.is_dir() {
+                return Err(EngineError::Other(format!(
+                    "--spill-dir {} is not a directory",
+                    dir.display()
+                )));
+            }
+            memory.spill_dir = Some(dir.clone());
+        }
+        Ok(memory)
+    }
+
     /// The context a one-shot command reads under: nothing to say about the call, but whether it
     /// may read a mart's unpromoted versions (`--unpromoted`).
     pub fn context(&self) -> RequestContext {
@@ -284,6 +349,39 @@ pub enum Cmd {
         fail_on: Vec<crate::drift::FailOn>,
     },
 
+    /// The jobs that wrote a table and the jobs that read it, as the lineage server
+    /// `--lineage-from` names knows them: Marquez's lineage graph, or dagron's dataset registry,
+    /// where its consumers are the workflows a new version wakes (`on_datasets:`). The table is
+    /// named as the OpenLineage events Lakeleto sends name it. `-o table` (the default) or `json`.
+    #[cfg(feature = "openlineage")]
+    Lineage {
+        /// The table: a path, an object URI, or a catalog or database reference.
+        reference: String,
+    },
+
+    /// Send a table's row count, size and last change to a Pulse monitor (doneyet's freshness and
+    /// volume watch): the step a pipeline runs after it writes the table. From the table's
+    /// metadata and its listing only, never a scan; what it cannot tell cheaply is left out, and
+    /// the output says why. The observation's time is the table's last change, and a table whose
+    /// last change is not known is refused unless `--at-now`. The token is
+    /// `DONEYET_ADMIN_TOKEN`'s, never a flag. `-o table` (the default) or `json`.
+    #[cfg(feature = "observe")]
+    Observe {
+        /// The table: a path, an object URI, or a catalog or database reference.
+        reference: String,
+        /// The Pulse monitor's slug.
+        #[arg(long, value_name = "SLUG")]
+        monitor: String,
+        /// The doneyet server (`https://doneyet.example`), when `DONEYET_API_URL` does not name
+        /// it. Plain http only to this machine.
+        #[arg(long, value_name = "URL")]
+        pulse: Option<String>,
+        /// Leave the observation's time to Pulse's clock: for a table whose last change is not
+        /// known (a database's, say), or a step that has just written it.
+        #[arg(long)]
+        at_now: bool,
+    },
+
     /// Check a table against a baseline file of what it was, and how long ago it changed: a gate
     /// for CI and pipelines. Fails (exit 3) on a column removed, retyped or changed in
     /// nullability, rows dropping by more than `--max-row-drop`, a column's share of nulls rising
@@ -341,8 +439,9 @@ pub enum Cmd {
         #[arg(long, requires = "contract")]
         allow_unenforced: bool,
         /// The most memory the contract's `unique` rules may hold the values they have seen in,
-        /// by estimate: a number of bytes, or one with a suffix in powers of 1024 — `512M`,
-        /// `2GiB`. Past it uniqueness is not checked for the rest of the table, and the contract
+        /// each counted as its text and 100 bytes to hold it: a number of bytes, or one with a
+        /// suffix in powers of 1024 — `512M`, `2GiB`. Past it a value not held before is not
+        /// checked for the rest of the table (a repeat of one held still is), and the contract
         /// gate is unknown, or partial with `--allow-unenforced`.
         #[arg(
             long,
@@ -438,8 +537,8 @@ pub enum Cmd {
         #[arg(long, requires = "contract")]
         allow_unenforced: bool,
         /// The most memory the contract's `unique` rules may hold the values they have seen in, as
-        /// `check --unique-memory`. Past it uniqueness is not checked for the rest of the version:
-        /// the contract gate cannot tell and the version is not promoted, or, with
+        /// `check --unique-memory`. Past it a value not held before is not checked for the rest of
+        /// the version: the contract gate cannot tell and the version is not promoted, or, with
         /// `--allow-unenforced`, the gate passes partially.
         #[arg(
             long,
@@ -471,6 +570,18 @@ pub enum Cmd {
         /// Require this bearer token on `/v1/*` (else the API is open). Env: LAKELETO_TOKEN.
         #[arg(long, env = "LAKELETO_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// With no `--token`, also answer requests addressed to this host name. Without a token a
+        /// server answers only requests addressed to an IP address or `localhost` (and the name in
+        /// `--addr`, if it has one), so that a web page cannot reach it through a DNS name pointed
+        /// at it (DNS rebinding). Repeat it, or give several separated by commas. A name alone,
+        /// such as `lakeleto.internal`: no scheme, port or wildcard.
+        #[arg(
+            long = "allowed-host",
+            value_name = "NAME",
+            env = "LAKELETO_ALLOWED_HOSTS",
+            value_delimiter = ','
+        )]
+        allowed_hosts: Vec<String>,
         /// Confine `/v1/*` file access to this directory (reject reads/browse outside it). Off by
         /// default — set it when exposing the API beyond your own machine.
         #[arg(long)]
@@ -509,6 +620,13 @@ pub enum Cmd {
               value_parser = clap::value_parser!(u64).range(
                   1..=crate::api::STREAM_MAX_TIME_MAX.as_secs()))]
         stream_max_time: Option<u64>,
+        /// Send a trace of each `/v1` request, and the engine calls made for it, to this
+        /// OpenTelemetry collector over OTLP/HTTP: its base URL (`http://localhost:4318`), or its
+        /// `/v1/traces` URL. `https`, or plain `http` to this machine only. A span carries the
+        /// route and the status, never a path, a filter value or SQL. Unset, as by default, nothing
+        /// is sent. Needs a build with the `otel` feature.
+        #[arg(long, value_name = "URL")]
+        otlp_endpoint: Option<String>,
     },
 
     /// Open a file in the embedded SPA: start the server and launch a browser tab. Needs `--features serve`.
@@ -541,23 +659,23 @@ pub enum Cmd {
         #[arg(long, default_value_t = DEFAULT_SCAN)]
         default_scan: usize,
         /// The most rows `preview` and `query` return in one call.
-        #[arg(long, default_value_t = 1_000,
+        #[arg(long, default_value_t = crate::mcp::DEFAULT_MAX_ROWS,
               value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         max_rows: usize,
         /// The most bytes of JSON one call returns; rows past it are left out, and the result
         /// says so.
-        #[arg(long, default_value_t = 32 * 1024,
+        #[arg(long, default_value_t = crate::mcp::DEFAULT_MAX_BYTES,
               value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1024..))]
         max_bytes: usize,
         /// Seconds a call may run before it is answered with an error. Reading files stops
         /// there; a database query that has started runs on, and its result is dropped.
-        #[arg(long, default_value_t = 30,
+        #[arg(long, default_value_t = crate::mcp::DEFAULT_TIMEOUT_SECS,
               value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..))]
         timeout: u64,
     },
     /// Serve the tables named here to Flight SQL clients — ADBC (Python, R, Go, Java), JDBC tools,
     /// notebooks — read-only, over gRPC: each statement one `SELECT`, `WITH` or `EXPLAIN` over
-    /// them, run by the SQL engine. Needs `--features flight`.
+    /// them, run by the SQL engine. Needs `--features flight`, which the release binaries have.
     #[cfg(feature = "flight")]
     Flight {
         /// Bind address for the gRPC listener. Loopback by default; any other address needs
@@ -730,6 +848,49 @@ fn serve_lineage(_: &Cli) -> Result<Option<crate::api::Lineage>> {
     Ok(None)
 }
 
+/// The lineage server `serve --lineage-from` (or LAKELETO_LINEAGE_FROM) names, which
+/// `GET /v1/lineage` asks: refused at start when it is not one, as a bad --openlineage is.
+#[cfg(all(feature = "serve", feature = "openlineage"))]
+fn serve_lineage_from(cli: &Cli) -> Result<Option<crate::api::LineageFrom>> {
+    cli.lineage_from
+        .as_deref()
+        .map(|from| {
+            crate::lineage::read::Server::parse(from)
+                .map_err(|why| EngineError::Other(format!("cannot ask --lineage-from: {why}")))
+        })
+        .transpose()
+}
+
+/// Without the feature there is no `--lineage-from`, and a server asks no lineage server.
+#[cfg(all(feature = "serve", not(feature = "openlineage")))]
+fn serve_lineage_from(_: &Cli) -> Result<Option<crate::api::LineageFrom>> {
+    Ok(None)
+}
+
+/// The collector `serve --otlp-endpoint` names, held to [`crate::otel::Endpoint`]'s rule.
+#[cfg(feature = "otel")]
+fn serve_traces(flag: Option<&str>) -> Result<Option<crate::api::Traces>> {
+    flag.map(|url| {
+        crate::otel::Endpoint::parse(url).map_err(|why| {
+            EngineError::Other(format!("cannot send traces to --otlp-endpoint: {why}"))
+        })
+    })
+    .transpose()
+}
+
+/// Without the feature, `--otlp-endpoint` is refused, naming it: a server asked for traces it
+/// cannot send would otherwise look traced and send nothing.
+#[cfg(all(feature = "serve", not(feature = "otel")))]
+fn serve_traces(flag: Option<&str>) -> Result<Option<crate::api::Traces>> {
+    match flag {
+        Some(_) => Err(EngineError::missing_feature(
+            "send traces to an OpenTelemetry collector",
+            "otel",
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Send the run `record` describes, once its result is whole (an export's file in place): START,
 /// then COMPLETE, or FAIL for an error. A failed gate, or a diff that found a change, completed.
 /// Nothing is sent when an input has no OpenLineage name, and a failure to send changes nothing
@@ -802,6 +963,8 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
     let ctx = cli.context();
     refuse_unpromoted_elsewhere(cli)?;
     crate::source::set_max_decompressed(cli.max_decompressed);
+    #[cfg(feature = "sql")]
+    crate::engine::sql::set_sql_memory(cli.sql_memory()?);
     let output = cli.output();
     check_output(
         &cli.cmd,
@@ -1007,6 +1170,73 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             if report.fails(fail_on) {
                 code = crate::drift::EXIT_FOUND;
             }
+        }
+        #[cfg(feature = "observe")]
+        Cmd::Observe {
+            reference,
+            monitor,
+            pulse,
+            at_now,
+        } => {
+            use crate::observe;
+            // Where and with what token are settled before the table is read.
+            let refused = |why: String| EngineError::Other(format!("cannot send to Pulse: {why}"));
+            let to = observe::target(pulse.as_deref(), monitor).map_err(refused)?;
+            let token = observe::token().map_err(refused)?;
+            let source = source_for(cli, Path::new(reference))?;
+            let engine = engines_for(cli)?.resolve(Need::Read(&source))?;
+            let schema = engine.schema(&ctx, &source)?;
+            let files = engine.files(&ctx, &source)?;
+            let (sent, not_sent) = observe::observation(&schema, &files, *at_now)
+                .map_err(|why| EngineError::Other(format!("nothing sent to Pulse: {why}")))?;
+            observe::send(&to, &token, &sent, monitor).map_err(|why| {
+                EngineError::Other(format!("Pulse at {} did not take it: {why}", to.shown()))
+            })?;
+            let report = observe::Report {
+                monitor: monitor.clone(),
+                pulse: to.shown().to_string(),
+                sent,
+                not_sent,
+            };
+            let text = match output {
+                Output::Json => {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Other(format!("encode the report: {e}")))?
+                        + "\n"
+                }
+                _ => observe::render_text(&report),
+            };
+            write!(sink, "{text}")?;
+        }
+        #[cfg(feature = "openlineage")]
+        Cmd::Lineage { reference } => {
+            use crate::lineage::read;
+            let from = cli.lineage_from.as_deref().ok_or_else(|| {
+                EngineError::Other(format!(
+                    "name the server to ask: --lineage-from marquez:<url> or dagron:<url> \
+                     (or {})",
+                    read::FROM_ENV
+                ))
+            })?;
+            let server = read::Server::parse(from)
+                .map_err(|why| EngineError::Other(format!("cannot ask --lineage-from: {why}")))?;
+            // Named as the events this machine sends name it; with `--remote-url`, as the
+            // server's do, for which a path is the server's own. The refusal names the table as
+            // `why` does, never as given: a database URI's password is in that.
+            let dataset = crate::lineage::dataset(&ctx, reference, uses_remote(cli))
+                .map_err(|why| EngineError::Other(format!("no lineage name: {why}")))?;
+            let neighbours = read::lookup(&server, &dataset).map_err(|why| {
+                EngineError::Other(format!("lineage from {}: {why}", server.shown()))
+            })?;
+            let text = match output {
+                Output::Json => {
+                    serde_json::to_string_pretty(&neighbours)
+                        .map_err(|e| EngineError::Other(format!("encode the lineage: {e}")))?
+                        + "\n"
+                }
+                _ => read::render_text(&neighbours, &server.shown()),
+            };
+            write!(sink, "{text}")?;
         }
         Cmd::Check {
             path,
@@ -1424,6 +1654,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             addr,
             default_scan,
             token,
+            allowed_hosts,
             root,
             workspace_remote,
             workspace_remote_token,
@@ -1431,7 +1662,10 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             write_dir,
             stream_stall,
             stream_max_time,
+            otlp_endpoint,
         } => {
+            // Refused before anything else starts, as a bad --openlineage is.
+            let traces = serve_traces(otlp_endpoint.as_deref())?;
             let store = workspace_store(workspace_remote, workspace_remote_token, workspace_home)?;
             let write_dir = write_dir
                 .as_deref()
@@ -1447,9 +1681,12 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 store,
                 write_dir,
                 serve_lineage(cli)?,
+                serve_lineage_from(cli)?,
                 crate::api::StreamLimits::default()
                     .with_stall(std::time::Duration::from_secs(*stream_stall))
                     .with_max_time(stream_max_time.map(std::time::Duration::from_secs)),
+                traces,
+                allowed_hosts,
             )?;
         }
         #[cfg(feature = "serve")]
@@ -1460,12 +1697,11 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             token,
             root,
         } => {
-            // Absolutize so the server resolves the file regardless of its own working dir.
+            // Absolutize so the server resolves the file regardless of its own working dir: the
+            // server is started here, so here is where a relative path was meant.
             let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            let url = format!(
-                "http://{addr}/?path={}",
-                crate::api::encode_query(&abs.to_string_lossy())
-            );
+            let url = crate::link::deep_link(&format!("http://{addr}"), &abs.to_string_lossy())
+                .map_err(|why| EngineError::Other(format!("cannot open it: {why}")))?;
             crate::api::serve(
                 addr,
                 EngineRegistry::local(),
@@ -1476,7 +1712,10 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 None,
                 None,
                 None,
+                None,
                 crate::api::StreamLimits::default(),
+                None,
+                &[],
             )?;
         }
         #[cfg(feature = "mcp")]
@@ -1568,6 +1807,12 @@ fn check_output(cmd: &Cmd, output: Output, out: bool, stdout_is_terminal: bool) 
             output.name()
         ));
     }
+    if name == "lineage" && !matches!(output, Output::Table | Output::Json) {
+        return refuse(format!(
+            "`lineage` prints what a server knows: `-o table` or `json`, not `{}`",
+            output.name()
+        ));
+    }
     // A check is a report with three forms; JUnit is only a check's.
     if name == "check" && !matches!(output, Output::Table | Output::Json | Output::Junit) {
         return refuse(format!(
@@ -1607,6 +1852,19 @@ fn check_output(cmd: &Cmd, output: Output, out: bool, stdout_is_terminal: bool) 
         }
     }
     Ok(())
+}
+
+/// A memory limit: `unlimited` (any case), or a size as [`parse_bytes`] reads it, not zero.
+///
+/// Public so the plane's own `--sql-memory` reads the same spellings as this one.
+pub fn parse_memory_limit(s: &str) -> std::result::Result<MemoryLimit, String> {
+    if s.trim().eq_ignore_ascii_case("unlimited") {
+        return Ok(MemoryLimit::Unlimited);
+    }
+    match parse_bytes(s)? {
+        0 => Err("`0` would refuse every query: use `unlimited` for no limit".into()),
+        bytes => Ok(MemoryLimit::Bytes(bytes)),
+    }
 }
 
 /// A size in bytes: a number, or one with a suffix in powers of 1024 (`K`, `M`, `G`, `T`, each
@@ -1709,6 +1967,10 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Info { .. } => "info",
         Cmd::Diff { .. } => "diff",
         Cmd::Drift { .. } => "drift",
+        #[cfg(feature = "openlineage")]
+        Cmd::Lineage { .. } => "lineage",
+        #[cfg(feature = "observe")]
+        Cmd::Observe { .. } => "observe",
         Cmd::Check { .. } => "check",
         Cmd::Engines => "engines",
         #[cfg(feature = "catalog")]
@@ -2663,6 +2925,28 @@ mod tests {
         }
     }
 
+    /// `serve --allowed-host` lists no name unless given, and takes several, repeated or
+    /// separated by commas.
+    #[cfg(feature = "serve")]
+    #[test]
+    fn allowed_hosts_are_none_unless_given_and_repeat() {
+        let names = |extra: &[&str]| {
+            let mut argv = vec!["lakeleto", "serve"];
+            argv.extend_from_slice(extra);
+            match Cli::try_parse_from(&argv).unwrap().cmd {
+                Cmd::Serve { allowed_hosts, .. } => allowed_hosts,
+                _ => panic!("not a serve"),
+            }
+        };
+        if std::env::var_os("LAKELETO_ALLOWED_HOSTS").is_none() {
+            assert!(names(&[]).is_empty());
+        }
+        assert_eq!(
+            names(&["--allowed-host", "a.internal", "--allowed-host", "b,c"]),
+            ["a.internal", "b", "c"]
+        );
+    }
+
     /// `serve --stream-stall` is 60 seconds unless given, and takes 1 to 3600: a stalled reader
     /// holds its stream's place until the stall time is up, so there is no "never".
     #[cfg(feature = "serve")]
@@ -3103,6 +3387,59 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["report.arrow"]);
+    }
+
+    /// `--sql-memory` takes a size, or `unlimited`; never 0, which would refuse every query.
+    #[test]
+    fn a_memory_limit_is_a_size_or_unlimited() {
+        assert_eq!(
+            parse_memory_limit("512M"),
+            Ok(MemoryLimit::Bytes(512 << 20))
+        );
+        assert_eq!(parse_memory_limit("Unlimited"), Ok(MemoryLimit::Unlimited));
+        assert!(parse_memory_limit("0").is_err());
+        assert!(parse_memory_limit("lots").is_err());
+        let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
+        assert_eq!(cli.sql_memory, None);
+        assert_eq!(cli.spill_dir, None);
+    }
+
+    /// The default memory is the machine's, unlimited takes the limit away, and a spill directory
+    /// that is not one is refused before any query.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sql_memory_follows_its_flags() {
+        let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
+        assert_eq!(
+            cli.sql_memory().unwrap(),
+            crate::engine::sql::SqlMemory::default()
+        );
+        let cli =
+            Cli::try_parse_from(["lakeleto", "--sql-memory", "unlimited", "engines"]).unwrap();
+        assert_eq!(cli.sql_memory().unwrap().limit, None);
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().to_str().unwrap();
+        let cli = Cli::try_parse_from([
+            "lakeleto",
+            "--sql-memory",
+            "64M",
+            "--spill-dir",
+            spill,
+            "engines",
+        ])
+        .unwrap();
+        let memory = cli.sql_memory().unwrap();
+        assert_eq!(memory.limit, Some(64 << 20));
+        assert_eq!(memory.spill_dir.as_deref(), Some(dir.path()));
+        let missing = dir.path().join("missing");
+        let cli = Cli::try_parse_from([
+            "lakeleto",
+            "--spill-dir",
+            missing.to_str().unwrap(),
+            "engines",
+        ])
+        .unwrap();
+        assert!(cli.sql_memory().is_err());
     }
 
     /// `--max-decompressed` takes bytes, or a size in powers of 1024 however its unit is written.

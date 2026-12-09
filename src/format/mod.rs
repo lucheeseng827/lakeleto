@@ -11,6 +11,9 @@
 pub(crate) mod archive;
 pub(crate) mod arff;
 pub(crate) mod arrow;
+pub(crate) mod avro;
+#[cfg(feature = "cbor")]
+pub(crate) mod cbor;
 pub(crate) mod codec;
 pub(crate) mod csv;
 pub(crate) mod dialect;
@@ -18,8 +21,13 @@ pub(crate) mod excel;
 #[cfg(feature = "excel")]
 pub(crate) mod grid;
 pub(crate) mod json;
+#[cfg(feature = "msgpack")]
+pub(crate) mod msgpack;
+pub(crate) mod transcode;
 #[cfg(feature = "xml")]
 pub(crate) mod xml;
+#[cfg(feature = "yaml")]
+pub(crate) mod yaml;
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -145,6 +153,13 @@ pub(crate) trait FormatReader: Send + Sync {
     /// The lower-case file extensions that mean this format.
     fn extensions(&self) -> &'static [&'static str];
 
+    /// Whether this build reads the format. A reader whose feature is off stays in the registry,
+    /// so its files are named and refused with the feature to rebuild with, but it is no format
+    /// the build reads, and [`built_formats`] leaves it out.
+    fn built(&self) -> bool {
+        true
+    }
+
     /// How the SQL engine reads this format, compressed with `codec` or not — so a reader cannot
     /// be added without deciding it. A compressed file is read in passes through this reader
     /// ([`SqlSupport::Streamed`]) rather than decompressed by DataFusion, which knows no limit:
@@ -230,7 +245,7 @@ pub(crate) trait FormatReader: Send + Sync {
 }
 
 /// Every [`FormatReader`], in the order capability lists report them.
-static READERS: [&dyn FormatReader; 8] = [
+static READERS: [&dyn FormatReader; 12] = [
     &csv::CSV,
     &csv::TSV,
     &json::JSON,
@@ -239,6 +254,10 @@ static READERS: [&dyn FormatReader; 8] = [
     &csv::TEXT,
     &excel::EXCEL,
     &csv::XML,
+    &avro::AVRO,
+    &transcode::MSGPACK,
+    &transcode::CBOR,
+    &transcode::YAML,
 ];
 
 /// The reader for `format`, if it is one of the registry's.
@@ -254,9 +273,10 @@ pub(crate) fn format_for_extension(ext: &str) -> Option<Format> {
         .map(|r| r.format())
 }
 
-/// The registry's formats, in order.
-pub(crate) fn formats() -> impl Iterator<Item = Format> {
-    READERS.iter().map(|r| r.format())
+/// The registry's formats this build reads, in order: what `lakeleto engines` and
+/// `GET /v1/engines` say the build reads.
+pub(crate) fn built_formats() -> impl Iterator<Item = Format> {
+    READERS.iter().filter(|r| r.built()).map(|r| r.format())
 }
 
 /// One version of an input's bytes: what a reader keys what it learns about an input by, so that
@@ -343,7 +363,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> Cache<K, V> {
 /// grid's windows of a file just opened — wait for the one load and share what it read, rather
 /// than each reading the file alongside it. Loads of other keys don't wait.
 #[cfg_attr(
-    not(any(feature = "zip", feature = "excel", feature = "xml")),
+    not(any(feature = "zip", feature = "excel", feature = "xml", feature = "avro")),
     allow(dead_code)
 )]
 pub(crate) struct Weighed<K, V> {
@@ -380,7 +400,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg_attr(
-    not(any(feature = "zip", feature = "excel", feature = "xml")),
+    not(any(feature = "zip", feature = "excel", feature = "xml", feature = "avro")),
     allow(dead_code)
 )]
 impl<K: PartialEq + Clone, V> Weighed<K, V> {
@@ -819,7 +839,11 @@ mod tests {
                 Format::Arff,
                 Format::Text,
                 Format::Excel,
-                Format::Xml
+                Format::Xml,
+                Format::Avro,
+                Format::MsgPack,
+                Format::Cbor,
+                Format::Yaml
             ]
         );
         assert_eq!(
@@ -830,22 +854,26 @@ mod tests {
                 Format::Json,
                 Format::Arff,
                 Format::Text,
-                Format::Xml
+                Format::Xml,
+                Format::MsgPack,
+                Format::Cbor,
+                Format::Yaml
             ]
         );
         assert!(formats(|r| r.compressible() && !r.streams_objects()).is_empty());
     }
 
-    /// Only Arrow's reader knows how many rows a file holds without reading them, from its footer.
-    /// Any other reader is not asked, and says it cannot count rather than guess if it is.
+    /// Only Arrow's reader and Avro's know how many rows a file holds without reading them: from
+    /// Arrow's footer, from the heads of Avro's blocks. Any other reader is not asked, and says it
+    /// cannot count rather than guess if it is.
     #[test]
-    fn only_arrow_counts_rows_without_reading_them() {
+    fn only_arrow_and_avro_count_rows_without_reading_them() {
         let counting: Vec<Format> = READERS
             .iter()
             .filter(|r| r.counts_rows())
             .map(|r| r.format())
             .collect();
-        assert_eq!(counting, [Format::Arrow]);
+        assert_eq!(counting, [Format::Arrow, Format::Avro]);
         for r in READERS.iter().filter(|r| !r.counts_rows()) {
             let count = r.row_count(Input::Bytes(b"id\n1\n2\n")).unwrap();
             assert_eq!(count, None, "{}", r.format());
@@ -869,6 +897,7 @@ mod tests {
         // Uncompressed, CSV and TSV keep DataFusion's own scan, across every core.
         let native = |format| matches!(reader(format).unwrap().sql(None), SqlSupport::Native);
         assert!(native(Format::Csv) && native(Format::Tsv) && native(Format::Arrow));
-        assert!(!native(Format::Json));
+        // Avro through its reader too: DataFusion's inflates a block with no limit.
+        assert!(!native(Format::Json) && !native(Format::Avro));
     }
 }

@@ -5,7 +5,7 @@
 // export/import. Open tabs + grid state persist through the store, so a reload restores the
 // workbench. Falls back to an offline localStorage store + sample tables when no server answers.
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { connectLakeleto, displayPath, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
+import { ApiError, connectLakeleto, displayPath, LakeletoHttpClient, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip, InlineEdit } from "./components";
 import { editedName, folderAndName, nextWorkspaceName } from "./naming";
 import { TableView } from "./TableView";
@@ -15,6 +15,8 @@ import { asChart, defaultChart, type SavedViz } from "./chartmath";
 import { dagpaneManifest, manifestFileName, martDagpaneManifest, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
+import { ConnectDialog } from "./connect";
+import { parseDeepLink, withoutDeepLink } from "./deeplink";
 
 /** A plausible table name for the "copy as INSERT" action.
  *
@@ -36,12 +38,15 @@ function tableNameFor(path: string): string {
 }
 
 const qs = new URLSearchParams(location.search);
-// `lakeleto open <file>` starts the server and points the browser at `/?path=<file>`. It is taken
-// once, by the first workspace load: switching workspaces or reloading the page must not keep
-// reopening it, so it is also dropped from the address bar once used.
-let deepLink: string | null = qs.get("path");
+// A deep link (`/?path=<reference>`, the contract in src/deeplink.ts) — `lakeleto open <file>`
+// points the browser at one, and so can a sibling tool. It is taken once, by the first workspace
+// load: switching workspaces or reloading the page must not keep reopening it, so it is also
+// dropped from the address bar once used. One this app does not read opens nothing and says why.
+const linked = parseDeepLink(location.search);
+let deepLink: string | null = linked.path;
+let deepLinkError: string | null = linked.error;
 const dropDeepLink = () => {
-  try { const u = new URL(location.href); u.searchParams.delete("path"); history.replaceState(history.state, "", u); } catch { /* no history API */ }
+  try { history.replaceState(history.state, "", withoutDeepLink(location.href)); } catch { /* no history API */ }
 };
 // A token the app was opened with — `#token=` (a fragment, never sent to any server, so the way to
 // share a link) or `?token=` (which the first request carries, so a proxy's access log may record
@@ -80,12 +85,14 @@ const initialToken = (() => {
   }
   return token;
 })();
-/** Where this page reaches Lakeleto, without any query or fragment `?api=` carried (a token): the
- *  base a dagpane manifest reads from. */
-const serverBase = () => {
-  const api = apiParam ? new URL(apiParam, location.href) : null;
+/** Where this page reaches Lakeleto, without any query or fragment the address carried (a token):
+ *  the base a dagpane manifest reads from. `base` is the connection's (`""` for this page's own). */
+const serverBase = (base: string | null) => {
+  const api = base ? new URL(base, location.href) : null;
   return api ? api.origin + api.pathname.replace(/\/+$/, "") : location.origin;
 };
+/** Whether this connection sends a token, so a dashboard reading from it needs one too. */
+const sendsToken = (conn: Conn) => conn.backend instanceof LakeletoHttpClient && !!conn.backend.token;
 /** Hand `text` to the browser as a download named `file`. */
 const downloadToml = (file: string, text: string) => {
   const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
@@ -99,9 +106,59 @@ const dirOf = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastInde
 
 interface RunnerCfg { open: boolean; title: string; sharedSql: string | null; jobs: RunJob[]; }
 
-export function App() {
+/** The page: the first connection (the address `?api=` names, else this page's server, with the
+ *  token it was opened with), the connect dialog, and the workbench of whichever server it is
+ *  connected to. Connecting elsewhere starts a new workbench, so nothing of the old server's
+ *  (tabs, workspaces, history) stays on screen beside the new one. */
+export function Root() {
   const [conn, setConn] = useState<Conn | null>(null);
-  const [connErr, setConnErr] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [dialog, setDialog] = useState(false);
+  const [generation, setGeneration] = useState(0);
+  useEffect(() => {
+    connectLakeleto({ base: apiParam, token: initialToken }).then(setConn).catch((e) => {
+      setFailed((e as Error).message);
+      // Refused for want of a token (or for this one): ask for one where it can be typed.
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) setDialog(true);
+    });
+  }, []);
+  const connected = (next: Conn, endpoint: { base: string; sameOrigin: boolean }, token: string) => {
+    // What a reload needs: the address in `?api=` (never a token), and a token for this page's own
+    // server in this tab's storage, as `#token=` keeps one. A token for another server is not kept.
+    try {
+      if (endpoint.sameOrigin) {
+        if (token) sessionStorage.setItem(TOKEN_KEY, token); else sessionStorage.removeItem(TOKEN_KEY);
+      }
+    } catch { /* storage blocked: the token lives for this page only */ }
+    try {
+      const u = new URL(location.href);
+      if (endpoint.base) u.searchParams.set("api", endpoint.base); else u.searchParams.delete("api");
+      u.searchParams.delete("token");
+      history.replaceState(history.state, "", u);
+    } catch { /* no history API */ }
+    setConn(next); setFailed(null); setDialog(false); setGeneration((g) => g + 1);
+  };
+  // The dialog opens on the server this page reaches, or on the one `?api=` named and that refused
+  // it — never on this page's own when it was another that asked for a token.
+  const seed = conn ? (conn.mode === "live" ? conn.base || "" : apiParam) : apiParam;
+  const dlg = dialog ? <ConnectDialog current={conn} seed={seed} onConnected={connected} onClose={() => setDialog(false)} /> : null;
+  if (!conn) {
+    return (
+      <>
+        {failed
+          ? <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 760 }}>
+              <Banner tone="err">Could not connect to the Lakeleto server at {apiParam || location.origin}: {failed}</Banner>
+              <div><Button onClick={() => setDialog(true)}>Connect to a server…</Button></div>
+            </div>
+          : <div style={{ padding: 24, color: "var(--muted)", fontFamily: "var(--font-mono)", fontSize: "var(--text-base)" }}>connecting to engine…</div>}
+        {dlg}
+      </>
+    );
+  }
+  return <><App key={generation} conn={conn} onConnect={() => setDialog(true)} />{dlg}</>;
+}
+
+export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) {
 
   const [workspaces, setWorkspaces] = useState<WsMeta[]>([]);
   const [wsId, setWsId] = useState<string | null>(null);
@@ -253,6 +310,7 @@ export function App() {
       const conn0 = w.connections[0];
       // A deep link wins over whatever the workspace would open: the restored tabs stay, and the
       // linked source is the active one (its existing tab when it has one, else a new tab).
+      if (deepLinkError) { setErr(deepLinkError); deepLinkError = null; dropDeepLink(); }
       const link = deepLink;
       if (link) {
         deepLink = null; dropDeepLink();
@@ -300,10 +358,7 @@ export function App() {
     } catch (e) { setErr("Workspaces unavailable: " + (e as Error).message); }
   };
 
-  useEffect(() => {
-    connectLakeleto({ base: apiParam, token: initialToken }).then(setConn).catch((e) => setConnErr((e as Error).message));
-  }, []);
-  useEffect(() => { if (conn) loadWorkspaces(conn.backend); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn]);
+  useEffect(() => { loadWorkspaces(conn.backend); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn]);
 
   // Debounced autosave: persist the workbench whenever its content (not timestamps) changes.
   useEffect(() => {
@@ -443,17 +498,8 @@ export function App() {
     if (!active || active.kind !== "data" || !ws) return;
     const exists = ws.connections.find((c) => c.path === active.path);
     if (exists) { patchTab(active.id, { connId: exists.id }); return; }
-    // The same cap the sidebar form enforces, or "⭑ Save source" is a side door around it — and
-    // the record is tagged by scheme so the sidebar's count sees it afterwards.
+    // The record is tagged by scheme, so a database saved here reads as one in the sidebar.
     const isDb = isDatabaseUri(active.path);
-    const dbLimit = conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : conn?.caps?.ee ? null : 2;
-    if (isDb && dbLimit != null) {
-      const have = ws.connections.filter((c) => c.format === "database" || isDatabaseUri(c.path)).length;
-      if (have >= dbLimit) {
-        setErr(`Open-source Lakeleto connects up to ${dbLimit} databases at once. Lakeleto Cloud unlocks unlimited connections + more databases.`);
-        return;
-      }
-    }
     const c: WsConnection = { id: "conn-" + newTabId(), label: basename(active.path), path: active.path, format: isDb ? "database" : null };
     setWs({ ...ws, connections: [...ws.connections, c] });
     patchTab(active.id, { connId: c.id });
@@ -532,9 +578,9 @@ export function App() {
       // A query saved in chart mode with no chart of its own shows the first chart that fits.
       const viz = q.viz as Partial<SavedViz> | null | undefined;
       const chart = asChart(viz?.chart) ?? (viz?.view === "chart" ? defaultChart(res.columns) : null);
-      const token = !!initialToken;
+      const token = sendsToken(conn);
       const file = manifestFileName(q.name);
-      downloadToml(file, dagpaneManifest({ base: serverBase(), workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token }));
+      downloadToml(file, dagpaneManifest({ base: serverBase(conn.base), workspaceId: wsId, queryId: q.id, name: q.name, chart, columns: res.columns, token }));
       setErr(null);
       setNotice(`Downloaded ${file}: a dagpane dashboard that reads "${q.name}" from this server each time it refreshes.\n` + dagpaneNext(file, token));
     } catch (e) { setErr("Open in dagpane failed: " + (e as Error).message); }
@@ -544,15 +590,15 @@ export function App() {
   // read. Its source takes one row under the most an export holds, so a cut-off export is refused;
   // a server that does not say how many that is gets no manifest, since no bound could be right.
   const openMartInDagpane = (mart: string, name: string) => {
-    const token = !!initialToken;
-    const exportRows = conn?.caps?.limits?.max_export_rows;
+    const token = sendsToken(conn);
+    const exportRows = conn.caps.limits?.max_export_rows;
     if (!exportRows) {
       setNotice(null);
       setErr("Open in dagpane needs to know the most rows this server exports, and it does not say (no limits.max_export_rows in /v1/engines), so a dashboard could not tell an export cut at that many from the whole mart.");
       return;
     }
     const file = manifestFileName(name, "lakeleto-mart");
-    downloadToml(file, martDagpaneManifest({ base: serverBase(), mart, name, token, exportRows }));
+    downloadToml(file, martDagpaneManifest({ base: serverBase(conn.base), mart, name, token, exportRows }));
     setErr(null);
     setNotice(`Downloaded ${file}: a dagpane dashboard of ${name}@latest, which moves to each version a refresh promotes and stays on the last good one when a refresh fails its checks.\n` + dagpaneNext(file, token));
   };
@@ -621,9 +667,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  if (connErr) return <div style={{ padding: 24 }}><Banner tone="err">Could not connect to the Lakeleto server: {connErr}</Banner></div>;
-  if (!conn) return <div style={{ padding: 24, color: "var(--muted)", fontFamily: "var(--font-mono)", fontSize: "var(--text-base)" }}>connecting to engine…</div>;
-
   const sqlAvailable = !!(conn.caps && conn.caps.sql_available);
   // The Diff view needs the server to answer `GET /v1/diff`. A server that does not (an older
   // `lakeleto serve`, or one serving part of /v1) says so by leaving it out of its endpoints.
@@ -633,6 +676,8 @@ export function App() {
   const martsOffered = conn.mode === "live" && !!conn.backend.mart && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/mart"));
   // A directory's schema drift, when the server answers `GET /v1/drift` (protocol 1.8).
   const driftOffered = conn.mode === "live" && !!conn.backend.drift && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/drift"));
+  // The jobs beside a table, when the server has a lineage server to ask (protocol 1.10).
+  const canLineage = conn.mode === "live" && !!conn.backend.lineage && (conn.caps.endpoints || []).some((e) => e.startsWith("GET /v1/lineage"));
   const engineName = conn.caps.engine.engine;
   const shellBar: CSSProperties = { display: "flex", gap: "var(--space-4)", alignItems: "center", padding: "var(--pad-toolbar)", borderBottom: "var(--border-hairline)", flex: "0 0 auto", flexWrap: "wrap" };
 
@@ -655,7 +700,7 @@ export function App() {
 
   return (
     <>
-      <WorkspaceBar conn={conn} engineName={engineName} sqlAvailable={sqlAvailable}
+      <WorkspaceBar conn={conn} engineName={engineName} sqlAvailable={sqlAvailable} onConnect={onConnect}
         workspaces={workspaces} wsId={wsId} onSelect={selectWorkspace} onNew={newWorkspace} onRename={renameWorkspace}
         onDelete={deleteWorkspace} onExport={exportWorkspace} onImport={importWorkspace} busy={saving}
         editing={wsEditing} onRenameDone={finishWorkspaceRename} onDeleteDone={finishDeleteWorkspace} />
@@ -689,8 +734,7 @@ export function App() {
         {showSidebar && (
           <Sidebar ws={ws} listing={listing} mutate={mutate}
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
-            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} onOpenDrift={driftOffered ? openDrift : undefined} ee={conn?.caps?.ee === true}
-            dbConnectionLimit={conn?.caps?.limits ? conn.caps.limits.max_db_connections ?? null : undefined}
+            onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} onOpenDrift={driftOffered ? openDrift : undefined}
             onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined} />
         )}
 
@@ -710,7 +754,7 @@ export function App() {
                 onSaveAsTable={conn.caps.writes && backend?.wsSaveRunAsTable ? (name) => saveRunAsTable(active, name) : undefined}
                 tableName={newTableNameFor(active.run?.source_path ?? active.path)} tableHint={tableNameHint}
                 onPatch={(p) => patchTab(active.id, p)} />
-              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
+              : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} canLineage={canLineage} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
                   onDrift={driftOffered ? openDrift : undefined}
                   onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
                   tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />

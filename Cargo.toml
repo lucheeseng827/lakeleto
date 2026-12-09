@@ -62,10 +62,9 @@ pkg-fmt = "zip"
 # `cargo build -p lakeleto` (and the workspace CI) stays lean. Everything heavier is an
 # OFF-BY-DEFAULT feature (same pattern as module_52/edgeguard-ner's `onnx` gate):
 #   sql     -> DataFusion SQL engine (datafusion 54, pinned in lockstep with module_62)
-#   remote  -> RemoteEngine over HTTP: the paid "Lakeleto Cloud" SaaS seam behind the same trait
+#   remote  -> RemoteEngine over HTTP: reads through a Lakeleto Cloud server, behind the same trait
 #   iceberg -> self-contained Apache Iceberg reader (src/iceberg.rs: apache-avro + the parquet reader; no iceberg-rust)
 #   duckdb  -> inert, deliberately not built: the `sql` (DataFusion) engine covers it
-# ADR: docs/ADR-0001-local-engine-first.md answers "local engine first, SaaS behind the trait".
 
 [dependencies]
 # CLI surface: schema / head / profile / info / engines / query
@@ -77,7 +76,10 @@ serde = { version = "1", features = ["derive"] }
 # `serde_json::Map` to `indexmap`, already in the tree via `arrow-json`, so it adds no crate.
 # `raw_value` lets the JSON reader locate a document's records member as a byte range instead of
 # parsing the document into values; it is a feature of the crate, not another one.
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# `float_roundtrip` reads a float as the number its text writes: without it serde_json reads some
+# one unit in the last place off (`1.6069380442589903e+60` as `…906e60`), in a JSON file read
+# whole and in every answer a remote server sends. Also no crate.
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
 bytes = "1"                                          # in-memory Parquet windows (workspace result sync); already in-tree via arrow/parquet
 unicode-width = "0.2"                                # terminal display width for aligned tables (CJK/emoji)
 
@@ -130,6 +132,15 @@ calamine = { version = "=0.39.0", optional = true }
 # its versions, so the two add no crate. The XML reader also reads `.xml` documents, behind `xml`.
 cfb = { version = "0.16", optional = true }
 quick-xml = { version = "0.42", optional = true }
+# Avro Object Container Files (`.avro`), behind `avro`: arrow-rs's decoder, on the 58 line with the
+# rest of Arrow. None of its codecs: `format::avro` inflates each block itself, under
+# `--max-decompressed`, with the decoders already linked (`flate2`; `snap` here, which `parquet`
+# links; zstd, bzip2 and xz with `compression`), and hands it the plain rows.
+arrow-avro = { version = "58", default-features = false, optional = true }
+snap = { version = "1", optional = true }            # `avro` — a snappy block (Parquet's own copy)
+# YAML (`.yaml`, `.yml`), behind `yaml`: parsed in a thread of its own as its bytes arrive and
+# written out as JSON text, under budgets this crate sets (depth, aliases, document size).
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"], optional = true }
 # Sniffed delimited text (`.data`, `;`-separated CSV): records read by the parser arrow-csv is
 # built on, so it adds no crate.
 csv = "1"
@@ -146,8 +157,9 @@ axum = { version = "0.8", optional = true }          # `serve` — the HTTP/JSON
 arrow-flight = { version = "58", default-features = false, features = ["flight-sql"], optional = true }
 tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen", "tls-ring"], optional = true }  # `tls-ring`: --tls-cert, on the rustls and ring the release set already links
 prost = { version = "0.14", optional = true }        # `flight` — encode Flight SQL tickets and actions
-getrandom = { version = "0.3", optional = true }     # `flight` — statement handles no client can guess
-base64 = { version = "0.22", optional = true }       # `flight` — a handshake's `Basic` credentials
+getrandom = { version = "0.3", optional = true }     # `flight` — statement handles no client can guess; `otel` — trace and span ids; `mcp` — HTTP session ids
+http-body = { version = "1", optional = true }       # `otel` — a response body that ends its request's span when it ends (axum's own, so no new crate)
+base64 = { version = "0.22", optional = true }       # `flight` (a handshake's `Basic` credentials), `yaml` (`!!binary`)
 # `debug-embed` embeds the SPA bundle even in debug builds, so `lakeleto serve`/`lakeleto open` are
 # self-contained (no runtime dependency on the source tree) from any working directory.
 rust-embed = { version = "8", features = ["debug-embed"], optional = true }  # `serve` — embed frontend/dist/ into the binary
@@ -166,10 +178,12 @@ url = { version = "2", optional = true }             # `object-store` — parse 
 futures = { version = "0.3", optional = true }        # `object-store` — drive the async parquet stream
 # `contracts` — `lakeleto check --contract`: a table's rows against an ODCS (or Covenant) data
 # contract, judged by Covenant's Arrow validator, in process. The published crate, by name and with
-# no path: the image, the public mirror and the paid layer's workspace all build this crate without
+# no path: the image, the public mirror and the Lakeleto Cloud workspace all build this crate without
 # the sibling module beside it, which a path dependency would need even with the feature off. Its
 # Arrow and Parquet are the 58 line, the same crates as here.
-covenant = { package = "covenant-data", version = "0.2.1", default-features = false, features = ["arrow"], optional = true }
+# 0.3 is the first to bound what reading a contract's YAML may hold (GHSA-36qr-pvm3-2q86), and to
+# say what its `unique` budget holds (`src/check.rs`).
+covenant = { package = "covenant-data", version = "0.3.0", default-features = false, features = ["arrow"], optional = true }
 # `sqlite`/`postgres`/`mysql` (umbrella `database`) — read-only BYO-database connectors. rustls TLS
 # (no OpenSSL); per-backend drivers are gated by their own feature so nothing unused is pulled in.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls"], optional = true }
@@ -239,14 +253,16 @@ object-store = [
     "parquet/object_store",
 ]
 # `mcp` serves the tables to an AI agent over the Model Context Protocol (`lakeleto mcp`): JSON-RPC
-# on stdin and stdout, read-only, with `--root`, row and byte caps and a deadline per call. It adds
-# no crate: the protocol is a loop over `serde_json`, which every build has. The `rmcp` SDK measured
+# on stdin and stdout, and with `serve`, at `POST /v1/mcp` (streamable HTTP), read-only, with
+# `--root`, row and byte caps and a deadline per call. It adds
+# no crate: the protocol is a loop over `serde_json`, which every build has, and the HTTP
+# transport's session ids come from getrandom, which arrow already brings. The `rmcp` SDK measured
 # 0.9 MB larger in a release build and brought thirteen crates. What the tools can read is what the
 # build's other features read: `query` needs `sql` (or a database driver, for a database's own
 # SQL), and a catalog `catalog`.
-mcp = []
+mcp = ["dep:getrandom"]
 # `contracts` lets `check --contract` judge every row against a data contract with Covenant. It
-# needs `sql`, whose engine streams the rows. Not in the release set yet: its size is unmeasured.
+# needs `sql`, whose engine streams the rows. In the release set from 0.6.
 contracts = ["sql", "dep:covenant"]
 # `parquet-out` lets the CLI write results as Parquet (`-o parquet`, or `--out` to a `.parquet`
 # file). It adds no crate, as `parquet` is linked to read, and is a feature for its bytes alone:
@@ -269,9 +285,9 @@ desktop = ["serve", "dep:tray-icon", "dep:winit"]
 # changes nothing about the binary. `lakeleto engines` reports it as planned rather than
 # available, which is the honest surface for a flag that wires nothing.
 duckdb = []
-# `ee` — marker for the Lakeleto Cloud (paid) edition. Off in the OSS build; when set, `/v1/engines`
-# reports `ee:true`, which lifts the UI's open-source DB-connection cap (2 databases at once). The
-# actual EE capabilities live behind the hosted plane, not this flag. NOT enabled in the OSS release.
+# `ee` — makes `/v1/engines` report `ee: true`, as a Lakeleto Cloud plane does, so the web app
+# fetches an export with the token in a header instead of linking to it. It adds no capability.
+# Off in every release build.
 ee = []
 # self-contained Delta Lake reader (JSON transaction log → active Parquet data files, partition
 # columns filled from add-action partitionValues). No new deps: the log is parsed with serde_json
@@ -301,17 +317,43 @@ database = ["sqlite", "postgres", "mysql"]
 # `openlineage` sends a run of `check`, `diff` or an export to an OpenLineage endpoint (Marquez, or
 # any service that takes the standard's HTTP events), as `--openlineage <url>` or `OPENLINEAGE_URL`
 # asks: nothing is sent unless one does. It posts with the blocking reqwest client `remote` and
-# `catalog` already use, so a build with either adds no crate. Not in the release set yet.
+# `catalog` already use, so a build with either adds no crate. In the release set from 0.7.
 openlineage = ["dep:reqwest"]
+# `observe` sends a table's row count, size and last change, from its metadata alone, to a Pulse
+# monitor (doneyet's freshness and volume watch): `lakeleto observe <table> --monitor <slug>`, the
+# token in `DONEYET_ADMIN_TOKEN`. The same reqwest client as `openlineage`. In the release set from
+# 0.7.
+observe = ["dep:reqwest"]
 # `zip` reads a table inside a `.zip` (`data.zip/iris.data`), `excel` spreadsheets (`.xlsx`,
 # `.xls`, `.xlsb`, `.ods`) and `xml` the rows of an XML document (`.xml`, feeds): the way open data
 # ships. All three in the release set; `xml` adds no crate to a build with `excel`.
 zip = ["dep:zip", "dep:crc32fast"]
 excel = ["dep:calamine", "dep:zip", "dep:cfb", "dep:quick-xml"]
 xml = ["dep:quick-xml"]
+# `avro` reads Avro Object Container Files (`.avro`), as Spark, Kafka Connect, BigQuery exports and
+# fastavro write them, with their codecs: deflate and snappy always, zstd, bzip2 and xz with
+# `compression`. It adds arrow-avro and the one crate it brings; `snap` and `crc32fast` are in the
+# tree already. SQL reads it through this crate's reader, not DataFusion's `avro`, which inflates a
+# block with no limit. Not in the release set yet.
+avro = ["dep:arrow-avro", "dep:snap", "dep:crc32fast"]
+# `msgpack` (`.msgpack`, `.mpk`), `cbor` (`.cbor`, or any file that starts with CBOR's self-describe
+# tag) and `yaml` (`.yaml`, `.yml`) read those documents through the JSON reader: each is turned
+# into JSON text as it is read, under the limits JSON has, and read from there in the grid and in
+# SQL. `msgpack` and `cbor` add no crate; `yaml` adds serde-saphyr and four crates it brings
+# (granit-parser, annotate-snippets, arraydeque, encoding_rs_io), and turns on base64 (`!!binary`),
+# which every build has through Arrow. None of the three in the release set yet.
+msgpack = []
+cbor = []
+yaml = ["dep:serde-saphyr", "dep:base64"]
 # `flight` serves the tables named on its command line to Flight SQL clients — ADBC (Python, R, Go,
-# Java), JDBC tools, notebooks — read-only, through the SQL engine. Not in the release set yet.
+# Java), JDBC tools, notebooks — read-only, through the SQL engine. In the release set from 0.7.
 flight = ["sql", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:getrandom", "dep:base64", "dep:futures", "tokio/net", "tokio/macros", "tokio/signal", "tokio/sync"]
+# `otel` lets `serve` send traces of its `/v1` requests and the engine calls under them to an
+# OpenTelemetry collector over OTLP/HTTP, when `--otlp-endpoint` names one: nothing is sent unless it
+# does. A span carries the route and the status, never a path, a filter value or SQL. It posts with
+# the blocking reqwest client `remote` already uses, so it adds no crate to a build with `remote`.
+# Not in the release set yet.
+otel = ["serve", "dep:reqwest", "dep:getrandom", "dep:http-body"]
 
 [dev-dependencies]
 tempfile = "3"                                       # write throwaway parquet/csv fixtures in tests
@@ -319,3 +361,5 @@ tower = { version = "0.5", features = ["util"] }     # ServiceExt::oneshot — d
 jsonschema = { version = "0.46", default-features = false }  # OpenLineage events held to the published schemas (tests/openlineage/)
 rcgen = "0.14"                                       # a throwaway certificate for the Flight SQL TLS tests (tests/flight.rs)
 ring = "0.17"                                        # HMAC-SHA256 for the REST catalog stand-in's SigV4 check (tests/support/rest_catalog.rs); already in the tree via object_store
+# The OpenTelemetry project's own OTLP types, to read what `otel` sends as a collector would (tests/otel.rs).
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }

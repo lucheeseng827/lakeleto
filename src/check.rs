@@ -918,19 +918,21 @@ pub struct ContractArgs {
     /// check was partial; without it such a contract is refused.
     pub allow_unenforced: bool,
     /// The most memory the contract's `unique` rules may hold the values they have seen in
-    /// (`--unique-memory`): past it they stop being checked, and the gate says from which row.
+    /// (`--unique-memory`), as Covenant counts it: each value's text and 100 bytes to hold it.
+    /// Past it a value not held before is not checked, and the gate says from which row.
     pub unique_memory: u64,
 }
 
 /// What `--unique-memory` is unless it is given: room for some five million short distinct values.
 pub const DEFAULT_UNIQUE_MEMORY: u64 = 512 << 20;
 
-/// Where a contract's `unique` rules stopped being checked: the values they hold reached the
-/// memory allowed them.
+/// Where a contract's `unique` rules stopped being fully checked: the values they hold reached
+/// the memory allowed them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UniqueStop {
-    /// The first data row not checked for uniqueness, counted from 0 (the text report counts from
-    /// 1). Duplicates before it were counted.
+    /// The row of the first value the memory had no room for, counted from 0 (the text report
+    /// counts from 1). Duplicates before it were counted; from it on, a repeat of a value held
+    /// before still is, a repeat of one not held is not.
     pub from_row: u64,
     /// The memory allowed, in bytes.
     pub limit: u64,
@@ -1041,7 +1043,9 @@ pub fn prepare_contract(args: &ContractArgs) -> Result<PreparedContract> {
     // Covenant's errors name the contract's path themselves.
     let bad =
         |e: CovenantError| EngineError::Other(crate::diff::visible(&e.to_string()).into_owned());
-    let loaded = Contract::load_path(&args.path).map_err(bad)?;
+    // The file within its size limit; what parsing it may hold, Covenant bounds.
+    let text = crate::contract_text::read(&args.path)?;
+    let loaded = Contract::load(&text, &args.path.display().to_string()).map_err(bad)?;
     let unenforced: Vec<String> = loaded
         .unenforced
         .iter()
@@ -1081,9 +1085,10 @@ pub fn prepare_contract(_: &ContractArgs) -> Result<PreparedContract> {
 
 /// Check every row of `source` against `contract`, streamed through the SQL engine one batch at
 /// a time. Memory holds a batch, and, for a field the contract says is `unique`, every distinct
-/// value seen so far — up to the contract's `unique_memory`, by [`unique_cost`]'s estimate.
-/// The batch that would pass it, and every one after, is checked for all but uniqueness, and the
-/// result says from which row.
+/// value seen so far — up to the contract's `unique_memory`, as Covenant counts what it holds.
+/// From the first value with no room, no value not held before is held: a repeat of one held is
+/// still caught, a repeat of one not held is not, every other rule is checked on every row, and
+/// the result says from which row.
 ///
 /// # Errors
 ///
@@ -1115,46 +1120,28 @@ pub fn run_contract(
                 .to_string(),
         )
     })?;
-    let stream = engine.query_stream(
+    // Read in the table's own order, so a row the report names is that row's place in it.
+    let stream = engine.query_stream_in_order(
         ctx,
         &format!("SELECT * FROM {}", crate::diff::quote(TABLE)),
         &named,
-        None,
     )?;
     let schema = stream.schema().clone();
     // One sample per rule is all the report keeps: where it first broke. The counts are exact.
     let mut collector = covenant::prelude::Collector::new(1);
-    let unique_fields: Vec<String> = model
-        .fields
-        .iter()
-        .filter(|f| f.unique)
-        .map(|f| f.name.clone())
-        .collect();
-    let mut unique = Some(UniqueTracker::new(model));
-    let (mut held, mut unique_stopped) = (0u64, None);
+    // Covenant counts what the values it holds cost, and the report names the row of the first
+    // it has no room for.
+    let mut unique = UniqueTracker::with_budget(model, Some(contract.unique_memory));
     let mut findings = SchemaFindings::new();
     let (mut rows, mut batches) = (0u64, 0usize);
     for batch in stream {
         let batch = batch?;
         batches += 1;
-        if unique.is_some() && !unique_fields.is_empty() {
-            held = held.saturating_add(unique_cost(&batch, &unique_fields));
-            if held > contract.unique_memory {
-                // Dropped, what it held is freed; the rest is checked for all but uniqueness.
-                unique = None;
-                unique_stopped = Some(UniqueStop {
-                    from_row: rows,
-                    limit: contract.unique_memory,
-                    fields: unique_fields.clone(),
-                    accepted: contract.allow_unenforced,
-                });
-            }
-        }
         rows += validate_source_batch(
             model,
             &batch,
             rows,
-            unique.as_mut(),
+            Some(&mut unique),
             &mut findings,
             &mut collector,
         );
@@ -1165,7 +1152,7 @@ pub fn run_contract(
             model,
             &arrow_array::RecordBatch::new_empty(schema),
             0,
-            unique.as_mut(),
+            Some(&mut unique),
             &mut findings,
             &mut collector,
         );
@@ -1180,6 +1167,12 @@ pub fn run_contract(
         },
         rows,
     );
+    let unique_stopped = report.unique_stopped.as_ref().map(|stop| UniqueStop {
+        from_row: stop.row,
+        limit: stop.budget,
+        fields: stop.fields.clone(),
+        accepted: contract.allow_unenforced,
+    });
     let rules = report
         .per_rule
         .iter()
@@ -1207,58 +1200,6 @@ pub fn run_contract(
         unenforced: contract.unenforced.clone(),
         unique_stopped,
     })
-}
-
-/// What holding `batch`'s values of the `unique` fields costs a uniqueness check, estimated on
-/// the high side: each value's text, and what a set of strings spends to hold one more. Every
-/// value is charged, repeats included — the tracker holds a repeat once — so a column with many
-/// repeats reaches the budget before memory does; its repeats are violations already. A value
-/// that is not text is taken at the longest a number, a date or a time renders to, and a 16-byte
-/// UUID at its 36 characters; a column the validator does not hold (a dictionary, other binary:
-/// a type mismatch to Covenant) is charged as numbers are, which overcounts it. A field the batch
-/// has no column for costs nothing, as the validator checks none of it.
-///
-/// An estimate, since the validator's tracker (Covenant 0.2.1) does not say what it holds: the
-/// next Covenant's own budget replaces it.
-#[cfg(feature = "contracts")]
-fn unique_cost(batch: &arrow_array::RecordBatch, fields: &[String]) -> u64 {
-    use arrow_array::cast::AsArray;
-    use arrow_array::Array;
-    use arrow_schema::DataType;
-    // A `String` in a hash set's slot, the slots a set keeps spare and copies as it grows, and
-    // the allocator's rounding of the text behind it: 2 million 36-character ids measured
-    // 240 MiB at their peak, which this puts at 259. Keep in step with Covenant's own
-    // `PER_VALUE` (module_75 `src/engine/mod.rs`), which counts the same way, until Lakeleto
-    // reads Covenant's budget instead of estimating it.
-    const PER_VALUE: u64 = 100;
-    const NOT_TEXT: u64 = 32;
-    fields
-        .iter()
-        .filter_map(|name| batch.column_by_name(name))
-        .map(|column| {
-            let values = (column.len() - column.null_count()) as u64;
-            let text = match column.data_type() {
-                DataType::Utf8 => {
-                    let offsets = column.as_string::<i32>().value_offsets();
-                    (offsets[offsets.len() - 1] - offsets[0]) as u64
-                }
-                DataType::LargeUtf8 => {
-                    let offsets = column.as_string::<i64>().value_offsets();
-                    (offsets[offsets.len() - 1] - offsets[0]) as u64
-                }
-                DataType::Utf8View => column
-                    .as_string_view()
-                    .iter()
-                    .flatten()
-                    .map(|v| v.len() as u64)
-                    .sum(),
-                // Covenant holds a 16-byte UUID as its text: 36 characters.
-                DataType::FixedSizeBinary(16) => values.saturating_mul(36),
-                _ => values.saturating_mul(NOT_TEXT),
-            };
-            values.saturating_mul(PER_VALUE).saturating_add(text)
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 /// See the `contracts` build's: never reached, since no contract is prepared without it.

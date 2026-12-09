@@ -185,6 +185,10 @@ pub struct RequestContext {
     cancel: Option<CancelToken>,
     tenant: Option<Arc<str>>,
     trace_id: Option<Arc<str>>,
+    /// The span this call is part of, when the server answering it records traces
+    /// ([`crate::otel`]): advisory, as the trace id is. An engine that asks another server for its
+    /// answer passes it on, so the trace continues there.
+    span: Option<crate::trace::SpanContext>,
     /// What this caller may read object storage as. `Arc` because it is cloned per call and
     /// never mutated, and because a `StoreOptions` holding a live credential provider is not
     /// something to copy per record batch.
@@ -238,6 +242,13 @@ impl RequestContext {
 
     pub fn with_trace_id(mut self, trace_id: impl Into<Arc<str>>) -> Self {
         self.trace_id = Some(trace_id.into());
+        self
+    }
+
+    /// Part of `span`'s trace: what an engine call below it records as its parent, and what a
+    /// remote engine sends on as `traceparent`.
+    pub fn with_span(mut self, span: crate::trace::SpanContext) -> Self {
+        self.span = Some(span);
         self
     }
 
@@ -337,6 +348,10 @@ impl RequestContext {
 
     pub fn trace_id(&self) -> Option<&str> {
         self.trace_id.as_deref()
+    }
+
+    pub fn span(&self) -> Option<&crate::trace::SpanContext> {
+        self.span.as_ref()
     }
 
     pub fn deadline(&self) -> Option<Instant> {

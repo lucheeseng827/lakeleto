@@ -32,6 +32,26 @@ pub struct Limits {
     pub timeout: Duration,
 }
 
+/// `--max-rows` when it isn't given: the most rows `preview` or `query` returns.
+pub const DEFAULT_MAX_ROWS: usize = 1_000;
+/// `--max-bytes` when it isn't given: the most bytes of JSON a call returns.
+pub const DEFAULT_MAX_BYTES: usize = 32 * 1024;
+/// `--timeout` when it isn't given, in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+impl Limits {
+    /// The limits when no flag changes them, `profile` scanning `default_scan` rows: those of
+    /// `lakeleto mcp`, and of `serve`'s `POST /v1/mcp`.
+    pub fn defaults(default_scan: usize) -> Self {
+        Limits {
+            default_scan,
+            max_rows: DEFAULT_MAX_ROWS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        }
+    }
+}
+
 /// Rows `preview` returns when the call doesn't say.
 const PREVIEW_ROWS: usize = 20;
 /// Rows `query` returns when the call doesn't say.
@@ -42,7 +62,8 @@ const MAX_SCAN: usize = 100_000;
 const NOTE_ROOM: usize = 256;
 
 /// A tool for the loop's tests, not listed by `tools/list`: it sleeps for `ms` without looking at
-/// its context, as an engine that never checks its deadline would.
+/// its context, as an engine that never checks its deadline would, or, with `"watch": true`,
+/// until its call is cancelled.
 #[cfg(test)]
 pub(super) const SLEEP: &str = "test_sleep";
 
@@ -120,12 +141,12 @@ impl Tools {
     }
 
     /// How long a call may run: `--timeout`.
-    pub(super) fn timeout(&self) -> Duration {
+    pub(crate) fn timeout(&self) -> Duration {
         self.limits.timeout
     }
 
     /// The directory reads are confined to: `--root`.
-    pub(super) fn root(&self) -> Option<&Path> {
+    pub(crate) fn root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
 
@@ -144,7 +165,7 @@ impl Tools {
     }
 
     /// Is `name` a tool this server runs? Only an offered tool can be called.
-    pub(super) fn offers(&self, name: &str) -> bool {
+    pub(crate) fn offers(&self, name: &str) -> bool {
         #[cfg(test)]
         if name == SLEEP {
             return true;
@@ -153,13 +174,13 @@ impl Tools {
     }
 
     /// `tools/list`: the definitions of the tools offered.
-    pub(super) fn definitions(&self) -> Vec<Value> {
+    pub(crate) fn definitions(&self) -> Vec<Value> {
         let names = self.names();
         names.iter().map(|name| self.definition(name)).collect()
     }
 
     /// The `instructions` an agent gets with `initialize`: how the tools fit together.
-    pub(super) fn instructions(&self) -> String {
+    pub(crate) fn instructions(&self) -> String {
         let mut s = String::from(
             "Lakeleto reads tables, read-only. To find out what is in a table, `describe` it \
              first: its columns and types, its row count and, for a Parquet file, each column's \
@@ -188,7 +209,7 @@ impl Tools {
 
     /// Run tool `name` and return its `tools/call` result. A refusal is a result too, with
     /// `isError` set, so the agent sees it and can correct the call.
-    pub(super) fn call(&self, name: &str, args: &Value, ctx: &RequestContext) -> Value {
+    pub(crate) fn call(&self, name: &str, args: &Value, ctx: &RequestContext) -> Value {
         let empty = Map::new();
         let args = args.as_object().unwrap_or(&empty);
         let outcome = match name {
@@ -200,9 +221,21 @@ impl Tools {
             #[cfg(feature = "catalog")]
             "catalog_ls" => self.catalog_ls(ctx, args),
             #[cfg(test)]
+            // With `"watch": true` it looks at its context as it sleeps, as an engine does
+            // between batches, and stops when the call is cancelled.
             SLEEP => count(args, "ms").map(|ms| {
                 let ms = ms.unwrap_or(0) as u64;
-                std::thread::sleep(Duration::from_millis(ms));
+                if args.get("watch") == Some(&Value::Bool(true)) {
+                    let until = std::time::Instant::now() + Duration::from_millis(ms);
+                    while std::time::Instant::now() < until {
+                        if ctx.is_cancelled() {
+                            return json!({ "stopped": true });
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
                 json!({ "slept": ms })
             }),
             _ => Err(Refusal::invalid(format!("unknown tool: {name}"))),
@@ -214,7 +247,7 @@ impl Tools {
     }
 
     /// The answer to a call that ran past its deadline without its engine noticing.
-    pub(super) fn overdue(&self) -> Value {
+    pub(crate) fn overdue(&self) -> Value {
         refused(Refusal {
             kind: "deadline",
             message: format!(
@@ -225,8 +258,18 @@ impl Tools {
         })
     }
 
+    /// The answer to a call its client cancelled over HTTP, sent at once: the transport answers
+    /// every request, and the client, having cancelled it, sets the answer aside.
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) fn cancelled(&self) -> Value {
+        refused(Refusal {
+            kind: "cancelled",
+            message: "the call was cancelled by its client (notifications/cancelled)".to_string(),
+        })
+    }
+
     /// The answer to a call made while `most` calls are already running.
-    pub(super) fn busy(&self, most: usize) -> Value {
+    pub(crate) fn busy(&self, most: usize) -> Value {
         refused(Refusal {
             kind: "busy",
             message: format!(
@@ -235,8 +278,22 @@ impl Tools {
         })
     }
 
+    /// The answer to a `query` call made while `most` queries are running on the server, none of
+    /// which finished within `wait`.
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) fn queries_busy(&self, most: usize, wait: Duration) -> Value {
+        refused(Refusal {
+            kind: "busy",
+            message: format!(
+                "this server is already running {most} queries, and none finished within {} s; \
+                 call again shortly",
+                wait.as_secs()
+            ),
+        })
+    }
+
     /// The answer to a call whose thread panicked.
-    pub(super) fn crashed(&self) -> Value {
+    pub(crate) fn crashed(&self) -> Value {
         refused(Refusal {
             kind: "failed",
             message: "the call failed inside Lakeleto; the server's stderr has the details"
@@ -246,16 +303,11 @@ impl Tools {
 
     // ---- reading a path ------------------------------------------------------------------
 
-    /// `path` as the server reads it: from the root when there is one and the path is relative,
-    /// so an agent can name `sales/orders.parquet`; otherwise as given. A URI is left alone, for
-    /// confinement to refuse when there is a root.
+    /// `path` as the server reads it ([`crate::confine::locate`]): from the root when there is one
+    /// and the path is relative, so an agent can name `sales/orders.parquet`, as every route of
+    /// `lakeleto serve` takes it; otherwise as given.
     fn locate(&self, path: &str) -> String {
-        match &self.root {
-            Some(root) if !crate::confine::is_reference(path) && Path::new(path).is_relative() => {
-                root.join(path).to_string_lossy().into_owned()
-            }
-            _ => path.to_string(),
-        }
+        crate::confine::locate(self.root.as_deref(), path)
     }
 
     /// Resolve `path` to a source the engines read, confined to the root.
@@ -311,6 +363,8 @@ impl Tools {
             return self.listing(found.listing, found.truncated);
         }
         let listing = PathCatalog::new(RemoteProbe::Ambient).list(ctx, Path::new(&dir))?;
+        // Under a root, named from it, as an agent names a path back.
+        let listing = crate::confine::named_listing(listing, self.root.as_deref());
         self.listing(listing, false)
     }
 

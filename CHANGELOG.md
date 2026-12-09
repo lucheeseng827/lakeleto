@@ -6,6 +6,364 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **A server with no token answers only the names it is reached by on this machine.** Before,
+  `lakeleto serve` with no `--token` answered a request addressed to any name, so a web page
+  could reach it through DNS rebinding: a page on a name its author controls points that name
+  at `127.0.0.1` once loaded, the browser takes the server for the page's own origin, and the
+  page reads whatever `/v1/*` answers, every file under `--root` included. A write route took
+  the page's JSON too, and `/v1/mcp`'s `Origin` check matched the page's own name.
+  - Now a server with no token answers a request only when its `Host` (and the authority of an
+    HTTP/2 or absolute-form request) is an IP address, `localhost` or a name under
+    `.localhost`, the name in `--addr`, or a name listed with the new `--allowed-host`
+    (repeatable; env `LAKELETO_ALLOWED_HOSTS`, comma-separated). Anything else is a `403`
+    naming the flag, on every route, the UI and `/healthz` included.
+  - A server with a token is unchanged: a page that rebound a name has no token.
+  - The documented Docker setup (`serve --addr 0.0.0.0:8080`, published to `127.0.0.1`) is
+    covered: the guard keys on the token, not the bind address.
+  - **Upgrading:** a tokenless server reached by a name, such as a compose or Kubernetes service
+    name (`http://lakeleto:8080`), a LAN or `/etc/hosts` name, or a reverse proxy that passes the
+    client's `Host` through, gets a `403` until that name is given with `--allowed-host`. By an
+    IP address or `localhost`, nothing changes. `lakeleto open` and the desktop launcher serve
+    on `127.0.0.1` and are unaffected.
+- **A contract is read within bounds.** Covenant 0.2 parses a contract with serde_yaml 0.9,
+  which expands aliases (`*name`) without bounding what they replay: a 15 KB contract of one
+  anchor aliased 3,000 times made `lakeleto check --contract` (and `create-table --version
+  --contract`) in the 0.6 release binary hold 910 MiB (GHSA-36qr-pvm3-2q86). Lakeleto now takes
+  covenant-data 0.3, whose reader bounds it (0.2.1 is yanked):
+  - a file past 1 MiB, or not UTF-8, is refused unread (`src/contract_text.rs`);
+  - an anchor keeps at most 10,000 events and 1 MiB of text for its aliases to replay, a
+    document's text with its aliases expanded is at most 8 MiB, and a document has at most
+    250,000 values. Past them a contract is refused with Covenant's message, which says which
+    limit, and where the anchor was defined and used;
+  - an alias bomb is refused holding 4 to 25 MiB, and a file at the size limit of one-letter
+    values, the most values a file can hold, 28 MiB. Tests hold each with Lakeleto's counting
+    allocator;
+  - a contract that reuses one anchor in every field reads, holding under 2 MiB. The largest
+    contract here, of AdventureWorks' tables, is 192 KB and 11,521 values.
+
+### Added
+- **`lakeleto observe` sends a table to a Pulse monitor** (feature `observe`, in the release
+  binaries): `lakeleto observe <table> --monitor <slug>` posts the table's row count, size and
+  last change to doneyet's Pulse, the step a pipeline runs after it writes the table.
+  - All of it from the table's metadata and listing: no row is read. What the table cannot tell
+    is left out and the output says why; nothing is estimated.
+  - The observation's time is the table's last change, so a run that writes nothing shows as
+    stale. A table whose last change is not known is refused unless `--at-now`.
+  - The token is `DONEYET_ADMIN_TOKEN`'s and the server `--pulse` or `DONEYET_API_URL`, as
+    doneyet's CLI reads them, under the URL rule OpenLineage events are held to. It and
+    `openlineage` now share one endpoint rule and client (`src/endpoint.rs`).
+- **A dagron recipe for a mart refresh** (`examples/dagron/orders_mart.yaml`): `check --max-age`,
+  `create-table --version` and `observe` as three dagron tasks. The refresh declares `produces:`
+  with the URI `lineage` asks dagron about, which a test holds the recipe to.
+- **Deep links are a versioned contract.** `{server}/?path={reference}`, the reference
+  percent-encoded whole, opens a table in the web app; `docs/CONFIG.md` ("Deep links") is version
+  1, and `frontend/test/fixtures/deep-links.json` holds the cases: Lakeleto's Rust tests write each
+  link from it and the web app's read each one back, so a tool that writes links can test against
+  the same file.
+  - A relative reference is the server's (its `--root`'s), so a tool writes it as the server
+    reads it.
+  - A link never carries a password: `lakeleto open` refuses a reference with one, which it used
+    to hand the browser, and so its history.
+  - `v` is the contract's version: none, or `v=1`, is this one, and the web app opens nothing from
+    a link with another `v` and says why, rather than misreading it. It takes `v` out of the
+    address with `path` once the link is used.
+- **MCP on `serve`'s own port.** A `serve` built with the `mcp` feature answers the tools of
+  `lakeleto mcp` at `POST /v1/mcp`, on MCP's streamable HTTP transport (protocol `1.11`):
+  - it is under the server's `--token` and confined to its `--root`, and a relative `path` is
+    taken from the root, as over stdio;
+  - every message is read as `lakeleto mcp` reads a line, and a test sends one table of messages
+    over both and compares the answers;
+  - it has `lakeleto mcp`'s default limits (1,000 rows, 32 KiB, 30 seconds a call);
+  - 8 calls run at once, and a `query` also waits for one of the server's query places;
+  - one JSON-RPC message per request, answered as `application/json`, with no stream;
+  - `notifications/cancelled` stops a call: `initialize` names a session (`Mcp-Session-Id`, 128
+    random bits), and a cancellation sent in it stops that session's call, answered `cancelled` at
+    once, as request ids repeat across clients. The session keeps nothing else;
+  - revisions `2025-03-26` to `2025-11-25`;
+  - a request from a web page is answered only from the server's own origin and, on a loopback
+    bind, only by a loopback name, against a page that rebinds its name to `127.0.0.1`.
+
+  `examples/mcpdef/lakeleto.toml` puts MCPdef in front, holding the token and allowing only the
+  read tools.
+- **Who wrote a table, and who reads it.** With the `openlineage` feature, `lakeleto lineage
+  <table>` asks a lineage server which jobs wrote the table and which read it, naming the table
+  as the OpenLineage events Lakeleto sends name it, so its own checks, diffs and exports are found
+  there beside every other job's. `--lineage-from` (or `LAKELETO_LINEAGE_FROM`) names the server:
+  - `marquez:<url>`: the jobs one edge in and out of the table in Marquez's lineage graph, each
+    with its latest run's state and end;
+  - `dagron:<url>`: the workflows whose tasks updated it, and the workflows its `on_datasets:`
+    wakes, which are its subscribers rather than its readers.
+
+  A server started with `--lineage-from` answers the same at `GET /v1/lineage?path=` (protocol
+  `1.10`), and the web app shows it as a table's **Lineage** view. The route is listed in
+  `/v1/engines` only by a server that has a lineage server to ask; it is confined to `--root` as
+  any table's is, and at most 4 lookups run at once (`429` past them). A table the lineage server
+  has no record of is an answer (`known: false`), not an error; who subscribes in dagron beyond
+  the 500 datasets it lists is `null`, not none. The server's key is
+  `LAKELETO_LINEAGE_TOKEN`, or Marquez's `OPENLINEAGE_API_KEY`, and is never printed.
+- **YAML, MessagePack and CBOR files open as the JSON they hold.** With the `yaml`, `msgpack` and
+  `cbor` features, a `.yaml` or `.yml`, `.msgpack` or `.mpk`, or `.cbor` file is turned into JSON
+  text as it is read, and the JSON reader reads it. A CBOR file is also known by its self-describe
+  tag, whatever its name. So each reads to the rows the same data written as JSON does:
+  - a records member is found, or named with `--json-path`;
+  - a stream of values (YAML documents, MessagePack values, a CBOR sequence) is a row each;
+  - nested maps are structs;
+  - it reads in the grid and in SQL, from disk or an object store, compressed or not.
+
+  What these formats have and JSON does not:
+  - bytes (MessagePack's and CBOR's, YAML's `!!binary`) are lower-case hex;
+  - MessagePack's timestamps and CBOR's epoch times are RFC 3339 text in UTC;
+  - another MessagePack extension is `{type, data}`;
+  - a CBOR bignum is its number, and any other CBOR tag is the item it tags;
+  - NaN and the infinities are null;
+  - a map key that is a number, a boolean or null is its text, and a key that is a list or a
+    map is refused.
+
+  YAML is read as YAML 1.2's core schema:
+  - `yes`, `no` and Norway's `NO` are text, and so are dates;
+  - a number written with a leading zero (`017`) or an underscore (`1_000`) is text, as an id or
+    a postcode is;
+  - a tag such as CloudFormation's `!Ref` is dropped, and `!!timestamp` is refused;
+  - anchors, aliases and merge keys (`<<`) are expanded;
+  - a key written twice in one map is refused.
+
+  Limits:
+  - What a YAML file's aliases expand to may be at most 16 times its size (64 MiB for a smaller
+    file) and within `--max-decompressed`, so a "billion laughs" file is refused. The parser runs
+    on a thread of its own and streams: turning a 200,000-row document into text held under
+    1 MiB.
+  - In all three formats, values nested deeper than 120 levels are refused.
+
+  `.yaml` and `.yml` are claimed only by a build with `yaml`, as most such files are
+  configuration. Even then, a YAML file is listed only in a folder that holds no other table, and
+  is a ZIP's one table only when the ZIP holds no other, as a `.txt` is. Not in the release
+  binaries yet.
+- **Avro files open in the grid and in SQL.** With the `avro` feature, an Avro Object Container
+  File (`.avro`, or a file of any name that starts with `Obj` and the byte 1), as Spark, Kafka
+  Connect, BigQuery exports and fastavro write it, reads as rows. Its logical types arrive as
+  Arrow's: decimals, dates, timestamps with and without a zone, times, and UUIDs as 16 bytes.
+  Enums arrive as dictionaries, and arrays, maps and records as lists, maps and structs. A union
+  of a type and null is that type, nullable. A union of more types is a struct with a field for
+  each type, so JSON, CSV, the profile and SQL (`choice.long`) carry it. Blocks compressed with
+  deflate or snappy read in every build with `avro`; zstandard, bzip2 and xz need `compression`
+  too. A file's rows are counted from its blocks' heads, without decoding one, and a window
+  decodes only the blocks it covers: by seeking in a file, and by one ranged request in an object
+  store. SQL reads it through the same reader, a block at a time, rather than DataFusion's Avro
+  source, which inflates a block with no limit. Limits:
+  - a block is inflated to at most 64 MiB, and within `--max-decompressed`;
+  - a header is read to at most 16 MiB;
+  - a schema whose rows, or whose arrays' items, are written in no bytes, or that nests deeper
+    than 64 levels, is refused;
+  - a damaged file fails with an error that says where, never a hang. The tests flip every byte
+    of a file three ways and cut it at every byte.
+
+  Not in the release binaries yet.
+- **`serve` can send traces to an OpenTelemetry collector.** With the `otel` feature,
+  `serve --otlp-endpoint <url>` sends a span for each `/v1` request, named for its route
+  (`GET /v1/rows`), and one for each engine call made for it (`engine.scan`, `engine.query`…),
+  over OTLP/HTTP. A request carrying a W3C `traceparent` joins its caller's trace, and one whose
+  caller is not recording is not recorded. The library's remote engine passes the trace on, so a
+  program serving the API over it keeps one trace across both servers. A span carries the method,
+  the route, the status, the engine's name and an error's kind: never a path, a query string, a
+  filter value, SQL or an error's message. Nothing is sent unless the flag is
+  given; a collector that is slow or down holds one thread and costs a warning, never a request,
+  and a traced server answers byte for byte as an untraced one. The collector is `https`, or
+  `http` to this machine only. Not in the release binaries yet.
+- **SQL queries spill to disk instead of growing without end.** A query's sorts, aggregates and
+  joins hold at most `--sql-memory` (`LAKELETO_SQL_MEMORY`), by default half the machine's memory.
+  Past it a sort or an aggregate writes to `--spill-dir` (`LAKELETO_SPILL_DIR`, by default the
+  system's temporary directory) and finishes with every row; a join, which cannot spill, stops
+  with a `too large` error (HTTP 413) naming the flag. `--sql-memory unlimited` keeps the old
+  behaviour. An `ORDER BY` over 600,000 rows under an 8 MiB limit held 11 MB at most, against
+  47 MB with no limit, and returned every row in order.
+- **SQL reads an Iceberg table a data file at a time.** A query over an Iceberg table, whether on
+  this machine, in an object store, behind a REST catalog or in a DuckLake, no longer reads the
+  whole table into memory before it starts. Its data files are read as the query asks for them,
+  through the reader the grid uses, so deletes and schema evolution apply as they do in the grid,
+  and a sort or an aggregate over the table spills under `--sql-memory` like one over a Parquet
+  file. An `ORDER BY` over 600,000 rows in six data files, under an 8 MiB limit, held 10 MB at
+  most, against 44 MB before; a sorted, filtered window held 9 MB of the 31 MB table, against
+  41 MB. An error reading a data file mid-query keeps its kind: a missing file is the same error
+  through SQL as in the grid.
+  - Each data file is read for the columns the query names, plus the key columns of the equality
+    deletes that apply to it. In an object store, `SELECT max(id)` fetched 0.9 MB of a table
+    where every column is 7.2 MB, and `count(*)` fetched 7 KB.
+  - A filter that compares a column with a value of its own type (an integer, a float or a
+    string, with `=`, `<>`, `<`, `<=`, `>` or `>=`) skips the data files whose statistics show
+    no row matches, as the grid's filter does.
+- **SQL reads a Delta table a data file at a time.** A query over a Delta table, on this machine
+  or in an object store, no longer reads the whole table into memory before it starts. The log is
+  replayed once, as the grid replays it, and the live data files are read as the query asks for
+  them: a column a file predates reads as null, and the partition columns are filled from the log.
+  An `ORDER BY` over 600,000 rows in six files, under an 8 MiB limit, held 10 MB at most, against
+  47 MB before; a sorted, filtered window held 9 MB of the 31 MB table, against 44 MB. A missing
+  data file is the same error through SQL as in the grid.
+  - Each data file is read for the data columns the query names, found by name; partition columns
+    are never read from the file. In an object store, `SELECT max(id)` fetched 0.9 MB of a table
+    where every column is 7.1 MB, and `count(*)` fetched 3 KB.
+  - A filter that compares a partition column with a value of its own type (a boolean, an
+    integer, a string, a date, a timestamp or a decimal) skips the data files whose partition
+    value it rules out. Column statistics skip no Delta file yet.
+- **SQL reads a directory of Parquet files a data file at a time.** A query over a directory of
+  Parquet files, partitioned into `key=value` directories or not, no longer reads every file into
+  memory before it starts. The directory is laid out once, as the grid lays it out: the union of
+  its files' columns, from their footers, then a text column for each `key=value` directory, null
+  for a file under no such directory. Its files are then read as the query asks for them, each
+  confined to `--root` as it is opened. An `ORDER BY` over 600,000 rows in six files, under an
+  8 MiB limit, held 10 MB at most, against 56 MB before; a sorted, filtered window held 9 MB of
+  the 31 MB table, against 54 MB. A file that cannot be decoded is the same error through SQL as
+  in the grid.
+  - Each file is read for the columns the query names; a partition column is never read from a
+    file.
+  - A filter that compares a partition column with a string (`=`, `<>`, `<`, `<=`, `>` or `>=`)
+    skips the files whose directory rules it out, a grid filter included.
+- **A server reading through another serves the grid (`--remote-url`).** The remote engine now
+  asks the far server for a grid window (`GET /v1/rows`: its filters, sort, page and columns),
+  for a filtered column's statistics (`GET /v1/stats`) and for a table's files (`GET /v1/files`),
+  where before a window through it answered `501` and its files were unknown.
+  - A window the wire would carry as another is refused before anything is sent: a filter on a
+    column whose name holds `:`, a column to show whose name holds `,`, and a window of no rows or
+    past the most a server returns, which it would clamp. So an export through a remote engine,
+    which reads the table through one such window, is still refused (`501`).
+  - A window's counts must agree with its rows: a missing or unreadable `X-Lakeleto-*` count, or a
+    body holding other rows than its header says, is an error.
+  - Statistics with filters carry no `scan_limit`: the far server profiles every row they keep.
+  - `GET /v1/files` (protocol `1.9`) answers the files, bytes and last change a server reads for a
+    table, and no paths, on `lakeleto serve` and on the plane (as `read.files`). A server below
+    1.9 is not asked, and `check --remote-url` gates on the files only when they are known.
+  - A table's metadata is deliberately not served: nothing reads it through a remote engine, and
+    its columns, statistics and notes name columns a column grant could not reliably withhold.
+- **A query through a remote engine streams.** `query_stream` reads the answer a message at a time
+  and hands each batch over as it arrives, so a server reading through another frees its query
+  place once the plan opens. It is held as the buffered read is: under the request's deadline and
+  the caller's cancel, each message within the 256 MiB cap before it is read, a compressed answer
+  refused, and an answer that ends without Arrow's end-of-stream marker, or is cut inside a
+  message, an error rather than a shorter result. A query with no row cap returns at most the far
+  server's default (10,000 rows from `serve` and the plane), as `query` does, not every row.
+- **The web app connects to a server you name, with a token you type.** A **Connect to a server**
+  dialog opens when the server refuses the page, and from **Connect…** at the top right. **Check**
+  asks only `GET /v1/engines` and shows what the server says of itself (its version, engine,
+  formats, SQL and row limits) before anything is read; **Connect** then opens its workspaces, and
+  nothing of the server before it stays on the page.
+  - The token is a password field, sent only to the server it was typed for, in the
+    `Authorization` header, and never put in the page's address. Change the server and it is
+    cleared. The one exception predates the dialog: an open-source server's **Download view**
+    follows a link carrying the token, which only a loopback bind accepts, so on any other
+    address it is refused (`401`). A token for this page's own server is kept for the tab, so a reload stays signed in;
+    `?api=` remembers another server's address, never its token.
+  - An address holding a user, a query or a fragment is refused (a token goes in the token field),
+    as are schemes other than http and https, and an http server off this machine from an https
+    page; plain http off this machine is taken with a warning.
+  - A Lakeleto server sends no CORS headers, so the dialog reaches this page's own server, or one
+    below a path on it, or a server behind a proxy that adds them. A check that cannot reach a
+    server for want of them says so.
+
+### Changed
+- **Contracts are read and checked by Covenant 0.3.** covenant-data 0.3 replaces 0.2.1, which is
+  yanked (GHSA-36qr-pvm3-2q86), and brings serde-saphyr in place of serde_yaml (deprecated) and
+  unsafe-libyaml: 414 crates in the release set, 5 more (serde-saphyr and the six it brings in,
+  serde_yaml and unsafe-libyaml out). What can change for a contract or a run that worked before:
+  - A contract of 100,000 to 250,000 values reads; Lakeleto's own limit, and the walk of the file
+    it took to keep it, are gone.
+  - A key given twice in one mapping of a contract is an error. Before, the last one won, so a
+    field defined twice lost its first definition.
+  - A merge key (`<<: *base`) merges, where it read as a field named `<<`.
+  - `--unique-memory` is what Covenant holds, counted by Covenant: each distinct value's text and
+    100 bytes, a repeat nothing. Lakeleto estimated it before, charging every value a batch held,
+    repeats included, and stopped at the batch that would pass it. So a table stops later or not
+    at all — 20,000 integer ids that stopped within 2 MiB now fit in it — and the row named is
+    the first value's with no room, not its batch's first. From that row a repeat of a value held
+    before is still caught, where uniqueness stopped altogether before; a repeat of one not held
+    is not.
+- **The Flight SQL server is in the release binaries.** The binaries, the image and the
+  installers are built with `flight`, so `lakeleto flight` serves tables to ADBC (Python, R, Go,
+  Java), JDBC tools and notebooks without a build from source. It listens only when run, and
+  `serve` is unchanged. It costs 8 crates (arrow-flight, tonic, prost and what they bring) and
+  681,472 bytes: a local x86_64 Linux release build is 48,753,928 of the 50,000,000-byte cap.
+- **OpenLineage and Pulse are in the release binaries.** The binaries, the image and the
+  installers are built with `openlineage` (`--openlineage`, `lakeleto lineage`,
+  `GET /v1/lineage`) and `observe` (`lakeleto observe`) as well. Both are the HTTP client
+  `catalog` already links, so the release build links the same 402 crates as before.
+  - **Upgrading: a set `OPENLINEAGE_URL` now sends.** Under 0.6.0's binaries it only warned that
+    the build had no `openlineage` feature. Now `check`, `diff`, `head`/`query --out` and
+    `serve`'s `/v1/export` send their runs to it. dagron reads the same variable, so a Lakeleto
+    step run under a dagron that sets it starts reporting to the same server. Unset it in that
+    step's environment to keep the old behaviour. Nothing else is sent unless asked: `observe`
+    posts only when run, and `LAKELETO_LINEAGE_FROM` only makes `serve` ask a lineage server when
+    `GET /v1/lineage` is called.
+- **Under `--root`, a relative path is the root's on every route.** `serve --root /srv/lake`
+  reads `sales/orders.parquet` as `/srv/lake/sales/orders.parquet`, wherever it was started, as
+  `lakeleto mcp` and `POST /v1/mcp` already did (protocol `1.12`). Before, a relative path was the
+  server's working directory's, so a server started in a folder under its root read
+  `sales/orders.parquet` from that folder. A relative path that climbs out of the root is refused
+  as any path outside it is; without `--root`, nothing changes. And `GET /v1/mart` names a mart
+  and its versions relative to the root however the mart was asked for (`.` when the root is the
+  mart), so the web app's **Open in dagpane** file names the mart inside the root, not where the
+  root is on the server, and keeps working when the server is started elsewhere.
+- **Under `--root`, the paths a server sends back are named from the root.** `GET /v1/list`'s
+  `dir`, `parent` and entries, MCP's `list`, `GET /v1/info`'s `path` and `GET /v1/drift`'s
+  `dataset` were absolute, so an answer said where the root sits on the server's machine. A
+  listing of `/srv/lake/sales` is now `dir: "sales"` with `sales/orders.parquet` in it, however
+  the folder was asked for; the root itself is `.`, with no `parent` (protocol `1.13`). The web
+  app's **Open a source** box suggests from such a listing. A relative path reads the root's, so
+  each still opens what it names. A workspace run's source, a new table's origin and lineage
+  event names stay absolute, as records the server keeps. Without `--root`, nothing changes.
+- **SQL with no `ORDER BY` over an Iceberg or Delta table or a Parquet directory no longer
+  returns rows in the files' order.** Their files are read on as many partitions as the query
+  runs on, so a query that does not order its rows may return them in another order than the
+  files give. A `SELECT *` of every row came in the files' order before; one with a `LIMIT`
+  already did not always. The grid's unsorted window and a contract check (`check --contract`)
+  still read them in the files' order.
+- **A descending sort puts empty cells last, as an ascending one does.** A sorted grid window
+  the SQL engine read put nulls first when descending, and one the grid read itself put them
+  last, so which you saw depended on the build and the table's format. Every sorted window (the
+  grid's, `GET /v1/rows`, and an export of a sorted view) now puts nulls after every value in
+  either direction. A database table's sort still runs in its database, which places nulls its
+  own way (SQLite and MySQL first when ascending, PostgreSQL last). SQL you write keeps
+  DataFusion's order, nulls first under `DESC`; add `NULLS LAST` for the grid's.
+- **No limit on database connections.** A workspace could hold two SQLite, Postgres or MySQL
+  connections at once, and the web app refused a third. It now holds as many as you add.
+  `GET /v1/engines` still sends `limits.max_db_connections`, now always `null`.
+
+### Fixed
+- **A JSON float reads as the number its text writes.** serde_json read some floats one unit in
+  the last place off (`1.6069380442589903e+60` as `1.6069380442589906e60`): in a JSON file read
+  whole, in MessagePack, CBOR and YAML read through it, and in every answer a `--remote-url`
+  server sends, a profile's fractions among them. It is now built with `float_roundtrip`, which
+  adds no crate; a test reads seven such floats back to the bit from a JSON object, array and
+  JSON Lines, in the grid and in SQL. serde_json parses text of nothing but floats some 10%
+  slower (a 26 MB document of a million floats: about 205 ms before, 228 ms after).
+- **`lakeleto engines` and `GET /v1/engines` list only the formats the build reads.** A format
+  whose feature the build lacks (Excel, XML, Avro, MessagePack, CBOR, YAML) was listed as read,
+  though opening one says which feature to rebuild with. The release binaries listed Avro,
+  MessagePack, CBOR and YAML; a build without `excel` or `xml` listed those too.
+- **An OpenLineage event names the table, not the version read.** A `check`, a `diff` or an
+  export of a mart read by `<mart>@latest`, or of a table at `@<snapshot>`, now names the mart or
+  the table, as a lineage server knows it; before, `sales@latest` was sent as a dataset of its
+  own that no other job writes or reads. A file there by its whole name, `@` and all, is still
+  that file.
+- **A remote answer still arriving at its deadline is a deadline.** Through `--remote-url`, a body
+  still being read when the request's deadline passed was reported as a transport error; it is
+  now the deadline, as one that passes before the answer starts already was.
+- **An Iceberg filter no longer skips data files by the wrong partition spec.** In a table whose
+  partition spec had changed, a filter of `column = value` read each file's partition values as
+  the current spec's, though a file written earlier holds its own spec's. It could skip a file
+  that held matching rows, and answer with none. Partition values now skip files only in a table
+  that has had one spec; column statistics still skip them as before.
+- **An Iceberg filter of `<` or `<=` on a float no longer skips a file holding a NaN.** A NaN with
+  its sign bit set, which is what x86 computes for `0.0 / 0.0`, sorts below every number. A file's
+  bounds leave NaN out, so `score < -1e300` could skip the file that held it and find no row.
+  Such a filter now keeps a float column's file unless its manifest counts no NaN in it, as `>`,
+  `>=` and `<>` already did.
+- **A contract check names the same row on every run.** `check --contract` of a table DataFusion
+  reads itself — a prefix of Parquet files in an object store, or a large CSV or Parquet file,
+  which it may split into ranges — read its parts side by side, so the row it reported a rule
+  first broke at, and past `--unique-memory` the count of repeats and the row checking for them
+  stopped at, could differ between runs. Every table is now checked front to back, one file
+  after another (a prefix's or a directory's by path, an Iceberg or Delta table's as its
+  metadata lists them), so the row named is that row's place in the table.
+
 ## [0.6.0] - 2026-12-02
 
 Query and present: a chart of a SQL result, distributions in Profile, Save as table from the SQL

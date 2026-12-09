@@ -66,13 +66,14 @@ const KEPT_BATCH: usize = 8_192;
 /// rows that match, 2.3% at this size, plus the window.
 pub(super) const SAMPLE: usize = 1 << 16;
 
-/// How a window's key is ordered: descending if asked, and nulls after every value — so first
-/// when descending — as DataFusion orders them by default. The one-pass read says the same in SQL
-/// ([`order_sql`]), so the two cannot disagree.
+/// How a window's key is ordered: descending if asked, and nulls after every value in either
+/// direction, as the local engine sorts the grid — so a window is the same whichever engine reads
+/// it. (DataFusion's own default puts them first when descending; a query's `ORDER BY` keeps it.)
+/// The one-pass read says the same in SQL ([`order_sql`]), so the two cannot disagree.
 pub(super) fn order(descending: bool) -> SortOptions {
     SortOptions {
         descending,
-        nulls_first: descending,
+        nulls_first: false,
     }
 }
 
@@ -310,7 +311,7 @@ async fn joined<T: Send + 'static>(pass: SpawnedTask<DfResult<T>>) -> Result<T> 
     pass.join()
         .await
         .map_err(|e| EngineError::Query(e.to_string()))?
-        .map_err(query)
+        .map_err(super::query_error)
 }
 
 /// One partition's part of the sample ([`window`]).
@@ -597,10 +598,10 @@ mod tests {
 
     /// Every deep window of the rows `numbered` gives for each of `filters` — with their places
     /// in column `position` — is the one a one-pass read of them returns, whatever the key, its
-    /// direction and the offset: ties in file order, nulls after every value and first when
-    /// descending, NaN above every number and -0 below 0 — DataFusion's own order, which the
-    /// one-pass read here leaves to its default. Sampled 512 times, so the band is cut from a
-    /// sample, not from every row; its rows kept on disk between the passes if `spill`.
+    /// direction and the offset: ties in file order, nulls after every value in either direction,
+    /// NaN above every number and -0 below 0 — the one-pass read here spelling out the order
+    /// ([`order_sql`]). Sampled 512 times, so the band is cut from a sample, not from every row;
+    /// its rows kept on disk between the passes if `spill`.
     fn deep_windows_match(
         ctx: &SessionContext,
         numbered: impl Fn(&str) -> String,
@@ -613,7 +614,7 @@ mod tests {
             let offsets = [0, 777, matched / 2, matched - 150, matched - 1, matched + 9];
             for key in ["grp", "val", "tag", "id"] {
                 for descending in [false, true] {
-                    let dir = if descending { "DESC" } else { "ASC" };
+                    let dir = super::order_sql(descending);
                     let sample_sql = format!("SELECT {key} AS k, position FROM {rows}");
                     let band_sql = format!("SELECT id, {key} AS k, position FROM {rows}");
                     for offset in offsets {

@@ -30,12 +30,13 @@ export interface Row { [k: string]: unknown; }
 
 export interface Engines {
   version?: string;   // the running server's version (CARGO_PKG_VERSION); absent in sample mode
-  ee?: boolean;       // Lakeleto Cloud (EE) edition — lifts the OSS connection cap when true
+  ee?: boolean;       // a Lakeleto Cloud plane (EE): it takes the token only in a header, so exports are fetched
   /** Bounds this server enforces. Absent when talking to a Lakeleto older than these fields. */
   limits?: {
     max_export_rows?: number; max_export_bytes?: number;
     max_query_rows?: number; default_query_rows?: number; max_run_rows?: number;
-    /** null = unlimited. */
+    /** null = unlimited, which every server now reports. 0.6 builds reported 2 and the web app
+     *  enforced it; nothing reads it now. */
     max_db_connections?: number | null;
   };
   engine: { engine: string; formats: string[]; sql: boolean; profile: boolean; remote: boolean };
@@ -127,6 +128,25 @@ export interface DriftReport {
   format_version: number; dataset: string; scanned_rows: number;
   variants: DriftVariant[]; reference: DriftReference | null; conflicts: DriftConflict[];
   found: string[]; files: DriftFile[]; unreadable: DriftUnreadable[];
+}
+/** A job beside a table, as a lineage server knows it. What the server did not say is `null`. */
+export interface LineageJob {
+  name: string; namespace: string | null; task: string | null;
+  state: string | null; at: string | null; run_id: string | null;
+}
+/** `GET /v1/lineage`'s answer (protocol 1.10): what `lakeleto lineage -o json` prints. The table is
+ *  named as the OpenLineage events Lakeleto sends name it. `consumers` is `null` where the server
+ *  cannot say (dagron names subscribers only beside the datasets it lists), which is not none;
+ *  `consumers_are` says whether they read it (Marquez) or are woken by it (dagron's
+ *  `on_datasets:`). Every name came from another server: shown as text, never as markup. */
+export interface LineageNeighbours {
+  dataset: { namespace: string; name: string };
+  from: "marquez" | "dagron";
+  known: boolean;
+  producers: LineageJob[];
+  consumers: LineageJob[] | null;
+  consumers_are: "readers" | "subscribers";
+  notes: string[];
 }
 /** What `POST /v1/tables` is asked: the new table's name, and SQL over `tables` (each read as
  *  `GET /v1/rows` would read it: `flatten` and `json_path` as the tab reads its source). */
@@ -278,6 +298,10 @@ export interface Backend {
    *  it, with the variant the most files hold. Absent offline; a server lists the endpoint in
    *  `GET /v1/engines` when it answers it. `signal` aborts the request. */
   drift?(path: string, ref?: string | null, signal?: AbortSignal): Promise<DriftReport>;
+  /** The jobs that wrote a table and the jobs that read it, from the lineage server
+   *  `serve --lineage-from` names (`GET /v1/lineage`, protocol 1.10). Absent offline; a server lists
+   *  the endpoint in `GET /v1/engines` only when it has a lineage server to ask. */
+  lineage?(path: string, signal?: AbortSignal): Promise<LineageNeighbours>;
 }
 
 export interface Conn { mode: "live" | "sample"; base: string | null; caps: Engines; backend: Backend; }
@@ -295,8 +319,7 @@ export const isDatabaseUri = (p: string): boolean =>
 export const displayPath = (p: string): string =>
   (p || "").replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
 
-/** Is this a JSON source? By its extension, as the server detects one (src/format/json.rs). */
-export const isJsonSource = (p: string): boolean => /\.(json|ndjson|jsonl|geojson)$/i.test((p || "").trim());
+export { isJsonSource, readsAsJson } from "./formats";
 
 /** A records path as the server reads one: a JSON Pointer as it is, a member name as its pointer
  *  (`groups` → `/groups`, `~` and `/` escaped per RFC 6901), and `""` — the whole document — as it
@@ -399,7 +422,7 @@ export class LakeletoHttpClient implements Backend {
     if (!r.ok) throw new ApiError((b as { error?: string }).error || `HTTP ${r.status}`, r.status);
     return b as T;
   }
-  engines() { return this.get<Engines>("/v1/engines"); }
+  engines(o: { timeoutMs?: number; signal?: AbortSignal } = {}) { return this.get<Engines>("/v1/engines", o); }
   // Omit `dir` entirely when empty so the server browses its default root — sending `?dir=`
   // (empty value) makes the server confine against an empty path and 403 under `--root`.
   list(dir: string) { return this.get<Listing>("/v1/list" + (dir ? "?dir=" + encodeURIComponent(dir) : "")); }
@@ -450,6 +473,10 @@ export class LakeletoHttpClient implements Backend {
     if (ref) p.set("ref", ref);
     // Every footer of a directory is read, so it is given a diff's time, not a read's.
     return this.get<DriftReport>("/v1/drift?" + p, { timeoutMs: DIFF_TIMEOUT_MS, signal });
+  }
+  lineage(path: string, signal?: AbortSignal) {
+    // The server asks another, which may take its 30 seconds: a diff's time, not a read's.
+    return this.get<LineageNeighbours>("/v1/lineage?" + new URLSearchParams({ path }), { timeoutMs: DIFF_TIMEOUT_MS, signal });
   }
   private exportParams({ path, fmt = "csv", sort = null, filters = {}, cols = null, flatten = false, jsonPath = null }: Parameters<Backend["exportUrl"]>[0]) {
     const p = new URLSearchParams({ path, fmt });
@@ -812,6 +839,11 @@ export class LakeletoMockBackend implements Backend {
 // ======================================================================
 // connect: probe a live server, else fall back to the in-memory backend
 // ======================================================================
+/** A connection to a server that answered `/v1/engines` with `caps`, through the client that
+ *  asked: the connect dialog hands over the client it checked, never a new one. */
+export function liveConn(client: LakeletoHttpClient, base: string, caps: Engines): Conn {
+  return { mode: "live", base, caps, backend: client };
+}
 export async function connectLakeleto({ base = "", token = "" }: { base?: string; token?: string } = {}): Promise<Conn> {
   // Always probe live first: `base` empty means same-origin, which is exactly the case when
   // the `lakeleto` binary serves this bundle at `/` (embedded). A `?api=` override points at a
@@ -819,8 +851,7 @@ export async function connectLakeleto({ base = "", token = "" }: { base?: string
   // `/v1/engines` answers (e.g. the design-system preview opened as a file:// page).
   try {
     const client = new LakeletoHttpClient({ base, token });
-    const caps = await client.engines();
-    return { mode: "live", base, caps, backend: client };
+    return liveConn(client, base, await client.engines());
   } catch (e) {
     // A `status` means the server answered (401/403/5xx/etc.) — a real problem the
     // caller should see, not something to mask behind sample data. Only a genuine

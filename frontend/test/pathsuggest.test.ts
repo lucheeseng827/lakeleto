@@ -2,7 +2,7 @@
 // `npm test`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listingError, matching, picked, splitTyped, suggestsFor } from "../src/pathsuggest.ts";
+import { listedFor, listingError, matching, picked, splitTyped, suggestsFor } from "../src/pathsuggest.ts";
 
 const dir = (name: string, path: string) => ({ name, path, kind: "dir" as const });
 const file = (name: string, path: string) => ({ name, path, kind: "file" as const, format: "csv", size: 10 });
@@ -47,4 +47,26 @@ test("from the server's own folder, a pick is the entry's path, without the verb
 test("a path outside --root is said in words a user can act on", () => {
   assert.equal(listingError("forbidden: path is outside the server root (--root)"), "Outside the folder this server can read (its --root).");
   assert.equal(listingError("no such directory"), "no such directory");
+});
+
+test("a listing is of the folder asked, however the server names it", () => {
+  // Nothing typed: the server's own folder, whatever it is called.
+  assert.equal(listedFor("", "/srv/data"), true);
+  assert.equal(listedFor("", "."), true);
+  // As asked, with or without the separator typed last.
+  assert.equal(listedFor("/srv/data/sub/", "/srv/data/sub"), true);
+  assert.equal(listedFor("C:\\w\\data\\", "C:\\w\\data"), true);
+  assert.equal(listedFor("\\\\?\\C:\\w\\", "C:\\w"), true);
+  // Under --root, named from the root (protocol 1.13).
+  assert.equal(listedFor("/srv/data/", "."), true);
+  assert.equal(listedFor("./", "."), true);
+  assert.equal(listedFor("sub/", "sub"), true);
+  assert.equal(listedFor("./sub/", "sub"), true);
+  assert.equal(listedFor("/srv/data/sub/deeper/", "sub/deeper"), true);
+  assert.equal(listedFor("C:\\w\\data\\sub\\deeper\\", "sub\\deeper"), true);
+  // Another folder than the one asked (the sample backend's fallback) is not.
+  assert.equal(listedFor("sub/", "/data/warehouse"), false);
+  assert.equal(listedFor("/srv/other/", "/data/warehouse"), false);
+  assert.equal(listedFor("/srv/data/subway/", "way"), false);
+  assert.equal(listedFor("/srv/data/sub/", "other"), false);
 });

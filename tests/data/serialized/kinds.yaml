@@ -1,0 +1,28 @@
+# A comment, then the things a YAML document has and JSON does not.
+plain: text with no quotes
+norway: NO
+yes_word: yes
+octal_like: 0o17
+leading_zero: 017
+hex: 0x1F
+float_exp: 6.02e+23
+not_a_number: .nan
+infinity: -.inf
+tilde: ~
+empty:
+date_like: 2024-02-29
+time_like: 2024-02-29T23:59:60Z
+binary: !!binary AP9hYg==
+quoted: "a \"quoted\" line\n"
+literal: |
+  first line
+  second line
+folded: >
+  one
+  sentence
+anchor: &shared [1, 2, 3]
+alias: *shared
+merged:
+  <<: {inherited: 1}
+  own: 2
+1: integer key

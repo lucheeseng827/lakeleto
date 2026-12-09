@@ -50,6 +50,20 @@ export function picked(typed: string, e: Entry): string {
   return base + (seps ? seps[seps.length - 1] : "/");
 }
 
+/** Whether a listing is of the folder `asked` named, so its entries' names can be joined to what
+ *  was typed. Under `--root` the server names a folder from the root (protocol 1.13): `sub` for
+ *  `/srv/data/sub/` or `./sub/`, and `.` for the root itself. A listing of another folder (a
+ *  stand-in backend falls back to one it has) is not. */
+export function listedFor(asked: string, listed: string): boolean {
+  if (asked === "") return true;
+  const norm = (p: string) => plain(p).replace(/\\/g, "/").replace(/(.)\/+$/, "$1");
+  const a = norm(asked), l = norm(listed);
+  // `.` is the server naming the folder asked as its root, however it was typed.
+  if (a === l || l === ".") return true;
+  const absolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:\//.test(p);
+  return !absolute(l) && a.endsWith("/" + l);
+}
+
 /** What a listing that failed says in the box: a path outside `--root` in words a user can act
  *  on, and anything else as the server said it. */
 export function listingError(message: string): string {

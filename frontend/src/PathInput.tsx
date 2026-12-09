@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Entry, Listing } from "./api";
 import { TextInput } from "./components";
-import { listingError, matching, picked, splitTyped, suggestsFor } from "./pathsuggest.ts";
+import { listedFor, listingError, matching, picked, splitTyped, suggestsFor } from "./pathsuggest.ts";
 
 type Read = { entries: Entry[] } | { error: string };
 
@@ -36,7 +36,7 @@ export function PathInput({ value, onChange, onSubmit, list, placeholder }: {
       lister.current!(dir)
         // A listing of another folder than the one asked for (a stand-in backend's fallback) has
         // entries whose names would be joined to the wrong folder: offer none.
-        .then((l) => ({ entries: dir === "" || l.dir === dir ? l.entries : [] }))
+        .then((l) => ({ entries: listedFor(dir, l.dir) ? l.entries : [] }))
         .catch((e) => ({ error: listingError((e as Error).message) }))
         .then((r) => { if (live) setReads((m) => ({ ...m, [dir]: r })); });
     }, 120);

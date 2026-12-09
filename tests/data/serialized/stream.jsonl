@@ -1,0 +1,200 @@
+{"id": 0, "city": "Accra", "country": "GH", "population": 1000, "score": 0.0, "active": true, "tags": [], "loc": {"lat": -30.0, "lon": 0}}
+{"id": 1, "city": "Lima", "country": "PE", "population": 2000, "score": 0.1, "active": false, "tags": ["t1"], "loc": {"lat": -29.75, "lon": 2}}
+{"id": 2, "city": "Oslo", "country": "NO", "population": 3000, "score": 0.2, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -29.5, "lon": 4}}
+{"id": 3, "city": "São Paulo", "country": "BR", "population": 4000, "score": 0.3, "active": true, "tags": [], "loc": {"lat": -29.25, "lon": 6}}
+{"id": 4, "city": "Zürich", "country": "CH", "population": 5000, "score": 0.4, "active": false, "tags": ["t0"], "loc": {"lat": -29.0, "lon": 8}}
+{"id": 5, "city": "Hanoi", "country": "VN", "population": 6000, "score": 0.5, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -28.75, "lon": 10}}
+{"id": 6, "city": "Perth", "country": "AU", "population": 7000, "score": 0.6, "active": true, "tags": [], "loc": {"lat": -28.5, "lon": 12}}
+{"id": 7, "city": "Turin", "country": "IT", "population": null, "score": 0.7, "active": false, "tags": ["t3"], "loc": {"lat": -28.25, "lon": 14}}
+{"id": 8, "city": "Cusco", "country": "PE", "population": 9000, "score": 0.8, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -28.0, "lon": 16}}
+{"id": 9, "city": "Dakar", "country": "SN", "population": 10000, "score": 0.9, "active": true, "tags": [], "loc": {"lat": -27.75, "lon": 18}}
+{"id": 10, "city": "Accra", "country": "GH", "population": 11000, "score": 1.0, "active": false, "tags": ["t2"], "loc": {"lat": -27.5, "lon": 20}}
+{"id": 11, "city": "Lima", "country": "PE", "population": 12000, "score": 1.1, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -27.25, "lon": 22}}
+{"id": 12, "city": "Oslo", "country": "NO", "population": 13000, "score": 1.2, "active": true, "tags": [], "loc": {"lat": -27.0, "lon": 24}}
+{"id": 13, "city": "São Paulo", "country": "BR", "population": 14000, "score": 1.3, "active": false, "tags": ["t1"], "loc": {"lat": -26.75, "lon": 26}}
+{"id": 14, "city": "Zürich", "country": "CH", "population": 15000, "score": 1.4, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -26.5, "lon": 28}}
+{"id": 15, "city": "Hanoi", "country": "VN", "population": 16000, "score": 1.5, "active": true, "tags": [], "loc": {"lat": -26.25, "lon": 30}}
+{"id": 16, "city": "Perth", "country": "AU", "population": 17000, "score": 1.6, "active": false, "tags": ["t0"], "loc": {"lat": -26.0, "lon": 32}}
+{"id": 17, "city": "Turin", "country": "IT", "population": null, "score": 1.7, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -25.75, "lon": 34}}
+{"id": 18, "city": "Cusco", "country": "PE", "population": 19000, "score": 1.8, "active": true, "tags": [], "loc": {"lat": -25.5, "lon": 36}}
+{"id": 19, "city": "Dakar", "country": "SN", "population": 20000, "score": 1.9, "active": false, "tags": ["t3"], "loc": {"lat": -25.25, "lon": 38}}
+{"id": 20, "city": "Accra", "country": "GH", "population": 21000, "score": 2.0, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -25.0, "lon": 40}}
+{"id": 21, "city": "Lima", "country": "PE", "population": 22000, "score": 2.1, "active": true, "tags": [], "loc": {"lat": -24.75, "lon": 42}}
+{"id": 22, "city": "Oslo", "country": "NO", "population": 23000, "score": 2.2, "active": false, "tags": ["t2"], "loc": {"lat": -24.5, "lon": 44}}
+{"id": 23, "city": "São Paulo", "country": "BR", "population": 24000, "score": 2.3, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -24.25, "lon": 46}}
+{"id": 24, "city": "Zürich", "country": "CH", "population": 25000, "score": 2.4, "active": true, "tags": [], "loc": {"lat": -24.0, "lon": 48}}
+{"id": 25, "city": "Hanoi", "country": "VN", "population": 26000, "score": 2.5, "active": false, "tags": ["t1"], "loc": {"lat": -23.75, "lon": 50}}
+{"id": 26, "city": "Perth", "country": "AU", "population": 27000, "score": 2.6, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -23.5, "lon": 52}}
+{"id": 27, "city": "Turin", "country": "IT", "population": null, "score": 2.7, "active": true, "tags": [], "loc": {"lat": -23.25, "lon": 54}}
+{"id": 28, "city": "Cusco", "country": "PE", "population": 29000, "score": 2.8, "active": false, "tags": ["t0"], "loc": {"lat": -23.0, "lon": 56}}
+{"id": 29, "city": "Dakar", "country": "SN", "population": 30000, "score": 2.9, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -22.75, "lon": 58}}
+{"id": 30, "city": "Accra", "country": "GH", "population": 31000, "score": 3.0, "active": true, "tags": [], "loc": {"lat": -22.5, "lon": 60}}
+{"id": 31, "city": "Lima", "country": "PE", "population": 32000, "score": 3.1, "active": false, "tags": ["t3"], "loc": {"lat": -22.25, "lon": 62}}
+{"id": 32, "city": "Oslo", "country": "NO", "population": 33000, "score": 3.2, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -22.0, "lon": 64}}
+{"id": 33, "city": "São Paulo", "country": "BR", "population": 34000, "score": 3.3, "active": true, "tags": [], "loc": {"lat": -21.75, "lon": 66}}
+{"id": 34, "city": "Zürich", "country": "CH", "population": 35000, "score": 3.4, "active": false, "tags": ["t2"], "loc": {"lat": -21.5, "lon": 68}}
+{"id": 35, "city": "Hanoi", "country": "VN", "population": 36000, "score": 3.5, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -21.25, "lon": 70}}
+{"id": 36, "city": "Perth", "country": "AU", "population": 37000, "score": 3.6, "active": true, "tags": [], "loc": {"lat": -21.0, "lon": 72}}
+{"id": 37, "city": "Turin", "country": "IT", "population": null, "score": 3.7, "active": false, "tags": ["t1"], "loc": {"lat": -20.75, "lon": 74}}
+{"id": 38, "city": "Cusco", "country": "PE", "population": 39000, "score": 3.8, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -20.5, "lon": 76}}
+{"id": 39, "city": "Dakar", "country": "SN", "population": 40000, "score": 3.9, "active": true, "tags": [], "loc": {"lat": -20.25, "lon": 78}}
+{"id": 40, "city": "Accra", "country": "GH", "population": 41000, "score": 4.0, "active": false, "tags": ["t0"], "loc": {"lat": -20.0, "lon": 80}}
+{"id": 41, "city": "Lima", "country": "PE", "population": 42000, "score": 4.1, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -19.75, "lon": 82}}
+{"id": 42, "city": "Oslo", "country": "NO", "population": 43000, "score": 4.2, "active": true, "tags": [], "loc": {"lat": -19.5, "lon": 84}}
+{"id": 43, "city": "São Paulo", "country": "BR", "population": 44000, "score": 4.3, "active": false, "tags": ["t3"], "loc": {"lat": -19.25, "lon": 86}}
+{"id": 44, "city": "Zürich", "country": "CH", "population": 45000, "score": 4.4, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -19.0, "lon": 88}}
+{"id": 45, "city": "Hanoi", "country": "VN", "population": 46000, "score": 4.5, "active": true, "tags": [], "loc": {"lat": -18.75, "lon": 90}}
+{"id": 46, "city": "Perth", "country": "AU", "population": 47000, "score": 4.6, "active": false, "tags": ["t2"], "loc": {"lat": -18.5, "lon": 92}}
+{"id": 47, "city": "Turin", "country": "IT", "population": null, "score": 4.7, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -18.25, "lon": 94}}
+{"id": 48, "city": "Cusco", "country": "PE", "population": 49000, "score": 4.8, "active": true, "tags": [], "loc": {"lat": -18.0, "lon": 96}}
+{"id": 49, "city": "Dakar", "country": "SN", "population": 50000, "score": 4.9, "active": false, "tags": ["t1"], "loc": {"lat": -17.75, "lon": 98}}
+{"id": 50, "city": "Accra", "country": "GH", "population": 51000, "score": 5.0, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -17.5, "lon": 100}}
+{"id": 51, "city": "Lima", "country": "PE", "population": 52000, "score": 5.1, "active": true, "tags": [], "loc": {"lat": -17.25, "lon": 102}}
+{"id": 52, "city": "Oslo", "country": "NO", "population": 53000, "score": 5.2, "active": false, "tags": ["t0"], "loc": {"lat": -17.0, "lon": 104}}
+{"id": 53, "city": "São Paulo", "country": "BR", "population": 54000, "score": 5.3, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -16.75, "lon": 106}}
+{"id": 54, "city": "Zürich", "country": "CH", "population": 55000, "score": 5.4, "active": true, "tags": [], "loc": {"lat": -16.5, "lon": 108}}
+{"id": 55, "city": "Hanoi", "country": "VN", "population": 56000, "score": 5.5, "active": false, "tags": ["t3"], "loc": {"lat": -16.25, "lon": 110}}
+{"id": 56, "city": "Perth", "country": "AU", "population": 57000, "score": 5.6, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -16.0, "lon": 112}}
+{"id": 57, "city": "Turin", "country": "IT", "population": null, "score": 5.7, "active": true, "tags": [], "loc": {"lat": -15.75, "lon": 114}}
+{"id": 58, "city": "Cusco", "country": "PE", "population": 59000, "score": 5.8, "active": false, "tags": ["t2"], "loc": {"lat": -15.5, "lon": 116}}
+{"id": 59, "city": "Dakar", "country": "SN", "population": 60000, "score": 5.9, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -15.25, "lon": 118}}
+{"id": 60, "city": "Accra", "country": "GH", "population": 61000, "score": 6.0, "active": true, "tags": [], "loc": {"lat": -15.0, "lon": 120}}
+{"id": 61, "city": "Lima", "country": "PE", "population": 62000, "score": 6.1, "active": false, "tags": ["t1"], "loc": {"lat": -14.75, "lon": 122}}
+{"id": 62, "city": "Oslo", "country": "NO", "population": 63000, "score": 6.2, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -14.5, "lon": 124}}
+{"id": 63, "city": "São Paulo", "country": "BR", "population": 64000, "score": 6.3, "active": true, "tags": [], "loc": {"lat": -14.25, "lon": 126}}
+{"id": 64, "city": "Zürich", "country": "CH", "population": 65000, "score": 6.4, "active": false, "tags": ["t0"], "loc": {"lat": -14.0, "lon": 128}}
+{"id": 65, "city": "Hanoi", "country": "VN", "population": 66000, "score": 6.5, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -13.75, "lon": 130}}
+{"id": 66, "city": "Perth", "country": "AU", "population": 67000, "score": 6.6, "active": true, "tags": [], "loc": {"lat": -13.5, "lon": 132}}
+{"id": 67, "city": "Turin", "country": "IT", "population": null, "score": 6.7, "active": false, "tags": ["t3"], "loc": {"lat": -13.25, "lon": 134}}
+{"id": 68, "city": "Cusco", "country": "PE", "population": 69000, "score": 6.8, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -13.0, "lon": 136}}
+{"id": 69, "city": "Dakar", "country": "SN", "population": 70000, "score": 6.9, "active": true, "tags": [], "loc": {"lat": -12.75, "lon": 138}}
+{"id": 70, "city": "Accra", "country": "GH", "population": 71000, "score": 7.0, "active": false, "tags": ["t2"], "loc": {"lat": -12.5, "lon": 140}}
+{"id": 71, "city": "Lima", "country": "PE", "population": 72000, "score": 7.1, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -12.25, "lon": 142}}
+{"id": 72, "city": "Oslo", "country": "NO", "population": 73000, "score": 7.2, "active": true, "tags": [], "loc": {"lat": -12.0, "lon": 144}}
+{"id": 73, "city": "São Paulo", "country": "BR", "population": 74000, "score": 7.3, "active": false, "tags": ["t1"], "loc": {"lat": -11.75, "lon": 146}}
+{"id": 74, "city": "Zürich", "country": "CH", "population": 75000, "score": 7.4, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -11.5, "lon": 148}}
+{"id": 75, "city": "Hanoi", "country": "VN", "population": 76000, "score": 7.5, "active": true, "tags": [], "loc": {"lat": -11.25, "lon": 150}}
+{"id": 76, "city": "Perth", "country": "AU", "population": 77000, "score": 7.6, "active": false, "tags": ["t0"], "loc": {"lat": -11.0, "lon": 152}}
+{"id": 77, "city": "Turin", "country": "IT", "population": null, "score": 7.7, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -10.75, "lon": 154}}
+{"id": 78, "city": "Cusco", "country": "PE", "population": 79000, "score": 7.8, "active": true, "tags": [], "loc": {"lat": -10.5, "lon": 156}}
+{"id": 79, "city": "Dakar", "country": "SN", "population": 80000, "score": 7.9, "active": false, "tags": ["t3"], "loc": {"lat": -10.25, "lon": 158}}
+{"id": 80, "city": "Accra", "country": "GH", "population": 81000, "score": 8.0, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -10.0, "lon": 160}}
+{"id": 81, "city": "Lima", "country": "PE", "population": 82000, "score": 8.1, "active": true, "tags": [], "loc": {"lat": -9.75, "lon": 162}}
+{"id": 82, "city": "Oslo", "country": "NO", "population": 83000, "score": 8.2, "active": false, "tags": ["t2"], "loc": {"lat": -9.5, "lon": 164}}
+{"id": 83, "city": "São Paulo", "country": "BR", "population": 84000, "score": 8.3, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -9.25, "lon": 166}}
+{"id": 84, "city": "Zürich", "country": "CH", "population": 85000, "score": 8.4, "active": true, "tags": [], "loc": {"lat": -9.0, "lon": 168}}
+{"id": 85, "city": "Hanoi", "country": "VN", "population": 86000, "score": 8.5, "active": false, "tags": ["t1"], "loc": {"lat": -8.75, "lon": 170}}
+{"id": 86, "city": "Perth", "country": "AU", "population": 87000, "score": 8.6, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -8.5, "lon": 172}}
+{"id": 87, "city": "Turin", "country": "IT", "population": null, "score": 8.7, "active": true, "tags": [], "loc": {"lat": -8.25, "lon": 174}}
+{"id": 88, "city": "Cusco", "country": "PE", "population": 89000, "score": 8.8, "active": false, "tags": ["t0"], "loc": {"lat": -8.0, "lon": 176}}
+{"id": 89, "city": "Dakar", "country": "SN", "population": 90000, "score": 8.9, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -7.75, "lon": 178}}
+{"id": 90, "city": "Accra", "country": "GH", "population": 91000, "score": 9.0, "active": true, "tags": [], "loc": {"lat": -7.5, "lon": 180}}
+{"id": 91, "city": "Lima", "country": "PE", "population": 92000, "score": 9.1, "active": false, "tags": ["t3"], "loc": {"lat": -7.25, "lon": 182}}
+{"id": 92, "city": "Oslo", "country": "NO", "population": 93000, "score": 9.2, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -7.0, "lon": 184}}
+{"id": 93, "city": "São Paulo", "country": "BR", "population": 94000, "score": 9.3, "active": true, "tags": [], "loc": {"lat": -6.75, "lon": 186}}
+{"id": 94, "city": "Zürich", "country": "CH", "population": 95000, "score": 9.4, "active": false, "tags": ["t2"], "loc": {"lat": -6.5, "lon": 188}}
+{"id": 95, "city": "Hanoi", "country": "VN", "population": 96000, "score": 9.5, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -6.25, "lon": 190}}
+{"id": 96, "city": "Perth", "country": "AU", "population": 97000, "score": 9.6, "active": true, "tags": [], "loc": {"lat": -6.0, "lon": 192}}
+{"id": 97, "city": "Turin", "country": "IT", "population": null, "score": 9.7, "active": false, "tags": ["t1"], "loc": {"lat": -5.75, "lon": 194}}
+{"id": 98, "city": "Cusco", "country": "PE", "population": 99000, "score": 9.8, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -5.5, "lon": 196}}
+{"id": 99, "city": "Dakar", "country": "SN", "population": 100000, "score": 9.9, "active": true, "tags": [], "loc": {"lat": -5.25, "lon": 198}}
+{"id": 100, "city": "Accra", "country": "GH", "population": 101000, "score": 10.0, "active": false, "tags": ["t0"], "loc": {"lat": -5.0, "lon": 200}}
+{"id": 101, "city": "Lima", "country": "PE", "population": 102000, "score": 10.1, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -4.75, "lon": 202}}
+{"id": 102, "city": "Oslo", "country": "NO", "population": 103000, "score": 10.2, "active": true, "tags": [], "loc": {"lat": -4.5, "lon": 204}}
+{"id": 103, "city": "São Paulo", "country": "BR", "population": 104000, "score": 10.3, "active": false, "tags": ["t3"], "loc": {"lat": -4.25, "lon": 206}}
+{"id": 104, "city": "Zürich", "country": "CH", "population": 105000, "score": 10.4, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -4.0, "lon": 208}}
+{"id": 105, "city": "Hanoi", "country": "VN", "population": 106000, "score": 10.5, "active": true, "tags": [], "loc": {"lat": -3.75, "lon": 210}}
+{"id": 106, "city": "Perth", "country": "AU", "population": 107000, "score": 10.6, "active": false, "tags": ["t2"], "loc": {"lat": -3.5, "lon": 212}}
+{"id": 107, "city": "Turin", "country": "IT", "population": null, "score": 10.7, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -3.25, "lon": 214}}
+{"id": 108, "city": "Cusco", "country": "PE", "population": 109000, "score": 10.8, "active": true, "tags": [], "loc": {"lat": -3.0, "lon": 216}}
+{"id": 109, "city": "Dakar", "country": "SN", "population": 110000, "score": 10.9, "active": false, "tags": ["t1"], "loc": {"lat": -2.75, "lon": 218}}
+{"id": 110, "city": "Accra", "country": "GH", "population": 111000, "score": 11.0, "active": false, "tags": ["t2", "t2"], "loc": {"lat": -2.5, "lon": 220}}
+{"id": 111, "city": "Lima", "country": "PE", "population": 112000, "score": 11.1, "active": true, "tags": [], "loc": {"lat": -2.25, "lon": 222}}
+{"id": 112, "city": "Oslo", "country": "NO", "population": 113000, "score": 11.2, "active": false, "tags": ["t0"], "loc": {"lat": -2.0, "lon": 224}}
+{"id": 113, "city": "São Paulo", "country": "BR", "population": 114000, "score": 11.3, "active": false, "tags": ["t1", "t1"], "loc": {"lat": -1.75, "lon": 226}}
+{"id": 114, "city": "Zürich", "country": "CH", "population": 115000, "score": 11.4, "active": true, "tags": [], "loc": {"lat": -1.5, "lon": 228}}
+{"id": 115, "city": "Hanoi", "country": "VN", "population": 116000, "score": 11.5, "active": false, "tags": ["t3"], "loc": {"lat": -1.25, "lon": 230}}
+{"id": 116, "city": "Perth", "country": "AU", "population": 117000, "score": 11.6, "active": false, "tags": ["t0", "t0"], "loc": {"lat": -1.0, "lon": 232}}
+{"id": 117, "city": "Turin", "country": "IT", "population": null, "score": 11.7, "active": true, "tags": [], "loc": {"lat": -0.75, "lon": 234}}
+{"id": 118, "city": "Cusco", "country": "PE", "population": 119000, "score": 11.8, "active": false, "tags": ["t2"], "loc": {"lat": -0.5, "lon": 236}}
+{"id": 119, "city": "Dakar", "country": "SN", "population": 120000, "score": 11.9, "active": false, "tags": ["t3", "t3"], "loc": {"lat": -0.25, "lon": 238}}
+{"id": 120, "city": "Accra", "country": "GH", "population": 121000, "score": 12.0, "active": true, "tags": [], "loc": {"lat": 0.0, "lon": 240}}
+{"id": 121, "city": "Lima", "country": "PE", "population": 122000, "score": 12.1, "active": false, "tags": ["t1"], "loc": {"lat": 0.25, "lon": 242}}
+{"id": 122, "city": "Oslo", "country": "NO", "population": 123000, "score": 12.2, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 0.5, "lon": 244}}
+{"id": 123, "city": "São Paulo", "country": "BR", "population": 124000, "score": 12.3, "active": true, "tags": [], "loc": {"lat": 0.75, "lon": 246}}
+{"id": 124, "city": "Zürich", "country": "CH", "population": 125000, "score": 12.4, "active": false, "tags": ["t0"], "loc": {"lat": 1.0, "lon": 248}}
+{"id": 125, "city": "Hanoi", "country": "VN", "population": 126000, "score": 12.5, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 1.25, "lon": 250}}
+{"id": 126, "city": "Perth", "country": "AU", "population": 127000, "score": 12.6, "active": true, "tags": [], "loc": {"lat": 1.5, "lon": 252}}
+{"id": 127, "city": "Turin", "country": "IT", "population": null, "score": 12.7, "active": false, "tags": ["t3"], "loc": {"lat": 1.75, "lon": 254}}
+{"id": 128, "city": "Cusco", "country": "PE", "population": 129000, "score": 12.8, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 2.0, "lon": 256}}
+{"id": 129, "city": "Dakar", "country": "SN", "population": 130000, "score": 12.9, "active": true, "tags": [], "loc": {"lat": 2.25, "lon": 258}}
+{"id": 130, "city": "Accra", "country": "GH", "population": 131000, "score": 13.0, "active": false, "tags": ["t2"], "loc": {"lat": 2.5, "lon": 260}}
+{"id": 131, "city": "Lima", "country": "PE", "population": 132000, "score": 13.1, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 2.75, "lon": 262}}
+{"id": 132, "city": "Oslo", "country": "NO", "population": 133000, "score": 13.2, "active": true, "tags": [], "loc": {"lat": 3.0, "lon": 264}}
+{"id": 133, "city": "São Paulo", "country": "BR", "population": 134000, "score": 13.3, "active": false, "tags": ["t1"], "loc": {"lat": 3.25, "lon": 266}}
+{"id": 134, "city": "Zürich", "country": "CH", "population": 135000, "score": 13.4, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 3.5, "lon": 268}}
+{"id": 135, "city": "Hanoi", "country": "VN", "population": 136000, "score": 13.5, "active": true, "tags": [], "loc": {"lat": 3.75, "lon": 270}}
+{"id": 136, "city": "Perth", "country": "AU", "population": 137000, "score": 13.6, "active": false, "tags": ["t0"], "loc": {"lat": 4.0, "lon": 272}}
+{"id": 137, "city": "Turin", "country": "IT", "population": null, "score": 13.7, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 4.25, "lon": 274}}
+{"id": 138, "city": "Cusco", "country": "PE", "population": 139000, "score": 13.8, "active": true, "tags": [], "loc": {"lat": 4.5, "lon": 276}}
+{"id": 139, "city": "Dakar", "country": "SN", "population": 140000, "score": 13.9, "active": false, "tags": ["t3"], "loc": {"lat": 4.75, "lon": 278}}
+{"id": 140, "city": "Accra", "country": "GH", "population": 141000, "score": 14.0, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 5.0, "lon": 280}}
+{"id": 141, "city": "Lima", "country": "PE", "population": 142000, "score": 14.1, "active": true, "tags": [], "loc": {"lat": 5.25, "lon": 282}}
+{"id": 142, "city": "Oslo", "country": "NO", "population": 143000, "score": 14.2, "active": false, "tags": ["t2"], "loc": {"lat": 5.5, "lon": 284}}
+{"id": 143, "city": "São Paulo", "country": "BR", "population": 144000, "score": 14.3, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 5.75, "lon": 286}}
+{"id": 144, "city": "Zürich", "country": "CH", "population": 145000, "score": 14.4, "active": true, "tags": [], "loc": {"lat": 6.0, "lon": 288}}
+{"id": 145, "city": "Hanoi", "country": "VN", "population": 146000, "score": 14.5, "active": false, "tags": ["t1"], "loc": {"lat": 6.25, "lon": 290}}
+{"id": 146, "city": "Perth", "country": "AU", "population": 147000, "score": 14.6, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 6.5, "lon": 292}}
+{"id": 147, "city": "Turin", "country": "IT", "population": null, "score": 14.7, "active": true, "tags": [], "loc": {"lat": 6.75, "lon": 294}}
+{"id": 148, "city": "Cusco", "country": "PE", "population": 149000, "score": 14.8, "active": false, "tags": ["t0"], "loc": {"lat": 7.0, "lon": 296}}
+{"id": 149, "city": "Dakar", "country": "SN", "population": 150000, "score": 14.9, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 7.25, "lon": 298}}
+{"id": 150, "city": "Accra", "country": "GH", "population": 151000, "score": 15.0, "active": true, "tags": [], "loc": {"lat": 7.5, "lon": 300}}
+{"id": 151, "city": "Lima", "country": "PE", "population": 152000, "score": 15.1, "active": false, "tags": ["t3"], "loc": {"lat": 7.75, "lon": 302}}
+{"id": 152, "city": "Oslo", "country": "NO", "population": 153000, "score": 15.2, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 8.0, "lon": 304}}
+{"id": 153, "city": "São Paulo", "country": "BR", "population": 154000, "score": 15.3, "active": true, "tags": [], "loc": {"lat": 8.25, "lon": 306}}
+{"id": 154, "city": "Zürich", "country": "CH", "population": 155000, "score": 15.4, "active": false, "tags": ["t2"], "loc": {"lat": 8.5, "lon": 308}}
+{"id": 155, "city": "Hanoi", "country": "VN", "population": 156000, "score": 15.5, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 8.75, "lon": 310}}
+{"id": 156, "city": "Perth", "country": "AU", "population": 157000, "score": 15.6, "active": true, "tags": [], "loc": {"lat": 9.0, "lon": 312}}
+{"id": 157, "city": "Turin", "country": "IT", "population": null, "score": 15.7, "active": false, "tags": ["t1"], "loc": {"lat": 9.25, "lon": 314}}
+{"id": 158, "city": "Cusco", "country": "PE", "population": 159000, "score": 15.8, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 9.5, "lon": 316}}
+{"id": 159, "city": "Dakar", "country": "SN", "population": 160000, "score": 15.9, "active": true, "tags": [], "loc": {"lat": 9.75, "lon": 318}}
+{"id": 160, "city": "Accra", "country": "GH", "population": 161000, "score": 16.0, "active": false, "tags": ["t0"], "loc": {"lat": 10.0, "lon": 320}}
+{"id": 161, "city": "Lima", "country": "PE", "population": 162000, "score": 16.1, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 10.25, "lon": 322}}
+{"id": 162, "city": "Oslo", "country": "NO", "population": 163000, "score": 16.2, "active": true, "tags": [], "loc": {"lat": 10.5, "lon": 324}}
+{"id": 163, "city": "São Paulo", "country": "BR", "population": 164000, "score": 16.3, "active": false, "tags": ["t3"], "loc": {"lat": 10.75, "lon": 326}}
+{"id": 164, "city": "Zürich", "country": "CH", "population": 165000, "score": 16.4, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 11.0, "lon": 328}}
+{"id": 165, "city": "Hanoi", "country": "VN", "population": 166000, "score": 16.5, "active": true, "tags": [], "loc": {"lat": 11.25, "lon": 330}}
+{"id": 166, "city": "Perth", "country": "AU", "population": 167000, "score": 16.6, "active": false, "tags": ["t2"], "loc": {"lat": 11.5, "lon": 332}}
+{"id": 167, "city": "Turin", "country": "IT", "population": null, "score": 16.7, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 11.75, "lon": 334}}
+{"id": 168, "city": "Cusco", "country": "PE", "population": 169000, "score": 16.8, "active": true, "tags": [], "loc": {"lat": 12.0, "lon": 336}}
+{"id": 169, "city": "Dakar", "country": "SN", "population": 170000, "score": 16.9, "active": false, "tags": ["t1"], "loc": {"lat": 12.25, "lon": 338}}
+{"id": 170, "city": "Accra", "country": "GH", "population": 171000, "score": 17.0, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 12.5, "lon": 340}}
+{"id": 171, "city": "Lima", "country": "PE", "population": 172000, "score": 17.1, "active": true, "tags": [], "loc": {"lat": 12.75, "lon": 342}}
+{"id": 172, "city": "Oslo", "country": "NO", "population": 173000, "score": 17.2, "active": false, "tags": ["t0"], "loc": {"lat": 13.0, "lon": 344}}
+{"id": 173, "city": "São Paulo", "country": "BR", "population": 174000, "score": 17.3, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 13.25, "lon": 346}}
+{"id": 174, "city": "Zürich", "country": "CH", "population": 175000, "score": 17.4, "active": true, "tags": [], "loc": {"lat": 13.5, "lon": 348}}
+{"id": 175, "city": "Hanoi", "country": "VN", "population": 176000, "score": 17.5, "active": false, "tags": ["t3"], "loc": {"lat": 13.75, "lon": 350}}
+{"id": 176, "city": "Perth", "country": "AU", "population": 177000, "score": 17.6, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 14.0, "lon": 352}}
+{"id": 177, "city": "Turin", "country": "IT", "population": null, "score": 17.7, "active": true, "tags": [], "loc": {"lat": 14.25, "lon": 354}}
+{"id": 178, "city": "Cusco", "country": "PE", "population": 179000, "score": 17.8, "active": false, "tags": ["t2"], "loc": {"lat": 14.5, "lon": 356}}
+{"id": 179, "city": "Dakar", "country": "SN", "population": 180000, "score": 17.9, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 14.75, "lon": 358}}
+{"id": 180, "city": "Accra", "country": "GH", "population": 181000, "score": 18.0, "active": true, "tags": [], "loc": {"lat": 15.0, "lon": 360}}
+{"id": 181, "city": "Lima", "country": "PE", "population": 182000, "score": 18.1, "active": false, "tags": ["t1"], "loc": {"lat": 15.25, "lon": 362}}
+{"id": 182, "city": "Oslo", "country": "NO", "population": 183000, "score": 18.2, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 15.5, "lon": 364}}
+{"id": 183, "city": "São Paulo", "country": "BR", "population": 184000, "score": 18.3, "active": true, "tags": [], "loc": {"lat": 15.75, "lon": 366}}
+{"id": 184, "city": "Zürich", "country": "CH", "population": 185000, "score": 18.4, "active": false, "tags": ["t0"], "loc": {"lat": 16.0, "lon": 368}}
+{"id": 185, "city": "Hanoi", "country": "VN", "population": 186000, "score": 18.5, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 16.25, "lon": 370}}
+{"id": 186, "city": "Perth", "country": "AU", "population": 187000, "score": 18.6, "active": true, "tags": [], "loc": {"lat": 16.5, "lon": 372}}
+{"id": 187, "city": "Turin", "country": "IT", "population": null, "score": 18.7, "active": false, "tags": ["t3"], "loc": {"lat": 16.75, "lon": 374}}
+{"id": 188, "city": "Cusco", "country": "PE", "population": 189000, "score": 18.8, "active": false, "tags": ["t0", "t0"], "loc": {"lat": 17.0, "lon": 376}}
+{"id": 189, "city": "Dakar", "country": "SN", "population": 190000, "score": 18.9, "active": true, "tags": [], "loc": {"lat": 17.25, "lon": 378}}
+{"id": 190, "city": "Accra", "country": "GH", "population": 191000, "score": 19.0, "active": false, "tags": ["t2"], "loc": {"lat": 17.5, "lon": 380}}
+{"id": 191, "city": "Lima", "country": "PE", "population": 192000, "score": 19.1, "active": false, "tags": ["t3", "t3"], "loc": {"lat": 17.75, "lon": 382}}
+{"id": 192, "city": "Oslo", "country": "NO", "population": 193000, "score": 19.2, "active": true, "tags": [], "loc": {"lat": 18.0, "lon": 384}}
+{"id": 193, "city": "São Paulo", "country": "BR", "population": 194000, "score": 19.3, "active": false, "tags": ["t1"], "loc": {"lat": 18.25, "lon": 386}}
+{"id": 194, "city": "Zürich", "country": "CH", "population": 195000, "score": 19.4, "active": false, "tags": ["t2", "t2"], "loc": {"lat": 18.5, "lon": 388}}
+{"id": 195, "city": "Hanoi", "country": "VN", "population": 196000, "score": 19.5, "active": true, "tags": [], "loc": {"lat": 18.75, "lon": 390}}
+{"id": 196, "city": "Perth", "country": "AU", "population": 197000, "score": 19.6, "active": false, "tags": ["t0"], "loc": {"lat": 19.0, "lon": 392}}
+{"id": 197, "city": "Turin", "country": "IT", "population": null, "score": 19.7, "active": false, "tags": ["t1", "t1"], "loc": {"lat": 19.25, "lon": 394}}
+{"id": 198, "city": "Cusco", "country": "PE", "population": 199000, "score": 19.8, "active": true, "tags": [], "loc": {"lat": 19.5, "lon": 396}}
+{"id": 199, "city": "Dakar", "country": "SN", "population": 200000, "score": 19.9, "active": false, "tags": ["t3"], "loc": {"lat": 19.75, "lon": 398}}

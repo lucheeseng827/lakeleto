@@ -1,0 +1,101 @@
+# orders_mart — a Lakeleto mart refreshed by dagron, then reported to doneyet's Pulse.
+#
+# Three steps, each a plain `lakeleto` command, so a failed one says which:
+#
+#   fresh    `check --max-age`: the landing data changed in the last 26 hours, or the run stops
+#            here (exit 3) instead of rebuilding the mart from yesterday's files.
+#   refresh  `create-table --version`: a new version of the mart, checked against the one before
+#            it (schema, rows dropped, nulls) and promoted to `@latest` only when it passes. A
+#            version that fails is kept for a look, `@latest` does not move, and the step exits 3.
+#            A retry would build the same version and fail the same way, hence `max_attempts: 1`.
+#   observe  `observe`: the mart's row count, size and last change, from its metadata (no scan),
+#            sent to the Pulse monitor that watches it. It runs only after a promotion, so a
+#            refused version shows in Pulse as a mart that did not move when it should have.
+#
+# The mart is named the same way in three places, on purpose:
+#
+#   - `refresh` writes `marts/orders_daily` under `/srv/lake`;
+#   - `observe` reads `/srv/lake/marts/orders_daily@latest`;
+#   - `produces:` is `file:///srv/lake/marts/orders_daily`.
+#
+# dagron records `produces:` when the task succeeds and matches a dataset by its exact URI, so a
+# workflow with `on_datasets: [file:///srv/lake/marts/orders_daily]` starts on each promotion.
+# The URI is the one Lakeleto gives a local table (`file://` and its absolute path, without the
+# `@latest` a reader asks for), so `lakeleto lineage /srv/lake/marts/orders_daily@latest
+# --lineage-from dagron:<dagron's URL>` finds these runs as the mart's producers. Lakeleto's tests
+# hold this file to that. Keep the path written out rather than a parameter: a run started with
+# another value would record another dataset, and nothing waiting on this one would start.
+#
+# Builds: `check`, `create-table` (with `--sql`), `observe` and `lineage --lineage-from` are all in
+# the release binaries from 0.7.0. A build from source needs `--features sql,observe,openlineage`.
+# See docs/CONFIG.md, "Pulse observations".
+#
+# Where `lakeleto` comes from: the commands name it bare, so with dagron's local executor it must
+# be on the worker's PATH. With the Docker executor, give each task a `docker_image:` that has it
+# (without one, the engine's `DOCKER_IMAGE` is used, by default an image with no Lakeleto), and
+# mount /srv into every task container with the engine's `DAGRON_DOCKER_MOUNTS=/srv:/srv`. The
+# Kubernetes executor takes `docker_image:` too, but mounts no host path, so its tasks cannot
+# share /srv: this recipe is not for it as written.
+#
+# Every task runs on one machine (or one shared volume): the mart is a directory under
+# /srv/lake, its versions and the records that promote them, and `@latest` is read from those.
+# Two refreshes that overlap are safe (the second checks against whichever promoted first), but
+# would only build the mart twice: `max_active_runs: 1`.
+
+name: orders-mart
+description: Refresh the orders_daily mart with Lakeleto, then report it to Pulse.
+tags: [lakeleto, mart]
+
+max_active_runs: 1
+
+deadline:
+  in: "1h"
+
+parameters:
+  # The bare doneyet server, as its own CLI reads DONEYET_API_URL (no /api/v1).
+  doneyet_url: "https://doneyet.example"
+  # The Pulse monitor that watches this mart's freshness and volume.
+  monitor: "orders-daily"
+
+task_defaults:
+  timeout_secs: 1800
+  max_attempts: 1
+
+tasks:
+  - name: fresh
+    command: [lakeleto, check, /srv/landing/orders, --max-age, 26h]
+    timeout_secs: 300
+
+  - name: refresh
+    depends_on: [fresh]
+    command:
+      - lakeleto
+      - create-table
+      - marts/orders_daily
+      - --version
+      - --write-dir
+      - /srv/lake
+      - --table
+      - orders=/srv/landing/orders
+      - --sql
+      - >-
+        SELECT CAST(ordered_at AS DATE) AS day, count(*) AS orders, sum(amount) AS revenue
+        FROM orders GROUP BY 1
+    produces: ["file:///srv/lake/marts/orders_daily"]
+
+  - name: observe
+    depends_on: [refresh]
+    command:
+      - lakeleto
+      - observe
+      - /srv/lake/marts/orders_daily@latest
+      - --monitor
+      - "{{ monitor }}"
+    timeout_secs: 120
+    env:
+      - name: DONEYET_API_URL
+        value: "{{ doneyet_url }}"
+      # A workspace owner's or admin's token, or a workspace token. A dagron secret, so it is in
+      # neither this file nor the command line.
+      - name: DONEYET_ADMIN_TOKEN
+        value_from: { secret: DONEYET_ADMIN_TOKEN }

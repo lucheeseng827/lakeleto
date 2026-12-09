@@ -635,29 +635,7 @@ fn ensure_uncompressed(bytes: &[u8]) -> Result<()> {
             .get(pos..end)
             .ok_or_else(|| malformed("truncated message metadata"))?;
         pos = end;
-        let msg = arrow_ipc::root_as_message(meta)
-            .map_err(|e| malformed(&format!("unreadable message metadata ({e})")))?;
-        let compression = match msg.header_type() {
-            arrow_ipc::MessageHeader::RecordBatch => {
-                msg.header_as_record_batch().and_then(|b| b.compression())
-            }
-            arrow_ipc::MessageHeader::DictionaryBatch => msg
-                .header_as_dictionary_batch()
-                .and_then(|d| d.data())
-                .and_then(|b| b.compression()),
-            _ => None,
-        };
-        if let Some(c) = compression {
-            let codec = c.codec().variant_name().unwrap_or("unknown");
-            return Err(EngineError::Arrow(format!(
-                "refusing a compressed Arrow IPC stream (codec {codec}): Lakeleto writes and \
-                 reads uncompressed IPC only. A compressed body declares its decompressed size, \
-                 and that declaration drives the allocation — a peer must not be able to size \
-                 this client's memory"
-            )));
-        }
-        let body_len =
-            usize::try_from(msg.bodyLength()).map_err(|_| malformed("negative body length"))?;
+        let body_len = ipc_message_body_len(meta)?;
         pos = pos
             .checked_add(body_len)
             .ok_or_else(|| malformed("body length overflows the buffer"))?;
@@ -665,6 +643,43 @@ fn ensure_uncompressed(bytes: &[u8]) -> Result<()> {
             return Err(malformed("truncated message body"));
         }
     }
+}
+
+/// The length of the body an IPC message's metadata declares, read before any of the body is,
+/// and refused if the message names a compression codec ([`ensure_uncompressed`] says why).
+///
+/// The one rule for every IPC stream this crate takes from a peer: [`ensure_uncompressed`] holds
+/// the length against the bytes it was given, and the remote engine's streamed query against
+/// the bytes it may still take, before it reads the body.
+pub(crate) fn ipc_message_body_len(meta: &[u8]) -> Result<usize> {
+    let malformed = |what: &str| {
+        EngineError::Arrow(format!(
+            "not a well-formed Arrow IPC stream: {what} (the stream is scanned for a \
+             compression codec before it is decoded)"
+        ))
+    };
+    let msg = arrow_ipc::root_as_message(meta)
+        .map_err(|e| malformed(&format!("unreadable message metadata ({e})")))?;
+    let compression = match msg.header_type() {
+        arrow_ipc::MessageHeader::RecordBatch => {
+            msg.header_as_record_batch().and_then(|b| b.compression())
+        }
+        arrow_ipc::MessageHeader::DictionaryBatch => msg
+            .header_as_dictionary_batch()
+            .and_then(|d| d.data())
+            .and_then(|b| b.compression()),
+        _ => None,
+    };
+    if let Some(c) = compression {
+        let codec = c.codec().variant_name().unwrap_or("unknown");
+        return Err(EngineError::Arrow(format!(
+            "refusing a compressed Arrow IPC stream (codec {codec}): Lakeleto writes and \
+             reads uncompressed IPC only. A compressed body declares its decompressed size, \
+             and that declaration drives the allocation — a peer must not be able to size \
+             this client's memory"
+        )));
+    }
+    usize::try_from(msg.bodyLength()).map_err(|_| malformed("negative body length"))
 }
 
 /// Arrow IPC stream bytes → [`RowBatch`].

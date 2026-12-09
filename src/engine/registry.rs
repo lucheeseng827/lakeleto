@@ -104,6 +104,25 @@ impl EngineRegistry {
         all
     }
 
+    /// This registry with each engine replaced by `wrap(engine)`, called once per engine: an
+    /// engine registered for more than one need is wrapped once, and stays one engine.
+    pub fn map(&self, wrap: impl Fn(Arc<dyn Engine>) -> Arc<dyn Engine>) -> EngineRegistry {
+        let mut wrapped: Vec<(Arc<dyn Engine>, Arc<dyn Engine>)> = Vec::new();
+        let mut once = |engine: &Arc<dyn Engine>| -> Arc<dyn Engine> {
+            if let Some((_, done)) = wrapped.iter().find(|(was, _)| Arc::ptr_eq(was, engine)) {
+                return done.clone();
+            }
+            let done = wrap(engine.clone());
+            wrapped.push((engine.clone(), done.clone()));
+            done
+        };
+        EngineRegistry {
+            read: once(&self.read),
+            sql: self.sql.as_ref().map(&mut once),
+            database: self.database.as_ref().map(&mut once),
+        }
+    }
+
     /// The engine for `need`, or why there is none in this build.
     pub fn resolve(&self, need: Need<'_>) -> Result<Arc<dyn Engine>> {
         match need {
@@ -120,7 +139,7 @@ impl EngineRegistry {
             // then, so a JSON grid failed on the first click. Falling back costs the planner, never
             // the feature. A format SQL reads through the local reader is complete over the file
             // either way: JSON and compressed text a pass at a time, Iceberg, Delta and a Parquet
-            // directory loaded whole for each such window, at the cost of memory.
+            // directory planned as the grid plans them and read a data file at a time.
             //
             // The SQL engine is asked what it reads only when it is an engine of its own: one that
             // is also the read engine, as a remote is, answers the same request either way.
@@ -312,5 +331,40 @@ mod tests {
         }
         assert_eq!(registry.engines().len(), 1);
         assert_eq!(remote.asked.load(Ordering::SeqCst), 0);
+    }
+
+    /// An engine registered for more than one need is wrapped once, so it is still one engine.
+    #[test]
+    fn map_wraps_each_engine_once() {
+        let remote = stub("remote", &[]);
+        let shared = EngineRegistry::new(remote.clone())
+            .with_sql(remote.clone())
+            .with_database(remote);
+        let calls = AtomicUsize::new(0);
+        let wrapped = shared.map(|engine| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            engine
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wrapped.engines().len(), 1);
+
+        let three = EngineRegistry::new(stub("read", &[]))
+            .with_sql(stub("sql", &[]))
+            .with_database(stub("database", &[]));
+        let renamed = three.map(|engine| {
+            let name: &'static str = match engine.name() {
+                "read" => "read'",
+                "sql" => "sql'",
+                _ => "database'",
+            };
+            stub(name, &[]) as Arc<dyn Engine>
+        });
+        let names: Vec<String> = renamed
+            .engines()
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        assert_eq!(names, ["read'", "sql'", "database'"]);
+        assert!(renamed.has_sql() && renamed.can_query());
     }
 }

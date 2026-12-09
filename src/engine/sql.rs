@@ -3,8 +3,9 @@
 //! Feature-gated (`--features sql`) because DataFusion is a heavy compile; the default
 //! build stays lean. When present it gives Lakeleto a real SQL planner over every format the local
 //! reader opens — Parquet files, CSV/TSV and Arrow IPC natively, JSON and compressed text streamed
-//! through this crate's reader a pass per query ([`streamed`]), Iceberg, Delta and Parquet
-//! directories read through the local engine into memory —
+//! through this crate's reader a pass per query ([`streamed`]), Iceberg and Delta tables and
+//! directories of Parquet files planned through the local engine and read a data file at a time
+//! (`planned`) —
 //! `lakeleto query "SELECT ..."` — while `schema`/`head`/`profile` are expressed as SQL and
 //! funnel back through the *same* [`profile_columns`](super::profile_columns) helper the
 //! local engine uses, so stats never diverge between engines.
@@ -34,7 +35,7 @@ use super::flatten::{leaves, Leaf};
 use super::{
     build_table_schema, profile_columns, profile_columns_with, truncate_batches, Capabilities,
     Engine, FilterOp, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
-    ScanSpec, SortSpec, TableProfile, TableSchema,
+    ScanSpec, SortSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -43,8 +44,12 @@ use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
 mod deep;
+mod memory;
+pub(crate) mod planned;
 mod positioned;
 mod streamed;
+
+pub use self::memory::{machine_memory, set_sql_memory, sql_memory, SqlMemory, FALLBACK_LIMIT};
 
 /// Table `t` again, with each row's place in the source as a column of its own ([`Positioned`]).
 const POSITIONED: &str = "t_positioned";
@@ -139,6 +144,15 @@ async fn guarded<T>(
     }
 }
 
+/// A query's DataFusion error as this engine's. An error a table's reader raised under the query
+/// keeps its own kind ([`planned::read_error`]); any other is the query's.
+fn query_error(e: datafusion::error::DataFusionError) -> EngineError {
+    if let Some(read) = planned::read_error(&e) {
+        return read;
+    }
+    EngineError::Query(e.to_string())
+}
+
 /// DataFusion-backed engine. Reads run on the shared static [`runtime`] via `block_on`, so callers
 /// use the same synchronous [`Engine`] API as the local engine (no `async` leaks across the seam).
 pub struct DataFusionEngine {
@@ -161,6 +175,8 @@ pub struct DataFusionEngine {
     /// it. The process's unless [`Self::with_catalogs`] says otherwise.
     #[cfg(feature = "catalog")]
     catalogs: std::sync::Arc<crate::catalog::Catalogs>,
+    /// What one query may hold and where it spills, if not the process's ([`sql_memory`]).
+    memory: Option<SqlMemory>,
 }
 
 impl DataFusionEngine {
@@ -172,7 +188,19 @@ impl DataFusionEngine {
             default_store_options: Some(crate::objstore::StoreOptions::from_env()),
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
+            memory: None,
         }
+    }
+
+    /// This engine, each query holding at most `memory` rather than the process's [`sql_memory`].
+    pub fn with_sql_memory(mut self, memory: SqlMemory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// What one query may hold and where it spills.
+    fn memory(&self) -> SqlMemory {
+        self.memory.clone().unwrap_or_else(sql_memory)
     }
 
     /// This engine, reading `catalog://` tables through `catalogs` rather than the process's.
@@ -195,6 +223,7 @@ impl DataFusionEngine {
             default_store_options: Some(options),
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
+            memory: None,
         }
     }
 
@@ -212,6 +241,7 @@ impl DataFusionEngine {
             default_store_options: None,
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
+            memory: None,
         }
     }
 
@@ -414,19 +444,45 @@ impl DataFusionEngine {
         // file's real extension so the delimiter-driven reader accepts it. An extensionless path
         // gets "" (ends_with("") is always true → no gate), which is what we want for an explicit
         // single file.
-        // DataFusion's listing tables don't cover what the local engine reads specially:
-        //   • Iceberg and Delta — no native provider (we deliberately avoid iceberg-datafusion's
-        //     old pin);
-        //   • a Hive-partitioned Parquet *directory* — `register_parquet` reads the data files but
-        //     drops the `key=value` partition columns.
-        // Read those through the local engine into an in-memory table so SQL sees the same schema
-        // and rows the grid does. Trade-off: the table is materialized in memory — fine for the
-        // explorer's tables, not a streaming path.
-        let via_local = matches!(table.source.format, Format::Iceberg | Format::Delta)
-            || (matches!(table.source.format, Format::Parquet) && table.source.path.is_dir());
-        if via_local {
-            // Flattened as the local engine reads it, if it is to be — nothing more to do here.
-            return self.register_via_local(ctx, session, table);
+        // An Iceberg table — on this machine, in a store or behind a catalog, a DuckLake's
+        // included — is planned once through the local engine, as the grid plans it, and read a
+        // data file at a time as each query asks (`planned`). Lakeleto's reader rather than
+        // `iceberg-datafusion`'s: that one reads through its own object-store clients, not as the
+        // call's identity or with a catalog's vended credentials; `--root` is checked by planning
+        // the table with this reader; and it cannot plan a DuckLake.
+        #[cfg(feature = "iceberg")]
+        if matches!(table.source.format, Format::Iceberg) {
+            let planned = self.local_reader().plan_iceberg(ctx, &table.source)?;
+            planned::register(session, table, Arc::new(planned), ctx)?;
+            return match table.source.flatten {
+                Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
+                None => Ok(()),
+            };
+        }
+        // A Delta table likewise, on this machine or in a store: planned once by replaying its log,
+        // as the grid plans it, and read a data file at a time (`planned`).
+        #[cfg(feature = "delta")]
+        if matches!(table.source.format, Format::Delta) {
+            let planned = self.local_reader().plan_delta(ctx, &table.source)?;
+            planned::register(session, table, Arc::new(planned), ctx)?;
+            return match table.source.flatten {
+                Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
+                None => Ok(()),
+            };
+        }
+        // A directory of Parquet files on this machine likewise: laid out once, as the grid lays
+        // it out — its files listed, the union of their columns read from their footers, the
+        // `key=value` directories each sits under as text columns after them — and read a data
+        // file at a time (`planned`). Not DataFusion's listing table: that one opens each file by
+        // path, not confined to `--root` as it is opened, and takes partition columns only from a
+        // directory laid out to the same depth throughout.
+        if crate::engine::local::is_parquet_dataset(&table.source) {
+            let planned = self.local_reader().plan_dataset(ctx, &table.source)?;
+            planned::register(session, table, Arc::new(planned), ctx)?;
+            return match table.source.flatten {
+                Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
+                None => Ok(()),
+            };
         }
         // Must precede the register_* call below: DataFusion resolves the store while *listing*
         // the URL, so a registry that does not yet know the bucket fails the registration itself.
@@ -533,28 +589,6 @@ impl DataFusionEngine {
         local
     }
 
-    /// Register a source that DataFusion can't list natively (Iceberg, Delta, a partitioned Parquet
-    /// dir) by reading it fully through the local engine into a [`MemTable`]. The local engine
-    /// already resolves snapshots and Hive partition columns, and applies the source's flattening,
-    /// so SQL gets the schema and rows the grid shows.
-    fn register_via_local(
-        &self,
-        ctx: &RequestContext,
-        session: &SessionContext,
-        table: &NamedSource,
-    ) -> Result<()> {
-        use datafusion::datasource::MemTable;
-        let rb = self
-            .local_reader()
-            .preview(ctx, &table.source, usize::MAX)?; // full read (no row cap)
-        let mem = MemTable::try_new(rb.schema.clone(), vec![rb.batches])
-            .map_err(|e| EngineError::Query(e.to_string()))?;
-        session
-            .register_table(table.name.as_str(), Arc::new(mem))
-            .map_err(|e| EngineError::Query(e.to_string()))?;
-        Ok(())
-    }
-
     /// Register a single source as table `t` for the schema/head/profile helpers.
     fn session_for(
         &self,
@@ -562,7 +596,7 @@ impl DataFusionEngine {
         source: &Source,
         streams: &Streams,
     ) -> Result<SessionContext> {
-        let session = streams.session();
+        let session = streams.session(&self.memory())?;
         self.register(
             ctx,
             &session,
@@ -582,7 +616,7 @@ impl DataFusionEngine {
         tables: &[NamedSource],
         streams: &Streams,
     ) -> Result<SessionContext> {
-        let session = streams.session();
+        let session = streams.session(&self.memory())?;
         for t in tables {
             self.register(ctx, &session, t, streams)?;
         }
@@ -797,7 +831,7 @@ impl DataFusionEngine {
             let (schema, plan, task) = physical(session, sql, None).await?;
             let batches = datafusion::physical_plan::collect(plan, task)
                 .await
-                .map_err(|e| EngineError::Query(e.to_string()))?;
+                .map_err(query_error)?;
             Ok(RowBatch { schema, batches })
         }))
     }
@@ -814,7 +848,7 @@ impl DataFusionEngine {
             let (schema, plan, task) = physical(session, sql, None).await?;
             let batches = datafusion::physical_plan::collect(plan.clone(), task)
                 .await
-                .map_err(|e| EngineError::Query(e.to_string()))?;
+                .map_err(query_error)?;
             Ok((RowBatch { schema, batches }, rows_into_topk(&plan)))
         }))
     }
@@ -840,6 +874,11 @@ impl Engine for DataFusionEngine {
         at: Option<&crate::snapshot::SnapshotRef>,
     ) -> Result<crate::snapshot::TableMetadata> {
         self.local_reader().metadata(ctx, source, at)
+    }
+
+    /// The files this engine reads are the local reader's: it plans every table through it.
+    fn files(&self, ctx: &RequestContext, source: &Source) -> Result<TableFiles> {
+        self.local_reader().files(ctx, source)
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -954,7 +993,7 @@ impl Engine for DataFusionEngine {
                 let (schema, plan, task) = physical(&session, sql, Some(cap)).await?;
                 let batches = datafusion::physical_plan::collect(plan, task)
                     .await
-                    .map_err(|e| EngineError::Query(e.to_string()))?;
+                    .map_err(query_error)?;
                 Ok(RowBatch { schema, batches })
             }))
         })
@@ -991,14 +1030,33 @@ impl Engine for DataFusionEngine {
     ) -> Result<RowStream> {
         ensure_read_only(sql)?;
         retrying(ctx, |streams| {
-            self.open_stream(ctx, sql, tables, cap, streams)
+            self.open_stream(ctx, sql, tables, cap, false, streams)
+        })
+    }
+
+    /// [`Engine::query_stream`] planned on one partition ([`DataFusionEngine::one_partition`]):
+    /// a file's rows front to back, and a table of several files one file after another, in the
+    /// order its plan lists them (a directory's by path, an Iceberg or Delta table's by its
+    /// metadata), so the order the grid shows them unsorted.
+    fn query_stream_in_order(
+        &self,
+        ctx: &RequestContext,
+        sql: &str,
+        tables: &[NamedSource],
+    ) -> Result<RowStream> {
+        ensure_read_only(sql)?;
+        retrying(ctx, |streams| {
+            self.open_stream(ctx, sql, tables, None, true, streams)
         })
     }
 
     /// Grid scan with the filter/sort/window/projection **pushed into DataFusion** — WHERE,
-    /// ORDER BY (DataFusion's external, spilling sort), LIMIT/OFFSET, and a `count(*)` for the
-    /// exact match total. Unlike the local engine this is *not* bounded by a working set, so
-    /// sort/filter over files larger than `scan_cap` is correct and complete.
+    /// ORDER BY with LIMIT/OFFSET, and a `count(*)` for the exact match total. A sorted window
+    /// holds only the rows up to its end (a TopK), or past [`deep::DEEP`] a sample and a band
+    /// around it, never every row. Unlike the local engine this is *not* bounded by a working set,
+    /// so sort/filter over files larger than `scan_cap` is correct and complete. (A free SQL
+    /// query's sort with no LIMIT is DataFusion's external sort, which spills past `--sql-memory`:
+    /// see `sql/memory.rs`.)
     fn scan(&self, ctx: &RequestContext, source: &Source, spec: &ScanSpec) -> Result<ScanResult> {
         retrying(ctx, |streams| self.scan_with(ctx, source, spec, streams))
     }
@@ -1045,16 +1103,20 @@ impl Engine for DataFusionEngine {
 
 impl DataFusionEngine {
     /// [`Engine::query_stream`] once: plan `sql` over `tables`, open its stream and pull the first
-    /// batch.
+    /// batch — on one partition if `in_order` ([`Engine::query_stream_in_order`]).
     fn open_stream(
         &self,
         ctx: &RequestContext,
         sql: &str,
         tables: &[NamedSource],
         cap: Option<usize>,
+        in_order: bool,
         streams: &Streams,
     ) -> Result<RowStream> {
         let session = self.session_with(ctx, tables, streams)?;
+        if in_order {
+            self.one_partition(ctx, &session)?;
+        }
         let (schema, mut stream) = runtime().block_on(guarded(ctx, async {
             let (schema, plan, task) = physical(&session, sql, cap).await?;
             let stream = datafusion::physical_plan::execute_stream(plan, task)
@@ -1217,7 +1279,7 @@ impl Running {
             (&mut self.task)
                 .await
                 .map_err(|e| EngineError::Query(e.to_string()))?
-                .map_err(|e| EngineError::Query(e.to_string()))
+                .map_err(query_error)
         }))?;
         Ok(RowBatch {
             schema: self.schema.clone(),
@@ -1266,7 +1328,8 @@ enum Numbering {
     /// By `row_number()` on one partition, as a probe's tie is read: any other table's. A streamed
     /// table is read on one thread anyway. A view, as a flattened table is, may deal its rows out
     /// among partitions above the scan, before any numbering on top of it sees them; and a table
-    /// read into memory is spread over partitions by the size of its batches, not their order.
+    /// read a data file at a time (`planned`) deals its files out among partitions in runs, so
+    /// only one partition reads them all in the table's order.
     OnOnePartition,
 }
 
@@ -1368,7 +1431,8 @@ fn next_batch(
     runtime().block_on(guarded(ctx, async {
         match stream.next().await {
             Some(Ok(b)) => Ok(Some(b)),
-            Some(Err(e)) => Err(EngineError::Query(e.to_string())),
+            // Past `retrying`, which maps a refusal of memory for the rest of the query.
+            Some(Err(e)) => Err(memory::or_out_of_memory(query_error(e))),
             None => Ok(None),
         }
     }))
@@ -2000,6 +2064,23 @@ mod tests {
         assert!(engine.stats(&ctx, &source, &filters, 0).is_err());
     }
 
+    /// A table's files are the ones the local reader reads for it: the plane's `GET /v1/files`
+    /// is answered by this engine, and a check through it gates on them.
+    #[test]
+    fn a_tables_files_are_the_local_readers() {
+        let csv = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/people.csv");
+        let source = Source::with_format(csv, Format::Csv);
+        let ctx = RequestContext::detached();
+        let files = DataFusionEngine::new().files(&ctx, &source).unwrap();
+        assert_eq!(
+            files,
+            crate::engine::local::LocalReaderEngine::default()
+                .files(&ctx, &source)
+                .unwrap()
+        );
+        assert_eq!(files.files, Some(1), "not vacuous: {files:?}");
+    }
+
     #[test]
     fn contains_filter_casts_column_to_text() {
         use super::build_where;
@@ -2190,7 +2271,7 @@ mod tests {
 
     /// A deep window numbers a file's rows as its parallel scan reads them — a CSV's, a Parquet
     /// file's — and any other table's on one partition: a streamed NDJSON file's, a view's
-    /// flattening one, and a Parquet directory's, read into memory.
+    /// flattening one, and a Parquet directory's, read a data file at a time.
     #[test]
     fn a_deep_window_numbers_a_files_rows_as_read_and_any_other_tables_on_one_partition() {
         use super::{Numbering, Streams};

@@ -662,3 +662,46 @@ fn a_snapshot_in_a_store_is_described_by_its_manifests_alone() {
         s3.requests()
     );
 }
+
+/// SQL fetches only the columns a query uses: from a store, a query of `id` fetches each data
+/// file's `id` chunks and not its `pad`, which is most of each file, and a count fetches no
+/// column at all — only what planning and the files' footers take.
+#[cfg(feature = "sql")]
+#[test]
+fn sql_fetches_only_the_columns_a_query_uses() {
+    use lakeleto::engine::sql::DataFusionEngine;
+    use lakeleto::NamedSource;
+
+    let s3 = FakeS3::start();
+    put_orders(&s3);
+    let engine = DataFusionEngine::with_store_options(s3.options());
+    let sent = |sql: &str| {
+        s3.reset();
+        let rows = engine
+            .query(
+                &RequestContext::detached(),
+                sql,
+                &[NamedSource {
+                    name: "t".to_string(),
+                    source: orders(),
+                }],
+            )
+            .unwrap();
+        let first = rows.batches[0].column(0).clone();
+        (s3.sent(), first)
+    };
+    let (every, _) = sent("SELECT max(id), max(pad) FROM t");
+    let (id, max) = sent("SELECT max(id) FROM t");
+    let (count, n) = sent("SELECT count(*) FROM t");
+    eprintln!("fetched: every column {every} bytes, id alone {id}, a count {count}");
+    let value = |a: &ArrayRef| a.as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!((value(&max), value(&n)), (89_999, 90_000));
+    assert!(
+        id * 4 < every,
+        "a query of id fetched {id} bytes, of every column {every}"
+    );
+    assert!(
+        count * 4 < id,
+        "a count fetched {count} bytes, a query of id {id}"
+    );
+}

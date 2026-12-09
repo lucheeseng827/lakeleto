@@ -33,3 +33,12 @@ cargo run --features sql --bin lakeleto -- \
 > Note: `lakeleto query` is read-only by design, so it won't write Parquet. Use DuckDB
 > (`duckdb -c "COPY (SELECT * FROM 'people.csv') TO 'people.parquet'"`) or pandas to
 > produce a Parquet fixture, then `lakeleto schema people.parquet`.
+
+## A mart refreshed by dagron
+
+[`dagron/orders_mart.yaml`](dagron/orders_mart.yaml) is a dagron workflow of three `lakeleto`
+commands: `check --max-age` on the landing data, `create-table --version` to refresh a mart, and
+`observe` to send the mart's `@latest` to a doneyet Pulse monitor. Its refresh task declares
+`produces:` with the URI Lakeleto gives the mart, so `lakeleto lineage <mart>@latest
+--lineage-from dagron:<url>` finds the workflow's runs. `observe` and `lineage` need a build with
+`--features observe,openlineage`, which the release binaries have from 0.7.0; the comments in the file say why each step is as it is.

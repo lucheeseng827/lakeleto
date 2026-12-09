@@ -5,9 +5,9 @@
 # main, so a push to main here is the build and test of that change; a pull request here is
 # checked the same way before it is backported.
 #
-#   rust               fmt; clippy and tests on the default build, on the release feature set plus
-#                      `flight`, and on the database drivers without `sql`; the Flight SQL server
-#                      under Python's ADBC driver (pinned).
+#   rust               fmt; clippy and tests on the default build, on the release feature set (which
+#                      has `flight`), and on the database drivers without `sql`; the Flight SQL
+#                      server under Python's ADBC driver (pinned).
 #   macos              clippy on the default build and the --root confinement's tests on macOS, whose
 #                      own path (src/confine.rs: O_NOFOLLOW_ANY, F_GETPATH) a Linux runner cannot run.
 #   frontend-dist-gate the committed SPA bundle (frontend/dist, embedded by rust-embed) must match
@@ -95,27 +95,27 @@ jobs:
           test "$(printf '%s\n' "$features" | wc -l)" -eq 1
           echo "features=$features" >> "$GITHUB_OUTPUT"
 
-      - name: Clippy (release feature set + flight)
+      - name: Clippy (release feature set)
         env:
           FEATURES: ${{ steps.release.outputs.features }}
-        run: cargo clippy --locked --features "$FEATURES,flight" --all-targets -- -D warnings
+        run: cargo clippy --locked --features "$FEATURES" --all-targets -- -D warnings
 
       - name: Test (default build)
         run: cargo test --locked
 
-      - name: Test (release feature set + flight)
+      - name: Test (release feature set)
         env:
           FEATURES: ${{ steps.release.outputs.features }}
-        run: cargo test --locked --features "$FEATURES,flight"
+        run: cargo test --locked --features "$FEATURES"
 
       # The Flight SQL server under Python's ADBC driver, as a notebook reaches it. The binary is
-      # built by name, with `flight`, right before it runs, so the smoke never depends on what
+      # built by name, with the release features (`flight` among them), right before it runs, so the smoke never depends on what
       # another step left in target/debug. The driver is pinned (ops/flight_adbc_requirements.txt):
       # a red run here is a change in Lakeleto, not a new driver.
-      - name: Build lakeleto with flight
+      - name: Build lakeleto (release feature set)
         env:
           FEATURES: ${{ steps.release.outputs.features }}
-        run: cargo build --locked --bin lakeleto --features "$FEATURES,flight"
+        run: cargo build --locked --bin lakeleto --features "$FEATURES"
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:

@@ -28,6 +28,84 @@ pub fn is_reference(path: &str) -> bool {
         || crate::catalog::is_catalog_uri(path)
 }
 
+/// A requested `path` as a server confined to `root` reads it: a relative path is the root's, so a
+/// client names `sales/orders.parquet` wherever the server was started. An absolute path, a
+/// reference (for [`entry`] to refuse), or any path when there is no root, is as given.
+pub fn locate(root: Option<&Path>, path: &str) -> String {
+    match root {
+        Some(root) if !is_reference(path) && Path::new(path).is_relative() => {
+            root.join(path).to_string_lossy().into_owned()
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// `path`, read under `root`, named as a client names it back: relative to the root, `.` for the
+/// root itself, so what a server shows never says where on its machine the root is. [`locate`]
+/// takes the name back. Named as written when the path is under the root as written, so a link in
+/// a folder keeps its own name; otherwise (the root reached through a link to it, or `..` in the
+/// way) from the nearest folder above it that resolves, and the rest as written, since a member of
+/// an archive is no file on disk. `None` when it can't be named under the root, which [`entry`]
+/// has already refused for any path a server was asked for.
+pub fn named(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let plain = |rel: &Path| rel.components().all(|c| matches!(c, Component::Normal(_)));
+    let rel = match path.strip_prefix(root) {
+        Ok(rel) if plain(rel) => rel.to_path_buf(),
+        _ => {
+            let mut rest = Vec::new();
+            let mut at = path;
+            loop {
+                if let Ok(real) = std::fs::canonicalize(at) {
+                    let mut rel = real.strip_prefix(root).ok()?.to_path_buf();
+                    rel.extend(rest.iter().rev());
+                    break rel;
+                }
+                rest.push(at.file_name()?.to_os_string());
+                at = at.parent()?;
+            }
+        }
+    };
+    Some(if rel.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        rel
+    })
+}
+
+/// `listing`, of a folder read under `root`, with the folder, its parent and its entries
+/// [`named`] from the root, and no parent for the root itself: what is above it can't be read.
+/// As listed when there is no root.
+pub fn named_listing(
+    mut listing: crate::source::DirListing,
+    root: Option<&Path>,
+) -> crate::source::DirListing {
+    let Some(root) = root else { return listing };
+    let asked = std::path::PathBuf::from(&listing.dir);
+    let Some(dir) = named(root, &asked) else {
+        return listing;
+    };
+    let top = dir == Path::new(".");
+    for entry in &mut listing.entries {
+        // An entry is in the folder listed, as the listing named that; one that isn't (none is
+        // today) is named on its own.
+        let name = match Path::new(&entry.path).strip_prefix(&asked) {
+            Ok(rest) if top => Some(rest.to_path_buf()),
+            Ok(rest) => Some(dir.join(rest)),
+            Err(_) => named(root, Path::new(&entry.path)),
+        };
+        if let Some(name) = name {
+            entry.path = name.display().to_string();
+        }
+    }
+    listing.parent = (!top).then(|| match dir.parent() {
+        Some(up) if !up.as_os_str().is_empty() => up.display().to_string(),
+        _ => ".".to_string(),
+    });
+    listing.dir = dir.display().to_string();
+    listing
+}
+
 /// **Pre-resolve** confinement of a requested path to `root`: refuses object-store URIs and
 /// anything anchored outside the root *before* [`Source::resolve`]/`detect` touches the
 /// filesystem — so an out-of-root path can't be used as an existence/type/readability oracle (via

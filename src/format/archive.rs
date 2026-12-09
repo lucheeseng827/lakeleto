@@ -98,12 +98,17 @@ fn split(path: &Path) -> Option<(PathBuf, String)> {
 }
 
 /// Whether a member of `format` can be read from an archive: read front to back, as a member's
-/// bytes arrive. Parquet and Arrow are read by seeking in the file, which an inflated member
+/// bytes arrive. Parquet, Arrow and Avro are read by seeking in the file, which an inflated member
 /// cannot do but from its start each time.
 pub(crate) fn readable_in_archive(format: Format) -> bool {
     !matches!(
         format,
-        Format::Parquet | Format::Arrow | Format::Iceberg | Format::Delta | Format::Database
+        Format::Parquet
+            | Format::Arrow
+            | Format::Avro
+            | Format::Iceberg
+            | Format::Delta
+            | Format::Database
     ) && crate::format::reader(format).is_some()
 }
 
@@ -526,14 +531,17 @@ mod imp {
     }
 
     /// Whether a table member's name is one plain text is also written under (`.txt`, `.dat`,
-    /// `.test`): such a member is the archive's table only when nothing else is, as a dataset
-    /// often ships its notes as `.txt` beside its data.
+    /// `.test`), or a YAML file's: such a member is the archive's table only when nothing else
+    /// is, as a dataset often ships its notes as `.txt` and its settings as YAML beside its data.
     fn weak(name: &str) -> bool {
         let ext = Path::new(name)
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
-        matches!(ext.as_deref(), Some("txt" | "dat" | "test"))
+        matches!(
+            ext.as_deref(),
+            Some("txt" | "dat" | "test" | "yaml" | "yml")
+        )
     }
 
     /// The archive's one table — counting `.txt`, `.dat` and `.test` only when it holds no other —
@@ -1104,6 +1112,47 @@ mod imp {
             let err = locate(&docs).unwrap_err().to_string();
             assert!(err.contains("holds no table"), "{err}");
             assert!(err.contains("paper.docx"), "{err}");
+        }
+
+        /// YAML beside the data is its settings, not a second table: listed and opened as the
+        /// archive's table only when nothing else is one. Beside notes it counts as they do, so
+        /// the archive names both.
+        #[cfg(feature = "yaml")]
+        #[test]
+        fn yaml_is_the_table_only_where_nothing_else_is() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data.zip");
+            write_zip(
+                &data,
+                &[
+                    ("datapackage.yaml", b"name: rice"),
+                    ("config.yml", b"seed: 1"),
+                    ("rice.csv", b"a,b\n1,2\n"),
+                ],
+                false,
+            );
+            assert_eq!(locate(&data).unwrap().unwrap().1, "rice.csv");
+            let listed = super::super::listing(&data).unwrap().unwrap();
+            let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["rice.csv"]);
+
+            let rows = dir.path().join("rows.zip");
+            write_zip(&rows, &[("rows.yaml", b"- a: 1\n")], false);
+            assert_eq!(locate(&rows).unwrap().unwrap().1, "rows.yaml");
+            let listed = super::super::listing(&rows).unwrap().unwrap();
+            assert_eq!(listed.entries[0].name, "rows.yaml");
+
+            // Beside notes, it counts as much as they do: the archive names both to open by path.
+            let noted = dir.path().join("noted.zip");
+            write_zip(
+                &noted,
+                &[("rows.yaml", b"- a: 1\n"), ("README.txt", b"notes\n")],
+                false,
+            );
+            let err = locate(&noted).unwrap_err().to_string();
+            assert!(err.contains("holds 2 tables"), "{err}");
+            assert!(err.contains("noted.zip/rows.yaml"), "{err}");
+            assert!(err.contains("noted.zip/README.txt"), "{err}");
         }
 
         /// A ZIP inside a ZIP is opened, by its path or as the outer archive's one archive.

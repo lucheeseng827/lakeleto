@@ -12,6 +12,10 @@ Install it with Cargo, fetch a prebuilt binary, or run the container for the
 > exposing the server beyond your machine: bind behind a TLS-terminating reverse proxy,
 > set `--token` (a shared bearer secret — not per-user RBAC), and set `--root <dir>` to
 > confine file access. A non-loopback bind with no token warns loudly and stays open.
+> With no token, the server answers only requests addressed to an IP address or `localhost`,
+> so a web page cannot reach it through a DNS name pointed at it (DNS rebinding); reaching it
+> by any other name takes `--allowed-host <name>` (see
+> [CONFIG.md](./CONFIG.md#which-names-a-server-with-no-token-answers)).
 
 ## Install from source
 
@@ -62,8 +66,8 @@ tar xzf lakeleto.tar.gz
 
 The published image, `mancube/lakeleto`, ships the release binary on a distroless static base
 ([`Dockerfile.release`](../Dockerfile.release)), so it has the release feature set:
-`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`.
-Older tags have fewer: `v0.5.0` and `v0.5.1` lack `contracts`, `zip`, `excel` and `xml`, and `v0.3.0` has `serve,sql,iceberg,object-store,sqlite,postgres,mysql,delta`.
+`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml,openlineage,observe,flight`.
+Older tags have fewer: `v0.6.0` lacks `openlineage`, `observe` and `flight`, `v0.5.0` and `v0.5.1` lack `contracts`, `zip`, `excel` and `xml`, and `v0.3.0` has `serve,sql,iceberg,object-store,sqlite,postgres,mysql,delta`.
 The [`Dockerfile`](../Dockerfile) builds an x86_64 image from source instead, with
 `serve,sql,iceberg,object-store,catalog,mcp,compression`. `serve` binds loopback *inside*
 the container, so pass `--addr 0.0.0.0:8080` to make it reachable and publish the port to
@@ -89,6 +93,10 @@ docker run --rm \
   is reachable by anything but you.
 - **Bearer token:** add `-e LAKELETO_TOKEN=…` (or `serve --token …`) for a shared secret on
   `/v1/*`. Prefer the `Authorization` header; `?token=` is honoured only on a loopback bind.
+- **Reached by a service name:** with no token, a request addressed to `http://lakeleto:8080`
+  from another container is refused with a `403` until the name is listed:
+  `-e LAKELETO_ALLOWED_HOSTS=lakeleto` (or `serve --allowed-host lakeleto`). Through
+  `http://127.0.0.1:8080` on the host, as above, nothing is needed.
 - **Object-store creds:** pass them as env
   (`-e AWS_ACCESS_KEY_ID=… -e AWS_SECRET_ACCESS_KEY=… -e AWS_REGION=…`) — see
   [OPERATIONS.md](./OPERATIONS.md#object-store-credentials-byo).

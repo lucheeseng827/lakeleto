@@ -252,6 +252,46 @@ fn a_read_past_max_decompressed_stops_with_an_error_naming_it() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("not a size"));
 }
 
+/// YAML is held to `--max-decompressed` by the text it reads to, though the file is not
+/// compressed: past it the read stops with an error that names the limit, and under a bigger one
+/// it reads.
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_text_past_max_decompressed_stops_with_an_error_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.yaml");
+    let body: String = (0..5_000)
+        .map(|i| format!("- id: {i}\n  name: row number {i}\n"))
+        .collect();
+    std::fs::write(&path, body).unwrap();
+    let file = path.to_str().unwrap();
+
+    let run = lakeleto(&["--max-decompressed", "64K", "head", file, "-n", "20000"]);
+    assert!(!run.status.success());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        err.contains("too large") && err.contains("--max-decompressed"),
+        "{err}"
+    );
+
+    let all = lakeleto(&[
+        "--max-decompressed",
+        "1M",
+        "head",
+        file,
+        "-n",
+        "20000",
+        "-o",
+        "csv",
+    ]);
+    assert!(
+        all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&all.stdout).lines().count(), 5_001);
+}
+
 /// A query reads a compressed file under the grid's limit: one that decompresses more than
 /// `--max-decompressed` stops with the same error, naming it, CSV and TSV as well as JSON.
 #[cfg(feature = "sql")]

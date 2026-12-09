@@ -1,0 +1,46 @@
+{
+  "dataset": {
+    "namespace": "s3://lake",
+    "name": "orders"
+  },
+  "from": "dagron",
+  "known": true,
+  "producers": [
+    {
+      "name": "nightly_orders",
+      "namespace": null,
+      "task": "write_orders",
+      "state": null,
+      "at": "2026-12-02T01:00:00Z",
+      "run_id": "run-3"
+    },
+    {
+      "name": "backfill",
+      "namespace": null,
+      "task": "copy_orders",
+      "state": null,
+      "at": "2026-11-20T08:00:00Z",
+      "run_id": "run-1"
+    }
+  ],
+  "consumers": [
+    {
+      "name": "revenue_rollup",
+      "namespace": null,
+      "task": null,
+      "state": null,
+      "at": null,
+      "run_id": null
+    },
+    {
+      "name": "orders_quality",
+      "namespace": null,
+      "task": null,
+      "state": null,
+      "at": null,
+      "run_id": null
+    }
+  ],
+  "consumers_are": "subscribers",
+  "notes": []
+}

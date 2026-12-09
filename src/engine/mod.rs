@@ -6,7 +6,7 @@
 //! | backend | feature | reads | SQL | role |
 //! |---------|---------|-------|-----|------|
 //! | [`local::LocalReaderEngine`] | *(default)* | Parquet, CSV | no | the pure-Rust MVP engine |
-//! | `sql::DataFusionEngine` | `sql` | Parquet, CSV/TSV natively; JSON, Iceberg, Delta through the local reader | yes | the SQL power engine |
+//! | `sql::DataFusionEngine` | `sql` | Parquet files, CSV/TSV natively; JSON, Iceberg, Delta, Parquet directories through the local reader | yes | the SQL power engine |
 //! | `remote::RemoteEngine` | `remote` | the server's, from `GET /v1/engines` | the server's | the **Lakeleto Cloud** seam |
 //!
 //! Which of a process's engines answers a request is [`registry::EngineRegistry`]'s decision,
@@ -169,8 +169,11 @@ fn is_counted(known: &bool) -> bool {
 }
 
 /// What an engine sees of a table's files without reading a row: how many data files it reads,
-/// their bytes, and when the table last changed. `None` for what it cannot tell.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// their bytes, and when the table last changed. `None` for what it cannot tell. The answer of
+/// `GET /v1/files`, so a check through a server gates on them as one run here does; a field a
+/// server leaves out is one it cannot tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TableFiles {
     pub files: Option<u64>,
     /// The files' bytes, when every one's size is known.
@@ -240,7 +243,7 @@ pub struct Capabilities {
 /// what DataFusion cannot through the local reader, but they answer different questions.
 pub fn readable_formats() -> Vec<String> {
     let mut formats = vec![Format::Parquet];
-    formats.extend(crate::format::formats());
+    formats.extend(crate::format::built_formats());
     if cfg!(feature = "iceberg") {
         formats.push(Format::Iceberg);
     }
@@ -268,10 +271,11 @@ pub fn readable_formats() -> Vec<String> {
 /// can be refused.
 pub fn sql_registers(format: Format) -> bool {
     match format {
-        // A native DataFusion listing table.
+        // A file as a native DataFusion listing table; a directory laid out by the local reader
+        // and read a file at a time (`sql::planned`).
         Format::Parquet => true,
-        // Read through the local reader into a `MemTable` (`register_via_local`), so only when
-        // that reader was compiled with the format.
+        // Planned through the local reader and read a file at a time (`sql::planned`), so only
+        // when that reader was compiled with the format.
         Format::Iceberg => cfg!(feature = "iceberg"),
         Format::Delta => cfg!(feature = "delta"),
         // Not files: the `database` engine owns the first, and the second is never readable.
@@ -475,10 +479,11 @@ pub trait Engine: Send + Sync {
     /// **Default: materialize, then hand back the batches.** Correct for every backend, and buys
     /// nothing: the whole result is in memory before the first `next()` returns. That is the right
     /// default precisely because it is honest — an engine that cannot produce incrementally
-    /// (`database` fetches eagerly through `sqlx`; `remote` receives one complete IPC body) says so
-    /// by not overriding, rather than by pretending through a seam that hides the difference.
+    /// (`database` fetches eagerly through `sqlx`) says so by not overriding, rather than by
+    /// pretending through a seam that hides the difference.
     ///
-    /// Only the SQL engine overrides it today, and only for `query`. `preview` and `scan` are
+    /// The SQL engine overrides it, and so does `remote`, which reads its server's answer a
+    /// message at a time; only for `query`. `preview` and `scan` are
     /// bounded by construction — a screenful and a window — so streaming them would add a shape
     /// without removing a limit.
     /// `cap` is `None` for "everything the query asks for" — what [`Engine::query`] means, and what
@@ -495,6 +500,24 @@ pub trait Engine: Send + Sync {
             None => self.query(ctx, sql, tables)?,
         };
         Ok(RowStream::from_batch(rb))
+    }
+
+    /// [`Engine::query_stream`] of everything the query asks for, with each table read front to
+    /// back, one file after another in the order the grid shows them unsorted, rather than in
+    /// parts side by side: so a `SELECT *` with no `ORDER BY` returns the rows in the table's own
+    /// order, the same on every run. For a contract check, whose report names the row a rule first
+    /// broke at. Its parts are no longer read at once: as fast on local files, as measured for a
+    /// contract check, but perhaps not on many files in an object store.
+    ///
+    /// **Default: [`Engine::query_stream`], which promises no order.** An engine whose rows come
+    /// from elsewhere (a `remote` server's query) cannot say how they were read.
+    fn query_stream_in_order(
+        &self,
+        ctx: &RequestContext,
+        sql: &str,
+        tables: &[NamedSource],
+    ) -> Result<RowStream> {
+        self.query_stream(ctx, sql, tables, None)
     }
 
     /// Whether [`Engine::query_stream`] produces its batches as it reads, a batch at a time,

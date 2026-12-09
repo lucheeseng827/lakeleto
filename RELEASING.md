@@ -38,15 +38,14 @@ publish in order.
    - **publishes** the GitHub release with every artifact + an aggregated
      `SHA256SUMS`;
    - **publishes** the single OSS crate `lakeleto` to crates.io, idempotently
-     (see the crate-name caveat above; `ee/lakeleto-cloud` is a separate ELv2
-     workspace and is **never** published);
+     (see the crate-name caveat above);
    - **bumps** `Formula/lakeleto.rb` and commits it to `main` (this repo is its
      own tap);
    - **pushes** a multi-arch (`linux/amd64`+`linux/arm64`) distroless image to
      `docker.io/mancube/lakeleto:{vX.Y.Z,latest}`, cosign-signed + SLSA-attested.
 
 The binaries, the image and the installers are built with the workflow's
-`FEATURES` (`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`;
+`FEATURES` (`serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml,openlineage,observe,flight`;
 the installers add `desktop`). Confirm that the README and the guide advertise
 what it builds before tagging.
 

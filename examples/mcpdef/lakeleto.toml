@@ -1,0 +1,63 @@
+# MCPdef in front of `lakeleto serve`'s POST /v1/mcp: the agents talk to MCPdef,
+# and MCPdef to Lakeleto, with the token Lakeleto was started with. The agents
+# never hold it.
+#
+#   LAKELETO_TOKEN=... lakeleto serve --root /data --token "$LAKELETO_TOKEN"
+#   LAKELETO_TOKEN=... mcpdef run --http --config lakeleto.toml
+#
+# Written against MCPdef's configuration reference (docs/CONFIG.md in MCPdef),
+# but not yet run through `mcpdef validate` or against a live MCPdef: check it
+# with `mcpdef validate --config lakeleto.toml` before relying on it.
+
+[gateway]
+listen = "127.0.0.1:7878"
+
+[[server]]
+id        = "lakeleto"
+transport = "streamable-http"
+url       = "http://127.0.0.1:8080/v1/mcp"
+# Lakeleto speaks 2025-03-26 to 2025-11-25 over HTTP.
+spec      = "2025-11-25"
+# Lakeleto's session only scopes a client's calls: a cancellation reaches the
+# calls of its own session, and an `id` still running in a session is refused.
+# It keeps no other state per session, so a session each costs it nothing, and
+# callers that shared one could cancel, or collide with, each other's calls.
+isolation = "per-caller"
+# Lakeleto runs 8 tool calls at once and answers a ninth `busy`. Holding the
+# ninth here makes it wait instead.
+max_inflight = 8
+# Every Lakeleto tool reads; none writes. `catalog_ls` is left off: a server
+# started with --root offers none, and one started without it browses every
+# configured catalog with the server's own credentials.
+tools = ["list", "describe", "preview", "profile", "query"]
+
+[server.auth]
+kind  = "bearer"
+token = { env = "LAKELETO_TOKEN" }
+
+# Start Lakeleto with --root: it is what keeps every read inside one directory,
+# a `query`'s `tables` included, and refuses every object-store, database and
+# catalog reference. These rules say the same of each tool's `path`, so a
+# refusal is in MCPdef's audit log under its name. They don't reach the paths a
+# `query` names in `tables`, so they don't stand in for --root: a Lakeleto
+# started without it still reads, through `tables`, any file the server can.
+[[policy]]
+name    = "lakeleto-no-references"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["list", "describe", "preview", "profile", "query"]
+args    = [{ path = "path", contains = "://" }]
+
+[[policy]]
+name    = "lakeleto-no-absolute-paths"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["list", "describe", "preview", "profile", "query"]
+args    = [{ path = "path", glob = "/*" }]
+
+[[policy]]
+name    = "lakeleto-no-parent-paths"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["list", "describe", "preview", "profile", "query"]
+args    = [{ path = "path", contains = ".." }]

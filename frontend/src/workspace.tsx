@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode, type SyntheticEvent } from "react";
 import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
 import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
-import { displayPath, isDatabaseUri } from "./api";
+import { displayPath } from "./api";
 import { answerNote, ResultPane } from "./chart";
 import { asChart, type ChartSpec, type ResultMode } from "./chartmath";
 
@@ -26,8 +26,9 @@ export function usedVars(text: string): string[] {
   return [...out];
 }
 
-/** A tab's view of its source. `Diff` is offered only by a server that answers `GET /v1/diff`. */
-export type SubView = "Grid" | "Schema" | "Profile" | "Diff" | "SQL";
+/** A tab's view of its source. `Diff` is offered only by a server that answers `GET /v1/diff`, and
+ *  `Lineage` only by one that has a lineage server to ask (`GET /v1/lineage`). */
+export type SubView = "Grid" | "Schema" | "Profile" | "Diff" | "Lineage" | "SQL";
 
 export interface OpenTab {
   id: string;
@@ -138,9 +139,9 @@ export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
     ...ws,
     tabs: persistable.map((t) => ({
       id: t.id, kind: "connection", ref_id: t.connId || "",
-      // A diff is not kept, so a tab saved on it reopens on its grid — also on a server, or in an
-      // older app, that has no Diff view.
-      view: { v: 1, path: t.path, sub: t.sub === "Diff" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath,
+      // A diff or a lineage is not kept, so a tab saved on one reopens on its grid — also on a
+      // server, or in an older app, that has no such view.
+      view: { v: 1, path: t.path, sub: t.sub === "Diff" || t.sub === "Lineage" ? "Grid" : t.sub, sort: t.sort, filters: t.filters, sql: t.sql, title: t.title, flatten: t.flatten || undefined, jsonPath: t.jsonPath,
         resultMode: t.resultMode, chart: t.chart } satisfies TabView,
     })),
   };
@@ -167,8 +168,10 @@ export function docToTabs(ws: Workspace): OpenTab[] {
 // ======================================================================
 // Workspace bar — title, switcher, and workspace-level actions
 // ======================================================================
-export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy, editing, onRenameDone, onDeleteDone }: {
+export function WorkspaceBar({ conn, engineName, sqlAvailable, onConnect, workspaces, wsId, onSelect, onNew, onRename, onDelete, onExport, onImport, busy, editing, onRenameDone, onDeleteDone }: {
   conn: Conn; engineName: string; sqlAvailable: boolean;
+  /** Opens the connect dialog. */
+  onConnect?: () => void;
   workspaces: WsMeta[]; wsId: string | null;
   onSelect: (id: string) => void; onNew: () => void; onRename: () => void; onDelete: () => void;
   onExport: () => void; onImport: (file: File) => void; busy?: boolean;
@@ -211,9 +214,10 @@ export function WorkspaceBar({ conn, engineName, sqlAvailable, workspaces, wsId,
       <ThemeToggle />
       <Chip>{engineName}{sqlAvailable ? " · SQL" : ""}</Chip>
       <Chip tone={conn.mode === "live" ? "indigo" : "neutral"}
-        title={conn.mode === "live" ? "connected to a running lakeleto serve" : "no server reached — in-memory sample tables + a localStorage workspace store"}>
+        title={conn.mode === "live" ? `connected to ${conn.base || location.origin}` : "no server reached — in-memory sample tables + a localStorage workspace store"}>
         {conn.mode === "live" ? "● live" : "○ sample data"}
       </Chip>
+      {onConnect && <Button size="sm" onClick={onConnect} title="connect to another Lakeleto server, or this one with another token">Connect…</Button>}
     </header>
   );
 }
@@ -464,7 +468,7 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, ee, dbConnectionLimit, onOpenInDagpane }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, onOpenInDagpane }: {
   ws: Workspace | null;
   listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
@@ -479,9 +483,6 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   /** Open the schema drift across a directory's Parquet files. Absent when the server answers no
    *  `GET /v1/drift` (before protocol 1.8, or offline). */
   onOpenDrift?: (d: string) => void;
-  ee?: boolean;   // Lakeleto Cloud edition — lifts the open-source DB-connection cap
-  /** Simultaneous DB connections the server allows; `null` = unlimited, `undefined` = not reported. */
-  dbConnectionLimit?: number | null;
 }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({}); // saved-query FOLDER collapse (keyed by folder name)
   const aside: CSSProperties = { flex: "0 0 260px", borderRight: "var(--border-hairline)", overflow: "auto", padding: "var(--space-5)", background: "var(--panel)", display: "flex", flexDirection: "column" };
@@ -529,43 +530,14 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   // Add/edit-connection form (a file path or a database URI) shown inline in the Connections section.
   const [addingConn, setAddingConn] = useState(false);
   const [editingConn, setEditingConn] = useState<WsConnection | null>(null);
-  const [capMsg, setCapMsg] = useState<string | null>(null);
   type ConnForm = { label: string; path: string; format?: string | null; description?: string | null };
-  // The cap comes from the server (`/v1/engines` -> limits.max_db_connections; null = unlimited),
-  // so an edition's terms are one server constant rather than a literal compiled into this bundle.
-  // The fallback is the value this UI used before the server reported it, for an older server.
-  const dbLimit = dbConnectionLimit ?? (ee ? null : 2);
-  // Classified by scheme as well as by the form's format field: a `postgres://` URI saved with
-  // the format left blank is still a database connection, and a cap that misses it is theater.
-  const isDbConn = (path: string, format?: string | null) => format === "database" || isDatabaseUri(path);
-  /** The cap check for ANY database-connection change; `excludeId` keeps an edit of an existing
-   *  connection from counting against itself. Returns true when the change must be refused. */
-  const overDbCap = (path: string, format: string | null | undefined, excludeId: string | null) => {
-    if (dbLimit == null || !isDbConn(path, format)) return false;
-    const have = (ws?.connections || []).filter((x) => x.id !== excludeId && isDbConn(x.path, x.format)).length;
-    return have >= dbLimit;
-  };
-  const capMessage = `Open-source Lakeleto connects up to ${dbLimit} databases at once. Lakeleto Cloud unlocks unlimited connections + more databases.`;
   const addConn = (c: ConnForm) => {
-    if (overDbCap(c.path, c.format, null)) {
-      setCapMsg(capMessage);
-      return;
-    }
-    setCapMsg(null);
     const conn: WsConnection = { id: "conn-" + newTabId(), label: c.label, path: c.path, format: c.format ?? null, description: c.description ?? null };
     mutate((w) => ({ ...w, connections: [...w.connections, conn] }));
     setAddingConn(false);
     onOpenConnection(conn);
   };
   const updateConn = (id: string, c: ConnForm) => {
-    // An edit can turn a file connection into a database one, so the cap applies here too — with
-    // the edited record excluded from the count, or editing the Nth connection at the cap would
-    // refuse itself.
-    if (overDbCap(c.path, c.format, id)) {
-      setCapMsg(capMessage);
-      return;
-    }
-    setCapMsg(null);
     mutate((w) => ({ ...w, connections: w.connections.map((x) => (x.id === id ? { ...x, label: c.label, path: c.path, format: c.format ?? null, description: c.description ?? null } : x)) }));
     setEditingConn(null);
   };
@@ -626,12 +598,7 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
           {(addingConn || editingConn) && (
             <AddConnectionForm initial={editingConn}
               onSubmit={editingConn ? (c) => updateConn(editingConn.id, c) : addConn}
-              onCancel={() => { setAddingConn(false); setEditingConn(null); setCapMsg(null); }} />
-          )}
-          {capMsg && (
-            <div style={{ border: "var(--border-hairline)", borderColor: "var(--warn-fg)", background: "var(--warn-bg)", color: "var(--warn-fg)", borderRadius: "var(--radius-sm)", padding: "6px 8px", marginBottom: 6, fontSize: "var(--text-12)" }}>
-              {capMsg} <span role="button" tabIndex={0} onClick={() => setCapMsg(null)} style={{ cursor: "pointer", textDecoration: "underline" }}>dismiss</span>
-            </div>
+              onCancel={() => { setAddingConn(false); setEditingConn(null); }} />
           )}
           {connections.length === 0 && !addingConn && <div style={hint}>Add a source with ＋, or save one with ⭑ in a tab.</div>}
           {[...connections].sort(byPinned).map((c) => (

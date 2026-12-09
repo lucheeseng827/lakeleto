@@ -507,6 +507,39 @@ fn list_shows_the_roots_tables_without_empty_fields() {
     assert!(archive.get("size").is_none() && archive.get("format").is_none());
 }
 
+/// Under a root, `list` names the folder, its parent and each entry from the root, as an agent
+/// names a path back, whether the folder was asked for relative or absolute; the root's own
+/// listing has no parent, and nothing listed says where the root is.
+#[test]
+fn list_names_paths_from_the_root() {
+    let f = fixture();
+    std::fs::create_dir(f.root.join("archive")).unwrap();
+    std::fs::write(f.root.join("archive/old.csv"), "a\n1\n").unwrap();
+    let shown = f.root.display().to_string();
+    let call = |args| one_call(tools(Some(&f.root), limits()), "list", args);
+    let paths = |out: &Value| -> Vec<String> {
+        out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (is_error, top) = call(json!({}));
+    assert!(!is_error, "{top}");
+    assert_eq!(top["dir"], json!("."));
+    assert!(top.get("parent").is_none(), "{top}");
+    assert_eq!(paths(&top), ["archive", "people.csv", "people.parquet"]);
+    for asked in ["archive".to_string(), format!("{shown}/archive")] {
+        let (is_error, sub) = call(json!({ "path": asked }));
+        assert!(!is_error, "{sub}");
+        assert_eq!(sub["dir"], json!("archive"), "{asked}");
+        assert_eq!(sub["parent"], json!("."), "{asked}");
+        assert_eq!(paths(&sub), ["archive/old.csv"], "{asked}");
+        assert!(!sub.to_string().contains(&shown), "{asked}: {sub}");
+    }
+}
+
 #[test]
 fn refusals_say_what_kind_they_are() {
     let f = fixture();

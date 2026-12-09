@@ -25,11 +25,13 @@
 //! measured. No value from the table, and no error message, leaves the machine.
 
 use std::path::Path;
-use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::endpoint::{client, rfc3339_ms};
 use crate::error::{EngineError, Result};
+
+pub mod read;
 
 /// The events' schema: OpenLineage 2-0-2.
 pub const EVENT_SCHEMA: &str = "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent";
@@ -62,60 +64,14 @@ fn producer() -> String {
     )
 }
 
-/// An endpoint events may be sent to: `https` anywhere, plain `http` only to this machine (a
-/// loopback address or `localhost`), and no credentials in it, as Covenant sends its own. The key
-/// and the events would otherwise cross the network in the clear, and a URL is argv.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Destination {
-    url: String,
-    /// Plain http to this machine: no proxy is ever in the way.
-    loopback: bool,
-}
+/// An endpoint events may be sent to: [`Endpoint`](crate::endpoint::Endpoint)'s rule (`https`
+/// anywhere, plain `http` only to this machine, no credentials in it), the key in [`API_KEY_ENV`].
+pub type Destination = crate::endpoint::Endpoint;
 
 impl Destination {
     /// `url`, held to the rule; `Err` says why not, without repeating the URL.
     pub fn parse(url: &str) -> std::result::Result<Destination, String> {
-        let Some((scheme, rest)) = url.split_once("://") else {
-            return Err("not an http(s) URL".to_string());
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.contains('@') {
-            return Err(format!(
-                "credentials do not go in a URL, which is argv: set {API_KEY_ENV}"
-            ));
-        }
-        let host = match authority.strip_prefix('[') {
-            Some(v6) => v6.split(']').next().unwrap_or_default(),
-            None => authority.split(':').next().unwrap_or_default(),
-        };
-        if host.is_empty() {
-            return Err("it names no host".to_string());
-        }
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        match scheme.to_ascii_lowercase().as_str() {
-            "https" => {}
-            "http" if loopback => {}
-            "http" => {
-                return Err(
-                    "plain http only to this machine (localhost, 127.0.0.1, ::1): use https"
-                        .to_string(),
-                )
-            }
-            _ => return Err("not an http(s) URL".to_string()),
-        }
-        Ok(Destination {
-            url: url.to_string(),
-            loopback,
-        })
-    }
-
-    /// The endpoint as messages name it: without its query or fragment, where a token put in the
-    /// URL would be, so a log never keeps one.
-    pub fn shown(&self) -> &str {
-        self.url.split(['?', '#']).next().unwrap_or_default()
+        Self::parse_with(url, API_KEY_ENV)
     }
 }
 
@@ -346,14 +302,46 @@ fn percent_decoded(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The table `reference` reads, without the version it asks for: a mart's `<mart>@latest` is the
+/// mart, and `<table>@<snapshot>` the table. A lineage server knows a table by one name, whichever
+/// version of it a run read, as `diff` already names a snapshot's table.
+///
+/// A path here that is there by its whole name is that path (ADR-0002), and a database URI is never
+/// split: its `@` is a password's end. `remote`: a path is the server's, so not looked for here.
+pub fn named_table(reference: &str, remote: bool) -> &str {
+    if crate::source::is_database_uri(reference) {
+        return reference;
+    }
+    let here = !remote
+        && !crate::source::is_object_uri(reference)
+        && !crate::catalog::is_catalog_uri(reference);
+    if here && Path::new(reference).exists() {
+        return reference;
+    }
+    // Marts are paths: an object or a catalog table named `…@latest` is no mart's (the read refuses
+    // it as one, `mart::resolve_path`), so its name is kept whole, never another object's.
+    if let Some(mart) = reference
+        .strip_suffix(crate::mart::LATEST)
+        .filter(|mart| !mart.is_empty() && !mart.ends_with(['/', '\\']))
+        .filter(|_| {
+            !crate::source::is_object_uri(reference) && !crate::catalog::is_catalog_uri(reference)
+        })
+    {
+        return mart;
+    }
+    crate::snapshot::split(reference).map_or(reference, |(table, _)| table)
+}
+
 /// What `reference` (a path, an object, a catalog or database reference) names, as OpenLineage
 /// names it; `Err` says why it cannot be named. `remote`: the reference is a server's to resolve,
-/// so a relative path is not this machine's to make whole.
+/// so a relative path is not this machine's to make whole. A version asked for is no part of the
+/// name ([`named_table`]).
 pub fn dataset(
     #[cfg_attr(not(feature = "catalog"), allow(unused_variables))] ctx: &crate::RequestContext,
     reference: &str,
     remote: bool,
 ) -> std::result::Result<Dataset, String> {
+    let reference = named_table(reference, remote);
     if crate::catalog::is_catalog_uri(reference) {
         if remote {
             return Err(format!(
@@ -776,43 +764,6 @@ fn run_id(started_ms: i64) -> String {
     )
 }
 
-/// `ms` since the epoch as RFC 3339 in UTC, to the millisecond: `2026-11-27T01:02:03.004Z`.
-fn rfc3339_ms(ms: i64) -> String {
-    let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
-    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Days to a civil date (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z",
-        sod / 3600,
-        sod % 3600 / 60,
-        sod % 60
-    )
-}
-
-/// The client a run's events are posted to `to` with. No redirect is followed: it could take the
-/// events where the URL rule would not. A proxy the environment names applies to the network,
-/// never to this machine.
-fn client(to: &Destination) -> std::result::Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("lakeleto/", env!("CARGO_PKG_VERSION")));
-    if to.loopback {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|e| e.to_string())
-}
-
 /// POST one event to `to`, with the key from [`API_KEY_ENV`] when it is set.
 fn post(
     client: &reqwest::blocking::Client,
@@ -841,6 +792,51 @@ fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_asked_for_is_no_part_of_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mart = dir.path().join("sales");
+        let mart = mart.to_str().unwrap();
+        assert_eq!(named_table(&format!("{mart}@latest"), false), mart);
+        assert_eq!(named_table(&format!("{mart}@42"), false), mart);
+        assert_eq!(
+            named_table(&format!("{mart}@2026-12-01T00:00:00Z"), false),
+            mart
+        );
+        assert_eq!(named_table("s3://lake/orders@7", false), "s3://lake/orders");
+        assert_eq!(named_table("/srv/sales@latest", true), "/srv/sales");
+        // Marts are paths: an object's `@latest` is its key's, as the read takes it.
+        for remote in [false, true] {
+            assert_eq!(
+                named_table("s3://lake/orders@latest", remote),
+                "s3://lake/orders@latest"
+            );
+        }
+        // Not a version: kept whole.
+        assert_eq!(
+            named_table(&format!("{mart}@v2"), false),
+            format!("{mart}@v2")
+        );
+        // A file there by its whole name is that file.
+        let whole = dir.path().join("orders@3");
+        std::fs::write(&whole, "id\n1\n").unwrap();
+        let whole = whole.to_str().unwrap();
+        assert_eq!(named_table(whole, false), whole);
+        // A database URI's `@` ends a password.
+        let db = "postgres://ana:9@db.example/shop?table=public.orders";
+        assert_eq!(named_table(db, false), db);
+        assert_eq!(named_table("@latest", false), "@latest");
+        assert_eq!(
+            dataset(
+                &crate::RequestContext::detached(),
+                &format!("{mart}@latest"),
+                false
+            )
+            .unwrap(),
+            local(Path::new(mart)).unwrap()
+        );
+    }
 
     /// A local file is named as Covenant names it, so a check by either joins the other's runs.
     #[cfg(feature = "contracts")]

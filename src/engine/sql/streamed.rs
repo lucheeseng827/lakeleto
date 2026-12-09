@@ -27,6 +27,7 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
+use super::memory::{or_out_of_memory, SqlMemory};
 use crate::context::RequestContext;
 use crate::engine::local::LocalReaderEngine;
 use crate::engine::NamedSource;
@@ -62,13 +63,16 @@ struct Attempt {
 }
 
 impl Streams {
-    /// A session whose planning failures these streams hear of ([`planning_failed`]).
-    pub(super) fn session(&self) -> SessionContext {
-        SessionContext::new_with_config(
-            SessionConfig::new()
-                .with_default_catalog_and_schema(super::CATALOG, super::SCHEMA)
-                .with_extension(Arc::new(self.clone())),
-        )
+    /// A session whose planning failures these streams hear of ([`planning_failed`]), its
+    /// operators holding at most what `memory` allows.
+    pub(super) fn session(&self, memory: &SqlMemory) -> Result<SessionContext> {
+        let config = SessionConfig::new()
+            .with_default_catalog_and_schema(super::CATALOG, super::SCHEMA)
+            .with_extension(Arc::new(self.clone()));
+        Ok(SessionContext::new_with_config_rt(
+            memory.config(config),
+            memory.runtime()?,
+        ))
     }
 
     /// Whether any table was registered here, to be read in passes.
@@ -123,15 +127,16 @@ impl Streams {
 /// too narrow for its file — planned with the file's wider schema the second time, so the query
 /// reads every value the grid would rather than failing on one the sample did not see. A second
 /// widening is reported, not retried: it would mean the file changed under the query. A query
-/// that failed because a pass went past `--max-decompressed` fails as `TooLarge`.
+/// that failed because a pass went past `--max-decompressed`, or because its operators were
+/// refused memory past `--sql-memory`, fails as `TooLarge`.
 pub(super) fn retrying<T>(ctx: &RequestContext, op: impl Fn(&Streams) -> Result<T>) -> Result<T> {
     let streams = Streams::default();
     match op(&streams) {
         Err(_) if streams.widened(ctx) => {
             let again = Streams::default();
-            op(&again).map_err(|e| again.or_too_large(e))
+            op(&again).map_err(|e| or_out_of_memory(again.or_too_large(e)))
         }
-        done => done.map_err(|e| streams.or_too_large(e)),
+        done => done.map_err(|e| or_out_of_memory(streams.or_too_large(e))),
     }
 }
 

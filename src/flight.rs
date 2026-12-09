@@ -345,9 +345,10 @@ impl Inner {
         engine.query_stream(&ctx, sql, &tables, Some(cap))
     }
 
-    /// The declared tables `sql` names. Only those are registered for it: an Iceberg, Delta or
-    /// JSON table is loaded whole for each query that registers it. A name that is none of them
-    /// is left for the engine to refuse, in its own words.
+    /// The declared tables `sql` names. Only those are registered for it: registering a table can
+    /// read before any row does — an Iceberg or Delta table's metadata, a Parquet directory's
+    /// listing and footers — for each query that registers it. A name that is none of them is left
+    /// for the engine to refuse, in its own words.
     fn referenced(&self, sql: &str) -> Result<Vec<NamedSource>, EngineError> {
         use datafusion::sql::parser::DFParser;
         let statements = DFParser::parse_sql(sql)
@@ -377,9 +378,9 @@ impl Inner {
     }
 
     /// The schema queries of `table` return. An Iceberg or Delta table, or a Parquet directory,
-    /// is one the SQL engine registers as the local reader reads it, so its schema is the local
-    /// reader's, from the table's metadata and no row; a query loads such a table whole, a
-    /// listing never does. Any other is the SQL engine's own, from a plan that reads no row.
+    /// is one the SQL engine registers as the local reader plans it, so its schema is the local
+    /// reader's, from the table's metadata and no row. Any other is the SQL engine's own, from a
+    /// plan that reads no row.
     fn table_schema(&self, table: &NamedSource) -> Result<Schema, EngineError> {
         use crate::source::Format;
         let ctx = RequestContext::detached().with_timeout(self.limits.timeout);

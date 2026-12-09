@@ -1,0 +1,14 @@
+{
+  "dataset": {
+    "namespace": "s3://lake",
+    "name": "orders"
+  },
+  "from": "dagron",
+  "known": false,
+  "producers": [],
+  "consumers": null,
+  "consumers_are": "subscribers",
+  "notes": [
+    "dagron has recorded no update of it, and names subscribers only beside one: who subscribes is not known"
+  ]
+}

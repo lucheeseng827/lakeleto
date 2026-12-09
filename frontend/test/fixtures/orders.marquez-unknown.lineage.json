@@ -1,0 +1,12 @@
+{
+  "dataset": {
+    "namespace": "s3://lake",
+    "name": "orders"
+  },
+  "from": "marquez",
+  "known": false,
+  "producers": [],
+  "consumers": [],
+  "consumers_are": "readers",
+  "notes": []
+}

@@ -6,9 +6,9 @@ This product includes software developed by the Lakeleto contributors.
 The OSS engine (the `lakeleto` binary and library, the `lakeleto` crate at the
 module root) is licensed under the Apache License, Version 2.0 (see ./LICENSE).
 
-The paid `ee/lakeleto-cloud` plane is licensed under the Elastic License 2.0
-(ELv2). It is source-available, not open source. `ee/` is a separate workspace
-and is never packaged into the public engine crate published to crates.io.
+Lakeleto Cloud, the server that the `remote` feature reads through, is a
+separate product under its own license. None of its code is in the `lakeleto`
+crate published to crates.io or in the public Lakeleto repository.
 
 ================================================================================
 Third-party dependencies

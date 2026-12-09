@@ -389,6 +389,10 @@ impl FormatReader for Delimited {
         self.extensions
     }
 
+    fn built(&self) -> bool {
+        self.mode != Mode::Xml || cfg!(feature = "xml")
+    }
+
     /// DataFusion's own scan, which splits a file across every core — unless it is compressed:
     /// then a pass at a time through this reader, as DataFusion would decompress it with no limit
     /// (and on one core: a compressed file cannot be split). Text is always read in passes, as

@@ -360,8 +360,13 @@ is a documentation bug, not a cosmetic one.
 | `GET`  | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | current view as a download |
 | `GET`  | `/v1/list?dir=` | file browser: subdirs + readable data files |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }` (or Arrow — see below; needs `sql`) |
+| `POST` | `/v1/mcp` | the [MCP tools](#let-an-ai-agent-read-your-tables-lakeleto-mcp) on MCP's streamable HTTP transport (needs `mcp`) |
 
-Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.0` today), as
+These are the routes the grid and an agent use most. [CONFIG.md](docs/CONFIG.md#serve-httpjson-endpoints)
+lists every one, among them `GET /v1/files`, `GET /v1/lineage`, `GET /v1/diff`, `GET /v1/drift` and
+the mart and workspace routes.
+
+Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.13` today), as
 `/v1/engines` does in its `protocol` field. A minor version only adds; a change that would break a
 client would be served under `/v2`. See [CONFIG.md](docs/CONFIG.md#the-protocol-version-and-v1engines).
 
@@ -503,6 +508,14 @@ on to its end, and its result is dropped. It is in the release binaries and the 
 from source, build with `--features mcp`. Claude Desktop, Cursor and Docker configurations are in the
 [usage guide](docs/GUIDE.md), the tools' arguments and results in [CONFIG.md](docs/CONFIG.md).
 
+A running `lakeleto serve` answers the same tools at `POST /v1/mcp`, MCP's streamable HTTP
+transport, under its `--token` and `--root`:
+
+```bash
+claude mcp add --transport http lakeleto http://127.0.0.1:8080/v1/mcp \
+  --header "Authorization: Bearer $LAKELETO_TOKEN"
+```
+
 ## The one idea: an `Engine` trait
 
 Because the engine is a commodity, everything is built around a single trait
@@ -520,6 +533,7 @@ read only through `dyn Engine`:
 | Data contracts | `contracts` | — | — | `check --contract`: every row against an ODCS or Covenant contract, with Covenant's validator in process; brings `sql`, whose engine streams the rows |
 | Flight SQL server | `flight` | the declared tables | ✅ (read-only, the SQL engine) | `lakeleto flight`: ADBC (Python, R, Go, Java), JDBC tools and notebooks query the tables named on its command line ([details](docs/CONFIG.md#flight-sql-server)) |
 | OpenLineage events | `openlineage` | — | — | `check`, `diff` and exports sent as OpenLineage runs, naming what they read and wrote; nothing is sent unless an endpoint is given ([what is sent](docs/CONFIG.md#openlineage-events)) |
+| Pulse observations | `observe` | — | — | `lakeleto observe`: a table's row count, size and last change, from its metadata alone, sent to a Pulse monitor (doneyet's freshness and volume watch) ([what is sent](docs/CONFIG.md#pulse-observations)) |
 | Object-store reads | `object-store` | remote Parquet/CSV/JSON/Arrow (`s3://`/`gs://`/`az://`) | — | the local engine over your bucket with your own creds; ranged Parquet and Arrow, streamed JSON and CSV, compressed text decompressed as it streams, zero hosted compute |
 
 One `EngineRegistry` decides which engine answers each request, for the CLI and the API alike:

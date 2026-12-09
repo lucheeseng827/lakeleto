@@ -21,10 +21,9 @@ bar for clarity, test coverage, and keeping the default build lean.
   The `-s` adds a `Signed-off-by: Your Name <you@example.com>` trailer
   certifying you wrote the patch or have the right to submit it under Apache-2.0.
 
-- The **`ee/` plane is not open to outside contribution.** `ee/lakeleto-cloud` is
-  source-available under the **Elastic License 2.0** for transparency and
-  self-hosting, not community development. PRs touching `ee/**` are closed by
-  policy — please file an issue instead.
+- **Lakeleto Cloud is not developed here.** Its server is a separate product and
+  none of its code is in this repository, so a pull request can't change it.
+  File an issue for anything about it.
 
 ## Before you open a PR
 

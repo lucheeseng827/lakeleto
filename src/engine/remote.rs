@@ -38,6 +38,10 @@
 //! | `profile` | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON [`TableProfile`] |
 //! | `preview` | `GET /v1/preview?path=&format=&limit=` | **Arrow IPC stream** |
 //! | `query` / `query_capped` | `POST /v1/query` `{sql, tables[], limit?}` | **Arrow IPC stream** |
+//! | `query_stream` | `POST /v1/query` `{sql, tables[], limit?, stream: true}` | **Arrow IPC stream**, read a message at a time |
+//! | `scan` | `GET /v1/rows?path=&format=&offset=&limit=&sort=&desc=&filter=&cols=` | **Arrow IPC stream**, counts in `X-Lakeleto-*` headers |
+//! | `stats` | `GET /v1/stats?path=&format=&filter=` | JSON [`TableProfile`] |
+//! | `files` | `GET /v1/files?path=&format=` (protocol `1.9`) | JSON [`TableFiles`] |
 //!
 //! Rows travel as an uncompressed Arrow IPC **stream** ([`crate::render::to_arrow_ipc`] /
 //! [`crate::render::from_arrow_ipc`]), requested with
@@ -52,8 +56,11 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
+use arrow_array::RecordBatch;
+
 use super::{
-    Capabilities, Engine, NamedSource, ProfileOptions, RowBatch, TableProfile, TableSchema,
+    Capabilities, Engine, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
+    ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -256,6 +263,31 @@ impl RemoteEngine {
         req: reqwest::blocking::RequestBuilder,
         url: &str,
     ) -> Result<Vec<u8>> {
+        self.exchange(ctx, req, url).map(|(_, body)| body)
+    }
+
+    /// [`Self::send`], keeping the response's headers too: a grid window's counts travel there
+    /// (`X-Lakeleto-Matched-Rows` and the rest), beside an Arrow body that is rows only.
+    fn exchange(
+        &self,
+        ctx: &RequestContext,
+        req: reqwest::blocking::RequestBuilder,
+        url: &str,
+    ) -> Result<(reqwest::header::HeaderMap, Vec<u8>)> {
+        let resp = self.open(ctx, req, url)?;
+        let headers = resp.headers().clone();
+        Ok((headers, self.read_body(ctx, resp, url)?))
+    }
+
+    /// Send, and hand back a response whose status is a success with its body still unread:
+    /// [`Self::exchange`] reads it whole, and [`Engine::query_stream`] a message at a time. A
+    /// failure status is read here, under the byte cap, for the server's own message.
+    fn open(
+        &self,
+        ctx: &RequestContext,
+        req: reqwest::blocking::RequestBuilder,
+        url: &str,
+    ) -> Result<reqwest::blocking::Response> {
         // Never open a connection for work whose answer is already unwanted.
         ctx.check()?;
         let cap = self.max_response_bytes;
@@ -267,7 +299,15 @@ impl RemoteEngine {
             Some(left) => req.timeout(left),
             None => req,
         };
-        let mut resp = self.auth(req).send().map_err(|e| {
+        // The span this call is made in, as W3C's `traceparent`, so a traced server continues
+        // the same trace under it; or, from a caller not recording, is told not to record
+        // either. Only a server built with `otel` puts a span in the context; otherwise nothing
+        // is sent. It is written from the parsed ids, never copied from the caller's header.
+        let req = match ctx.span() {
+            Some(span) => req.header("traceparent", span.traceparent()),
+            None => req,
+        };
+        let resp = self.auth(req).send().map_err(|e| {
             // Prefer the context's explanation over the transport's: if the deadline is what
             // elapsed, "cancelled: the deadline for this request passed" is the true cause and
             // `Cancelled` is the variant a caller should branch on. A timeout with no deadline
@@ -286,27 +326,43 @@ impl RemoteEngine {
                 )));
             }
         }
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = self.read_body(ctx, resp, url)?;
+        let msg = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(EngineError::Remote(format!("{url}: {msg}")))
+    }
+
+    /// A response's whole body, read under the byte cap.
+    fn read_body(
+        &self,
+        ctx: &RequestContext,
+        mut resp: reqwest::blocking::Response,
+        url: &str,
+    ) -> Result<Vec<u8>> {
+        let cap = self.max_response_bytes;
         // One byte past the cap is exactly enough to tell "at the limit" from "over it", and
         // stops the transfer there rather than draining whatever the peer wants to send.
         let mut body = Vec::new();
-        (&mut resp)
-            .take(cap as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| EngineError::Remote(format!("reading response from {url}: {e}")))?;
+        if let Err(e) = (&mut resp).take(cap as u64 + 1).read_to_end(&mut body) {
+            // The request's timeout is the context's deadline, and it covers the body: a read
+            // that failed because the deadline passed is that, as it is when sending.
+            ctx.check()?;
+            return Err(EngineError::Remote(format!(
+                "reading response from {url}: {e}"
+            )));
+        }
         if body.len() > cap {
             return Err(EngineError::TooLarge(format!(
                 "{url}: response exceeds this client's {cap}-byte cap — ask for a smaller \
                  window, or raise the cap"
             )));
         }
-        if status.is_success() {
-            return Ok(body);
-        }
-        let msg = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        Err(EngineError::Remote(format!("{url}: {msg}")))
+        Ok(body)
     }
 
     /// A `GET /v1/<path>?path=&format=` whose answer is a JSON document.
@@ -356,6 +412,83 @@ impl RemoteEngine {
             .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))
     }
 
+    /// `GET /v1/rows`: a grid window, its rows as an Arrow IPC stream and its counts as
+    /// `X-Lakeleto-*` headers, the way both a `lakeleto serve` and a plane answer it.
+    ///
+    /// `spec` is encoded by [`crate::protocol::encode_scan_query`], which refuses, before
+    /// anything is sent, a window the grammar would carry as another one: a filter on a column
+    /// whose name holds `:`, say, or more rows than a server serves at a time (which it would cut
+    /// short). A count that is missing or unreadable is an error, not a guess: the scrollbar is
+    /// sized by them, and a server that sends rows without them is not speaking this contract.
+    /// So is a window holding other than the rows its header says, or more than were asked for.
+    fn get_window(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        spec: &ScanSpec,
+    ) -> Result<ScanResult> {
+        refuse_database_source(source)?;
+        let window = crate::protocol::encode_scan_query(spec)?;
+        let url = self.url("v1/rows");
+        let req = self
+            .client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, ARROW_STREAM_MIME)
+            .query(&wire_params(source))
+            .query(&window);
+        let (headers, body) = self.exchange(ctx, req, &url)?;
+        let count = |name: &str| -> Result<String> {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    EngineError::Remote(format!(
+                        "{url}: the window came without its `{name}` header, which the grid sizes \
+                         its scrollbar by"
+                    ))
+                })
+        };
+        let number = |name: &str| -> Result<usize> {
+            let text = count(name)?;
+            text.parse().map_err(|_| {
+                EngineError::Remote(format!("{url}: `{name}: {text}` is not a count of rows"))
+            })
+        };
+        let flag = |name: &str| -> Result<bool> {
+            match count(name)?.as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                text => Err(EngineError::Remote(format!(
+                    "{url}: `{name}: {text}` is neither `true` nor `false`"
+                ))),
+            }
+        };
+        let batch = crate::render::from_arrow_ipc(&body)
+            .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))?;
+        let num_rows = number("x-lakeleto-num-rows")?;
+        if num_rows != batch.num_rows() {
+            return Err(EngineError::Remote(format!(
+                "{url}: the window says it holds {num_rows} rows and its body holds {}",
+                batch.num_rows()
+            )));
+        }
+        if num_rows > spec.limit {
+            return Err(EngineError::Remote(format!(
+                "{url}: a window of {num_rows} rows came back for {} asked",
+                spec.limit
+            )));
+        }
+        Ok(ScanResult {
+            batch,
+            matched_rows: number("x-lakeleto-matched-rows")?,
+            total_known: flag("x-lakeleto-total-known")?,
+            scanned_rows: number("x-lakeleto-scanned-rows")?,
+            bounded: flag("x-lakeleto-bounded")?,
+            offset: number("x-lakeleto-offset")?,
+        })
+    }
+
     /// `POST /v1/query` — [`Self::get_json`] is GET-only, and the SQL endpoint takes a body.
     ///
     /// [`NamedSource`] is not `Serialize` (it holds a resolved [`Source`]), so the body is built
@@ -368,6 +501,22 @@ impl RemoteEngine {
         tables: &[NamedSource],
         limit: Option<usize>,
     ) -> Result<RowBatch> {
+        let (url, req) = self.query_request(sql, tables, limit, false)?;
+        let bytes = self.send(ctx, req, &url)?;
+        crate::render::from_arrow_ipc(&bytes)
+            .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))
+    }
+
+    /// The `POST /v1/query` request [`Self::post_query`] and [`Engine::query_stream`] send:
+    /// `stream` asks a server to write its answer as it reads it. A server that does not stream
+    /// (a plane, or one from before `stream`) ignores it and answers whole, in the same codec.
+    fn query_request(
+        &self,
+        sql: &str,
+        tables: &[NamedSource],
+        limit: Option<usize>,
+        stream: bool,
+    ) -> Result<(String, reqwest::blocking::RequestBuilder)> {
         for named in tables {
             refuse_database_source(&named.source)?;
         }
@@ -387,15 +536,297 @@ impl RemoteEngine {
         if let Some(limit) = limit {
             body["limit"] = serde_json::json!(limit);
         }
+        if stream {
+            body["stream"] = serde_json::json!(true);
+        }
         let url = self.url("v1/query");
         let req = self
             .client
             .post(&url)
             .header(reqwest::header::ACCEPT, ARROW_STREAM_MIME)
             .json(&body);
-        let bytes = self.send(ctx, req, &url)?;
-        crate::render::from_arrow_ipc(&bytes)
-            .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))
+        Ok((url, req))
+    }
+}
+
+/// A `POST /v1/query` answer read as it arrives, a message at a time: the batches of a
+/// [`RowStream`] from [`Engine::query_stream`].
+///
+/// The body is an Arrow IPC stream from a machine this client does not run, read off the socket
+/// rather than out of a buffer the byte cap has already bounded, so its framing is read here and
+/// checked before anything is allocated for a message: the lengths it declares are held against
+/// the bytes the answer may still take ([`RemoteEngine::max_response_bytes`], the bound on a whole
+/// answer), and a message that names a compression codec is refused
+/// ([`crate::render::ipc_message_body_len`]). Only a message that passes is decoded, by the
+/// functions arrow's own stream reader decodes with, and under `catch_unwind`, for the reason
+/// [`crate::render::from_arrow_ipc`] gives. Not by arrow's push decoder: it finishes a message
+/// whose body is empty (a schema, a batch of no rows) only once the next bytes arrive, so a
+/// message handed to it whole could be left waiting for a message that never comes.
+///
+/// **An answer ends at its end-of-stream marker and nowhere else.** Arrow's own reader takes a
+/// stream that stops between two messages as a shorter one; a server that stops streaming part
+/// way, because its query failed or its stream ran out of time, leaves exactly that, and cuts
+/// its response off besides. Either is an error here, so a result cut short cannot pass for the
+/// whole of it. The rows are trimmed to the cap the caller asked for, which a server may have
+/// raised (it serves one row at least).
+struct Incoming {
+    body: std::io::BufReader<reqwest::blocking::Response>,
+    /// The stream's schema, once its first message has said it.
+    schema: Option<arrow_schema::SchemaRef>,
+    /// The dictionaries the stream has sent, by id, for the batches that use them.
+    dictionaries: std::collections::HashMap<i64, arrow_array::ArrayRef>,
+    url: String,
+    ctx: RequestContext,
+    /// Bytes the answer may still take.
+    left: usize,
+    /// Rows the caller may still be given; `None` for all the server sends.
+    rows_left: Option<usize>,
+    /// The answer ended, at its marker or in an error: nothing more is read.
+    done: bool,
+}
+
+impl Incoming {
+    /// The schema, from the stream's first message: read before [`Engine::query_stream`] returns,
+    /// so a body that is not an Arrow stream is an error from the call rather than from the first
+    /// batch.
+    fn schema(&mut self) -> Result<arrow_schema::SchemaRef> {
+        while self.schema.is_none() {
+            if self.done {
+                return Err(self.malformed("the stream ended before its schema"));
+            }
+            if self.decode_next()?.is_some() {
+                // A batch is refused before its schema, so this is never reached.
+                return Err(self.malformed("a record batch came before the schema"));
+            }
+        }
+        Ok(self
+            .schema
+            .clone()
+            .expect("the loop above ends only with a schema"))
+    }
+
+    /// Read and decode one message: a batch, or `None` for a message that is not one (the
+    /// schema, a dictionary) or the end-of-stream marker, which sets `done`.
+    fn decode_next(&mut self) -> Result<Option<RecordBatch>> {
+        let Some((meta, body)) = self.message()? else {
+            self.done = true;
+            return Ok(None);
+        };
+        let (schema, dictionaries) = (&mut self.schema, &mut self.dictionaries);
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decode_message(&meta, body, schema, dictionaries)
+        }));
+        match decoded {
+            Ok(Ok(batch)) => Ok(batch),
+            Ok(Err(e)) => Err(self.malformed(&e.to_string())),
+            Err(_) => Err(self.malformed(
+                "the decoder panicked part-way through, which means the message metadata does \
+                 not describe the bytes that follow it",
+            )),
+        }
+    }
+
+    /// The next message, its metadata and its body, its framing checked before either is read:
+    /// `None` at the end-of-stream marker.
+    fn message(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        // Between two messages is where a caller that stopped wanting the answer is noticed.
+        self.ctx.check()?;
+        let mut length = [0u8; 4];
+        match self.fill(&mut length)? {
+            4 => {}
+            0 => {
+                return Err(EngineError::Remote(format!(
+                    "{}: the result ended without its end-of-stream marker, so it was cut short",
+                    self.url
+                )))
+            }
+            _ => return Err(self.cut_inside()),
+        }
+        self.spend(4)?;
+        if length == [0xff; 4] {
+            // The continuation marker: the length is the next four bytes.
+            self.exact(&mut length)?;
+            self.spend(4)?;
+        }
+        let meta_len = i32::from_le_bytes(length);
+        if meta_len == 0 {
+            return Ok(None);
+        }
+        let meta_len =
+            usize::try_from(meta_len).map_err(|_| self.malformed("negative metadata length"))?;
+        self.spend(meta_len)?;
+        let meta = self.bytes(meta_len)?;
+        let body_len = crate::render::ipc_message_body_len(&meta)
+            .map_err(|e| EngineError::Remote(format!("{}: {e}", self.url)))?;
+        self.spend(body_len)?;
+        let body = self.bytes(body_len)?;
+        Ok(Some((meta, body)))
+    }
+
+    /// The next `n` bytes, held as they arrive rather than allocated from the declared length
+    /// first: a peer that declares a large message and sends nothing costs nothing here.
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut got = Vec::with_capacity(n.min(64 * 1024));
+        if let Err(e) = (&mut self.body).take(n as u64).read_to_end(&mut got) {
+            self.ctx.check()?;
+            return Err(EngineError::Remote(format!(
+                "reading response from {}: {e}",
+                self.url
+            )));
+        }
+        if got.len() < n {
+            return Err(self.cut_inside());
+        }
+        Ok(got)
+    }
+
+    /// Take `bytes` from what the answer may still take, before they are read.
+    fn spend(&mut self, bytes: usize) -> Result<()> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            EngineError::TooLarge(format!(
+                "{}: the result runs past this client's byte cap — ask for fewer rows, or raise \
+                 the cap",
+                self.url
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Fill `buf` from the body, or as much of it as there is: the bytes read.
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut read = 0;
+        while read < buf.len() {
+            match self.body.read(&mut buf[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    // The context's explanation first, as at the send: a deadline that passed
+                    // mid-body is why the read timed out.
+                    self.ctx.check()?;
+                    return Err(EngineError::Remote(format!(
+                        "reading response from {}: {e}",
+                        self.url
+                    )));
+                }
+            }
+        }
+        Ok(read)
+    }
+
+    fn exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if self.fill(buf)? < buf.len() {
+            return Err(self.cut_inside());
+        }
+        Ok(())
+    }
+
+    fn cut_inside(&self) -> EngineError {
+        EngineError::Remote(format!(
+            "{}: the result was cut off inside a message",
+            self.url
+        ))
+    }
+
+    fn malformed(&self, what: &str) -> EngineError {
+        EngineError::Remote(format!("decoding Arrow stream from {}: {what}", self.url))
+    }
+}
+
+/// One IPC message decoded as arrow's stream reader decodes it: the schema (the first message,
+/// and only that one), a dictionary, or a batch, which is returned.
+fn decode_message(
+    meta: &[u8],
+    body: Vec<u8>,
+    schema: &mut Option<arrow_schema::SchemaRef>,
+    dictionaries: &mut std::collections::HashMap<i64, arrow_array::ArrayRef>,
+) -> std::result::Result<Option<RecordBatch>, arrow_schema::ArrowError> {
+    use arrow_ipc::MessageHeader;
+    use arrow_schema::ArrowError;
+    let message = arrow_ipc::root_as_message(meta)
+        .map_err(|e| ArrowError::ParseError(format!("unreadable message metadata ({e})")))?;
+    let body = arrow_buffer::Buffer::from_vec(body);
+    let unreadable = |what: &str| ArrowError::IpcError(format!("unreadable {what} message"));
+    match message.header_type() {
+        MessageHeader::Schema => {
+            if schema.is_some() {
+                return Err(ArrowError::IpcError("a second schema".to_string()));
+            }
+            let fb = message
+                .header_as_schema()
+                .ok_or_else(|| unreadable("schema"))?;
+            *schema = Some(Arc::new(arrow_ipc::convert::fb_to_schema(fb)));
+            Ok(None)
+        }
+        MessageHeader::RecordBatch => {
+            let known = schema
+                .clone()
+                .ok_or_else(|| ArrowError::IpcError("a record batch before the schema".into()))?;
+            let batch = message
+                .header_as_record_batch()
+                .ok_or_else(|| unreadable("record batch"))?;
+            arrow_ipc::reader::read_record_batch(
+                &body,
+                batch,
+                known,
+                dictionaries,
+                None,
+                &message.version(),
+            )
+            .map(Some)
+        }
+        MessageHeader::DictionaryBatch => {
+            let known = schema
+                .as_deref()
+                .ok_or_else(|| ArrowError::IpcError("a dictionary before the schema".into()))?;
+            let dictionary = message
+                .header_as_dictionary_batch()
+                .ok_or_else(|| unreadable("dictionary"))?;
+            arrow_ipc::reader::read_dictionary(
+                &body,
+                dictionary,
+                known,
+                dictionaries,
+                &message.version(),
+            )?;
+            Ok(None)
+        }
+        MessageHeader::NONE => Ok(None),
+        other => Err(ArrowError::IpcError(format!(
+            "a message of type {other:?}, which a stream does not carry"
+        ))),
+    }
+}
+
+impl Iterator for Incoming {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done || self.rows_left == Some(0) {
+                // Dropping the response here, as at an error, hangs up: a server that streams
+                // stops its query when it sees that.
+                return None;
+            }
+            match self.decode_next() {
+                Ok(Some(batch)) => {
+                    let batch = match &mut self.rows_left {
+                        Some(left) => {
+                            let batch = batch.slice(0, batch.num_rows().min(*left));
+                            *left -= batch.num_rows();
+                            batch
+                        }
+                        None => batch,
+                    };
+                    return Some(Ok(batch));
+                }
+                Ok(None) => continue,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
     }
 }
 
@@ -404,12 +835,12 @@ impl Engine for RemoteEngine {
         "remote"
     }
 
-    /// What the server's engines do, as `GET /v1/engines` says, less what this client can't ask
-    /// for yet.
+    /// What the server's engines do, as `GET /v1/engines` says.
     ///
-    /// The formats are the server's read engine's, and `sql` is whether the server runs SQL.
-    /// `scan` and `filtered_stats` stay false whatever the server does, because this client
-    /// doesn't implement either: a grid window needs `scan`, and `stats` would drop its filters.
+    /// The formats, `profile`, `scan` and `filtered_stats` are the server's read engine's, the
+    /// one that answers `/v1/rows` and `/v1/stats`, and `sql` is whether the server runs SQL. A
+    /// server from before `scan` and `filtered_stats` were reported says neither, and is taken at
+    /// its word: this client then sends no window it cannot be sure is served.
     ///
     /// The server is asked once, through [`Self::server`], and the answer is kept. One that
     /// doesn't answer within [`CAPABILITIES_TIMEOUT`], because it is down or serves only part of
@@ -427,8 +858,8 @@ impl Engine for RemoteEngine {
                 sql: server.sql_available,
                 profile: server.engine.profile,
                 remote: true,
-                scan: false,
-                filtered_stats: false,
+                scan: server.engine.scan,
+                filtered_stats: server.engine.filtered_stats,
             },
             Err(_) => Capabilities {
                 engine: format!("{engine}, capabilities unknown"),
@@ -506,12 +937,96 @@ impl Engine for RemoteEngine {
         self.post_query(ctx, sql, tables, Some(cap))
     }
 
-    // `scan` — the grid's filter → sort → window over `GET /v1/rows` — is deliberately NOT
-    // implemented yet and falls through to the trait default (`UnsupportedOperation`, which the
-    // API layer reports as a 501). This is the next step for this engine, and it is a separate
-    // change on purpose: the server already speaks the Arrow arm of `/v1/rows`, so what is
-    // missing is the *request* half — re-encoding a `ScanSpec`'s filters back into
-    // `filter=col:op:value` strings needs an exact inverse of `FilterOp::parse`, and a codec
-    // whose two halves can drift is a different, larger risk than the result encoding landed
-    // here. Until then the grid is served by the local and SQL engines, as it is today.
+    /// The query's batches as the server sends them, read a message at a time ([`Incoming`]).
+    ///
+    /// Asks the server to stream (`stream: true`), so a `lakeleto serve` writes each batch as
+    /// its engine produces it; a server that does not stream answers whole, and the answer is
+    /// read the same way. `cap` travels as the request's `limit`, as for `query_capped`, and
+    /// `None` leaves the server's default, as for `query`. A cap of none still asks for one row,
+    /// the fewest a server serves, so that the schema comes back; the rows are trimmed here.
+    ///
+    /// The deadline bounds the whole answer, not only its first byte: it is the request's own
+    /// timeout, which covers the body, and it is checked again between messages, with the
+    /// context's cancellation.
+    fn query_stream(
+        &self,
+        ctx: &RequestContext,
+        sql: &str,
+        tables: &[NamedSource],
+        cap: Option<usize>,
+    ) -> Result<RowStream> {
+        let limit = cap.map(|cap| cap.max(1));
+        let (url, req) = self.query_request(sql, tables, limit, true)?;
+        let resp = self.open(ctx, req, &url)?;
+        let mut incoming = Incoming {
+            body: std::io::BufReader::with_capacity(64 * 1024, resp),
+            schema: None,
+            dictionaries: std::collections::HashMap::new(),
+            url,
+            ctx: ctx.clone(),
+            left: self.max_response_bytes,
+            rows_left: cap,
+            done: false,
+        };
+        let schema = incoming.schema()?;
+        Ok(RowStream::new(schema, incoming))
+    }
+
+    /// [`Engine::query_stream`] reads a batch at a time: a server reading through this one holds
+    /// one batch of the answer, not all of it.
+    fn streams_incrementally(&self) -> bool {
+        true
+    }
+
+    /// The grid's window, read by the server: [`Self::get_window`].
+    fn scan(&self, ctx: &RequestContext, source: &Source, spec: &ScanSpec) -> Result<ScanResult> {
+        self.get_window(ctx, source, spec)
+    }
+
+    /// The data files the server reads for `source`, as `GET /v1/files` says.
+    ///
+    /// A server from before the route (its protocol under `1.9`) is not asked: its files are
+    /// unknown, as every server's were before, and a check gates on them as unknown rather than
+    /// failing to list them.
+    fn files(&self, ctx: &RequestContext, source: &Source) -> Result<TableFiles> {
+        let server = self.server(ctx)?;
+        let serves_files = server
+            .protocol
+            .as_deref()
+            .and_then(crate::protocol::parse)
+            .is_some_and(|version| version >= (1, 9));
+        if !serves_files {
+            return Ok(TableFiles::default());
+        }
+        self.get_json(ctx, "v1/files", source, &[])
+    }
+
+    /// The profile of the rows `filters` keep, as the server computes it at `GET /v1/stats`.
+    ///
+    /// With no filters it is the table's profile, asked of `GET /v1/profile`, which takes
+    /// `scan_limit`. With filters `scan_limit` does not travel: `/v1/stats` takes no such
+    /// parameter, and the server profiles as many matching rows as it profiles a table by default
+    /// (`--scan` on a `lakeleto serve`). The filters are encoded as a grid window's are, and
+    /// refused the same way.
+    fn stats(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        filters: &[FilterSpec],
+        scan_limit: usize,
+    ) -> Result<TableProfile> {
+        if filters.is_empty() {
+            return self.profile(ctx, source, scan_limit);
+        }
+        let filters_only = ScanSpec {
+            limit: crate::protocol::ROWS_DEFAULT_LIMIT,
+            filters: filters.to_vec(),
+            ..Default::default()
+        };
+        let params: Vec<(&str, String)> = crate::protocol::encode_scan_query(&filters_only)?
+            .into_iter()
+            .filter(|(key, _)| *key == "filter")
+            .collect();
+        self.get_json(ctx, "v1/stats", source, &params)
+    }
 }

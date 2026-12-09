@@ -644,6 +644,92 @@ async fn root_confines_v1_list() {
     assert_eq!(r.status(), StatusCode::OK, "in-root browse allowed");
 }
 
+/// `GET` `uri` from `router`, as its status and JSON body.
+async fn json_from(router: axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    let r = router
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = r.status();
+    let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Under `--root`, a listing and `info` name every path from the root, as a client names it back,
+/// however the folder was asked for: relative, absolute, or through a link to the root. Nothing
+/// they answer says where on the machine the root is, and a listing of the root has no parent.
+#[tokio::test]
+async fn under_a_root_listings_and_info_name_paths_from_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.csv"), "x\n1\n").unwrap();
+    std::fs::write(root.join("top.csv"), "x\n1\n").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let shown = root.display().to_string();
+    let app = || app_root(root.clone());
+
+    let (status, top) = json_from(app(), "/v1/list").await;
+    assert_eq!(status, StatusCode::OK, "{top}");
+    assert_eq!(top["dir"], ".");
+    assert_eq!(top["parent"], serde_json::Value::Null);
+    let paths = |listing: &serde_json::Value| -> Vec<String> {
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(paths(&top), ["sub", "top.csv"]);
+
+    for asked in [
+        "sub".to_string(),
+        format!("{shown}/sub"),
+        format!("{}/sub", link.display()),
+    ] {
+        let (status, sub) = json_from(app(), &format!("/v1/list?dir={asked}")).await;
+        assert_eq!(status, StatusCode::OK, "{asked}: {sub}");
+        assert_eq!(sub["dir"], "sub", "{asked}");
+        assert_eq!(sub["parent"], ".", "{asked}");
+        assert_eq!(paths(&sub), ["sub/a.csv"], "{asked}");
+        assert!(!sub.to_string().contains(&shown), "{asked}: {sub}");
+    }
+
+    // Each name a listing gives reads back as what it names.
+    let (status, again) = json_from(app(), "/v1/list?dir=.").await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["dir"], ".");
+    for asked in ["sub/a.csv".to_string(), format!("{shown}/sub/a.csv")] {
+        let (status, info) = json_from(app(), &format!("/v1/info?path={asked}")).await;
+        assert_eq!(status, StatusCode::OK, "{asked}: {info}");
+        assert_eq!(info["path"], "sub/a.csv", "{asked}");
+        assert_eq!(info["format"], "csv");
+        assert!(!info.to_string().contains(&shown), "{asked}: {info}");
+    }
+
+    // Without a root, paths are as asked, as before.
+    let unconfined = || {
+        router(
+            EngineRegistry::new(Arc::new(LocalReaderEngine::default())),
+            10_000,
+            None,
+            None,
+            true,
+            generic_store(),
+        )
+    };
+    let (status, free) = json_from(unconfined(), &format!("/v1/list?dir={shown}/sub")).await;
+    assert_eq!(status, StatusCode::OK, "{free}");
+    assert_eq!(free["dir"], format!("{shown}/sub"));
+    assert_eq!(free["parent"], shown);
+    assert_eq!(paths(&free), [format!("{shown}/sub/a.csv")]);
+    let (_, info) = json_from(unconfined(), &format!("/v1/info?path={shown}/sub/a.csv")).await;
+    assert_eq!(info["path"], format!("{shown}/sub/a.csv"));
+}
+
 #[tokio::test]
 async fn root_confinement_is_not_a_filesystem_oracle() {
     // With --root set, an out-of-root path must be refused BEFORE the source is resolved, so the
@@ -745,6 +831,129 @@ async fn root_confines_v1_query() {
         StatusCode::FORBIDDEN,
         "out-of-root query table blocked"
     );
+}
+
+/// Under `--root`, a relative path is the root's on every route that takes one, wherever the
+/// server was started: it answers what the same file named absolutely answers, and one that climbs
+/// out of the root is refused as any path outside it is.
+#[tokio::test]
+async fn under_root_a_relative_path_is_the_roots_on_every_route() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("root");
+    write_tiny_parquet(&root.join("data/orders.parquet"));
+    // Where `..` leads: beside the root, not in it.
+    write_tiny_parquet(&base.path().join("secret.parquet"));
+    write_tiny_parquet(&base.path().join("data/secret.parquet"));
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let (_s, store) = temp_store();
+    let rooted = || app_writes(Some(&root), &out, store.clone());
+    let (_, ws) = send(
+        rooted(),
+        "POST",
+        "/v1/workspaces",
+        Some(serde_json::json!({ "name": "rooted" })),
+    )
+    .await;
+    let ws = ws["id"].as_str().unwrap().to_string();
+
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let absolute = (
+        canonical.join("data/orders.parquet").display().to_string(),
+        canonical.join("data").display().to_string(),
+    );
+    let ways = [
+        (
+            "relative",
+            ("data/orders.parquet".to_string(), "data".to_string()),
+        ),
+        ("absolute", absolute.clone()),
+        (
+            "outside",
+            ("../secret.parquet".to_string(), "../data".to_string()),
+        ),
+    ];
+    // Each route, with FILE a table and DIR a directory of them.
+    let routes: Vec<(&str, String, Option<&str>)> = vec![
+        ("GET", "/v1/schema?path=FILE".into(), None),
+        ("GET", "/v1/files?path=FILE".into(), None),
+        ("GET", "/v1/info?path=FILE".into(), None),
+        ("GET", "/v1/preview?path=FILE".into(), None),
+        ("GET", "/v1/profile?path=FILE".into(), None),
+        ("GET", "/v1/rows?path=FILE".into(), None),
+        ("GET", "/v1/stats?path=FILE".into(), None),
+        ("GET", "/v1/export?path=FILE&fmt=csv".into(), None),
+        ("HEAD", "/v1/export?path=FILE&fmt=csv".into(), None),
+        ("GET", "/v1/diff?left=FILE&right=ABS".into(), None),
+        ("GET", "/v1/diff?left=ABS&right=FILE".into(), None),
+        ("GET", "/v1/drift?path=DIR".into(), None),
+        ("GET", "/v1/list?dir=DIR".into(), None),
+        (
+            "POST",
+            "/v1/query".into(),
+            Some(r#"{"sql": "SELECT count(*) AS n FROM t", "file": "FILE"}"#),
+        ),
+        (
+            "POST",
+            "/v1/query".into(),
+            Some(
+                r#"{"sql": "SELECT count(*) AS n FROM o", "tables": [{"name": "o", "path": "FILE"}]}"#,
+            ),
+        ),
+        (
+            "POST",
+            "/v1/tables".into(),
+            Some(r#"{"name": "NAME", "file": "FILE"}"#),
+        ),
+        (
+            "POST",
+            "/v1/tables".into(),
+            Some(
+                r#"{"name": "NAME", "sql": "SELECT * FROM o", "tables": [{"name": "o", "path": "FILE"}]}"#,
+            ),
+        ),
+        (
+            "POST",
+            format!("/v1/workspaces/{ws}/runs"),
+            Some(r#"{"path": "FILE", "limit": 10}"#),
+        ),
+    ];
+    for (i, (method, uri, body)) in routes.iter().enumerate() {
+        let mut answers = Vec::new();
+        for (way, (file, dir)) in &ways {
+            let uri = uri
+                .replace("FILE", &enc(file))
+                .replace("DIR", &enc(dir))
+                .replace("ABS", &enc(&absolute.0));
+            let body = body.map(|b| {
+                let b = b
+                    .replace("FILE", file)
+                    .replace("NAME", &format!("t{i}_{way}"));
+                serde_json::from_str::<serde_json::Value>(&b).unwrap()
+            });
+            let (st, json) = send(rooted(), method, &uri, body).await;
+            answers.push((st, json));
+        }
+        let what = format!("{method} {uri} {body:?}");
+        let [(relative, why), (absolutely, _), (outside, _)] = &answers[..] else {
+            unreachable!()
+        };
+        assert_eq!(relative, absolutely, "{what}: {why}");
+        assert_ne!(*relative, StatusCode::FORBIDDEN, "{what}: {why}");
+        assert_eq!(*outside, StatusCode::FORBIDDEN, "{what}");
+        // Every route answers a plain table, but SQL needs the engine.
+        let needs_sql = body.is_some_and(|b| b.contains("sql"));
+        if cfg!(feature = "sql") || !needs_sql {
+            assert!(relative.is_success(), "{what}: {relative} {why}");
+        }
+    }
+
+    // A relative path is the root's even where the server's own directory holds that file.
+    let (st, _) = send(rooted(), "GET", "/v1/schema?path=examples/people.csv", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // With no root, a relative path is the server's own directory's, as it always was.
+    let (st, _) = send(app(), "GET", "/v1/schema?path=examples/people.csv", None).await;
+    assert_eq!(st, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -2105,8 +2314,7 @@ async fn sql_queries_json_the_way_the_grid_reads_it() {
 #[tokio::test]
 async fn engines_reports_the_limits_it_will_enforce() {
     // A client that knows the caps can show them before a user hits one, instead of explaining a
-    // rejection afterwards — and the DB-connection cap in particular used to be a literal in the
-    // frontend bundle, which made an edition's terms a frontend rebuild.
+    // rejection afterwards.
     let (status, json) = get_json("/v1/engines").await;
     assert_eq!(status, StatusCode::OK);
     let limits = &json["limits"];
@@ -2115,12 +2323,10 @@ async fn engines_reports_the_limits_it_will_enforce() {
     assert_eq!(limits["max_run_rows"].as_u64().unwrap(), 100_000);
     assert_eq!(limits["max_export_rows"].as_u64().unwrap(), 1_000_000);
     assert!(limits["max_export_bytes"].as_u64().unwrap() > 0);
-    // `null` means unlimited, which is what an `ee` build reports; the OSS build names a number.
-    if cfg!(feature = "ee") {
-        assert!(limits["max_db_connections"].is_null());
-    } else {
-        assert_eq!(limits["max_db_connections"].as_u64().unwrap(), 2);
-    }
+    // `null` means unlimited. No build caps database connections: 0.6's open-source cap of two is
+    // gone, and the field stays so a client that reads it sees no cap rather than no field.
+    assert!(limits.get("max_db_connections").is_some());
+    assert!(limits["max_db_connections"].is_null());
 }
 
 /// `GET /v1/engines` from `app`, as JSON.
@@ -2163,7 +2369,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.8");
+    assert_eq!(engines["protocol"], "1.13");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);
@@ -4693,4 +4899,139 @@ async fn a_table_in_an_archive_is_confined_by_the_archive() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
+}
+
+/// What a request to `uri`, addressed to `host` (no `Host` header when `None`), is answered with,
+/// and its body as text.
+async fn addressed(app: axum::Router, uri: &str, host: Option<&str>) -> (StatusCode, String) {
+    let mut req = Request::builder().uri(uri);
+    if let Some(host) = host {
+        req = req.header("host", host);
+    }
+    let r = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let status = r.status();
+    let body = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A server with no token answers only requests addressed to it by an IP address or `localhost`.
+/// A web page whose DNS name was pointed at this machine (DNS rebinding) sends its own name as
+/// the `Host`, and every route refuses it, the UI and `/healthz` included, with a 403 that names
+/// the flag that takes the name.
+#[tokio::test]
+async fn a_server_with_no_token_refuses_a_request_addressed_to_another_name() {
+    let schema = format!("/v1/schema?path={CSV}");
+    for uri in [
+        "/",
+        "/index.html",
+        "/healthz",
+        "/v1/engines",
+        schema.as_str(),
+    ] {
+        for host in [
+            "evil.example",
+            "evil.example:8080",
+            "EVIL.example.:8080",
+            "localhost.evil.example:8080",
+            "127.0.0.1.nip.io:8080",
+        ] {
+            let (status, body) = addressed(app(), uri, Some(host)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} as {host}: {body}");
+            assert!(body.contains("--allowed-host"), "{body}");
+            assert!(body.contains("rebinding"), "{body}");
+        }
+    }
+    // A write is refused before its body is read.
+    let r = app()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/query")
+                .header("host", "evil.example:8080")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"sql":"select 1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+/// The names a server with no token is reached by on this machine all still work: `localhost`
+/// (and a `*.localhost` name, which browsers keep on this machine), any IP address, loopback or
+/// not, with or without a port, and a request with no `Host` at all, which no browser sends.
+#[tokio::test]
+async fn a_server_with_no_token_answers_ip_addresses_and_localhost() {
+    let schema = format!("/v1/schema?path={CSV}");
+    for uri in ["/healthz", schema.as_str()] {
+        for host in [
+            None,
+            Some("localhost"),
+            Some("localhost:8080"),
+            Some("LocalHost.:8080"),
+            Some("lakeleto.localhost:8080"),
+            Some("127.0.0.1"),
+            Some("127.0.0.1:8080"),
+            Some("[::1]:8080"),
+            Some("[::1]"),
+            Some("192.168.1.20:8080"),
+            Some("[2001:db8::7]:8080"),
+        ] {
+            let (status, body) = addressed(app(), uri, host).await;
+            assert_eq!(status, StatusCode::OK, "{uri} as {host:?}: {body}");
+        }
+    }
+}
+
+/// A request whose target names a host (`GET http://evil.example/…`) is held to that name too,
+/// whatever its `Host` says; and a `Host` that is not text is refused.
+#[tokio::test]
+async fn a_server_with_no_token_checks_every_name_a_request_carries() {
+    let (status, _) = addressed(
+        app(),
+        "http://evil.example:8080/healthz",
+        Some("127.0.0.1:8080"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = addressed(
+        app(),
+        "http://127.0.0.1:8080/healthz",
+        Some("127.0.0.1:8080"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let r = app()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(
+                    "host",
+                    axum::http::HeaderValue::from_bytes(b"caf\xe9.example").unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+/// A server with a token answers any name: the token is what a page that rebound a name lacks.
+#[tokio::test]
+async fn a_server_with_a_token_answers_any_name() {
+    let r = app_auth("s3cret")
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/schema?path={CSV}"))
+                .header("host", "lakeleto.internal:8080")
+                .header("authorization", "Bearer s3cret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (status, _) = addressed(app_auth("s3cret"), "/", Some("lakeleto.internal")).await;
+    assert_eq!(status, StatusCode::OK);
 }

@@ -863,10 +863,11 @@ mod contracts {
     }
 
     /// `unique` holds every distinct value it has seen, so it is given a budget
-    /// (`--unique-memory`). Past it, uniqueness is not checked for the rest of the table, and
-    /// a check that could not finish is unknown (exit 1), not a pass, unless
-    /// `--allow-unenforced` accepts it as partial. Duplicates found before the stop still count,
-    /// and every other rule is still checked on every row.
+    /// (`--unique-memory`). Past it, a value not held before is not checked for the rest of the
+    /// table, and a check that could not finish is unknown (exit 1), not a pass, unless
+    /// `--allow-unenforced` accepts it as partial. Duplicates found before the stop still count, a
+    /// repeat of a value held before it is still caught after, and every other rule is still
+    /// checked on every row.
     #[test]
     fn unique_values_past_their_memory_stop_being_checked_and_the_gate_says_from_where() {
         let dir = tempfile::tempdir().unwrap();
@@ -899,9 +900,9 @@ mod contracts {
         // The whole table fits the default: both rules are checked on every row.
         let (code, report, _) = json(&["check", arg(&table), "--contract", arg(&contract)]);
         assert_eq!(code, 3, "{report}");
-        // The budgets below are sized by the estimate for an integer id — 132 bytes a value,
-        // so one batch of up to 8,192 rows fits 2 MiB and 20,000 rows do not. Read as text,
-        // the sizes would be off: say so here rather than as a puzzling stop row.
+        // The stop rows below are Covenant's count for an integer id: its decimal text and 100
+        // bytes to hold it, a repeat charged nothing. Read as a float, the text would be longer:
+        // say so here rather than as a puzzling stop row.
         assert_eq!(
             report["measured"]["columns"][0]["data_type"], "Int64",
             "the id column must read as an integer for these budgets: {report}"
@@ -912,22 +913,23 @@ mod contracts {
         );
         assert_eq!(rule(&report, "id", "unique").unwrap()["first_row"], 1);
 
-        // 2 MiB holds the first batch's ids and not the whole table's: the duplicate before the
-        // stop is still caught, and the rows after it are still checked for `min`.
+        // 1 MiB holds the ids up to 10,093 — those up to 9,999 come to 1,038,688 bytes, and 94
+        // more of 105 fit — so the id 10,094, at row 10,093, is the first with no room. The
+        // duplicate before the stop is still caught, and the rows after it are still checked for
+        // `min`.
         let (code, report, _) = json(&[
             "check",
             arg(&table),
             "--contract",
             arg(&contract),
             "--unique-memory",
-            "2M",
+            "1M",
         ]);
         assert_eq!(code, 3, "the violations still fail it: {report}");
         let stopped = &report["contract"]["unique_stopped"];
-        let from = stopped["from_row"].as_u64().unwrap();
-        assert!(from > 1 && from < 20_000, "{stopped}");
+        assert_eq!(stopped["from_row"], 10_093, "{stopped}");
         assert_eq!(stopped["fields"], serde_json::json!(["id"]));
-        assert_eq!(stopped["limit"], 2 << 20);
+        assert_eq!(stopped["limit"], 1 << 20);
         assert_eq!(rule(&report, "id", "unique").unwrap()["count"], 1);
         assert_eq!(rule(&report, "amount", "min").unwrap()["first_row"], 19_999);
 
@@ -944,7 +946,7 @@ mod contracts {
             "--contract",
             arg(&contract),
             "--unique-memory",
-            "2M",
+            "1M",
         ]);
         assert_eq!(
             code, 1,
@@ -966,7 +968,7 @@ mod contracts {
             "--contract",
             arg(&contract),
             "--unique-memory",
-            "2M",
+            "1M",
             "--allow-unenforced",
         ]);
         assert_eq!(code, 0, "{report}");
@@ -975,15 +977,36 @@ mod contracts {
         assert_eq!(contract_gate["partial"], true);
         assert_eq!(report["contract"]["unique_stopped"]["accepted"], true);
 
-        // Too little for even one batch: nothing is held, and the duplicate goes unseen.
-        let duplicated = write(
+        // 1 KiB holds the ids 1 to 10 (1,011 bytes): the id 11, at row 10, is the first with no
+        // room. A repeat of one held is still caught at the end of the table; a repeat of one
+        // first seen past the stop goes unseen.
+        let clean = std::fs::read_to_string(&clean).unwrap();
+        let held = write(
             dir.path(),
-            "duplicated.csv",
-            &csv.replace("20000,-1,USD", "20000,1,USD"),
+            "held.csv",
+            &clean.replace("20000,1,USD", "5,1,USD"),
+        );
+        let (code, report, _) = json(&[
+            "check",
+            arg(&held),
+            "--contract",
+            arg(&contract),
+            "--unique-memory",
+            "1K",
+        ]);
+        assert_eq!(code, 3, "{report}");
+        assert_eq!(report["contract"]["unique_stopped"]["from_row"], 10);
+        let unique = rule(&report, "id", "unique").unwrap();
+        assert_eq!(unique["count"], 1, "{unique}");
+        assert_eq!(unique["first_row"], 19_999, "{unique}");
+        let unheld = write(
+            dir.path(),
+            "unheld.csv",
+            &clean.replace("20000,1,USD", "15000,1,USD"),
         );
         let (code, stdout, _) = run(&[
             "check",
-            arg(&duplicated),
+            arg(&unheld),
             "--contract",
             arg(&contract),
             "--unique-memory",
@@ -991,10 +1014,69 @@ mod contracts {
         ]);
         assert_eq!(code, 1, "{stdout}");
         assert!(
-            stdout.contains("not checked from data row 1  unique: id"),
+            stdout.contains("not checked from data row 11  unique: id"),
             "{stdout}"
         );
         assert!(stdout.contains("no violation in 20000 rows"), "{stdout}");
+    }
+
+    /// A table of several files is checked front to back, on one partition, so the row a rule
+    /// first broke at is that row's place in the table — the row the grid shows it at unsorted,
+    /// the same on every run — and not wherever reads of its files side by side happened to
+    /// deliver it.
+    #[test]
+    fn a_table_of_several_files_is_checked_in_its_own_order() {
+        use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+        use std::sync::Arc;
+        const FILE_ROWS: i64 = 30_000;
+        let dir = tempfile::tempdir().unwrap();
+        let contract = write(dir.path(), "orders.yaml", CONTRACT);
+        let table = dir.path().join("orders");
+        std::fs::create_dir(&table).unwrap();
+        // Ids in order, file after file. The first row of `part-4` breaks `min`; the first of
+        // `part-6` repeats id 0. A read of the files side by side starts on `part-4` at once,
+        // however many partitions it has.
+        for part in 0..8 {
+            let start = part * FILE_ROWS;
+            let ids: Vec<i64> = (start..start + FILE_ROWS)
+                .map(|id| if id == 6 * FILE_ROWS { 0 } else { id })
+                .collect();
+            let amounts: Vec<f64> = (start..start + FILE_ROWS)
+                .map(|id| if id == 4 * FILE_ROWS { -1.0 } else { 1.0 })
+                .collect();
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+                ("amount", Arc::new(Float64Array::from(amounts)) as ArrayRef),
+                (
+                    "currency",
+                    Arc::new(StringArray::from(vec!["USD"; FILE_ROWS as usize])) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(table.join(format!("part-{part}.parquet"))).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        for _ in 0..2 {
+            let (code, report, stderr) =
+                json(&["check", arg(&table), "--contract", arg(&contract)]);
+            assert_eq!(code, 3, "{stderr}{report}");
+            let result = &report["contract"];
+            assert_eq!(result["rows"], 8 * FILE_ROWS, "{result}");
+            let first = |field: &str, rule: &str| {
+                result["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["field"] == field && r["rule"] == rule)
+                    .unwrap_or_else(|| panic!("no {field} {rule}: {result}"))["first_row"]
+                    .clone()
+            };
+            assert_eq!(first("amount", "min"), 4 * FILE_ROWS, "{result}");
+            assert_eq!(first("id", "unique"), 6 * FILE_ROWS, "{result}");
+        }
     }
 
     #[test]

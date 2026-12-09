@@ -23,10 +23,13 @@ Available on every subcommand (clap `global = true`).
 | `--engine <choice>` | — | `auto` | Which engine reads: `auto` \| `local` \| `sql` \| `remote`. `auto` = local, unless `--remote-url` is set (then remote). |
 | `--remote-url <url>` | `LAKELETO_REMOTE_URL` | unset | A Lakeleto server speaking the `/v1/*` contract — in practice a `lakeleto serve` you run. Setting it implies `--engine remote`. Needs `--features remote`, which the release binaries have. |
 | `--remote-token <tok>` | `LAKELETO_REMOTE_TOKEN` | unset | Bearer token for the Lakeleto Cloud endpoint. |
-| `--openlineage <url>` | `OPENLINEAGE_URL` (the server: `/api/v1/lineage` is added) | unset (**nothing is sent**) | Send the run of a `check`, a `diff` or an export (`head` or `query` writing `--out` to a file, and `serve`'s `/v1/export`) to this endpoint as OpenLineage events. The flag is the endpoint itself; on any other command it is refused. `OPENLINEAGE_API_KEY` authenticates. Needs `--features openlineage`, which the release binaries do not have yet. See [OpenLineage events](#openlineage-events). |
+| `--openlineage <url>` | `OPENLINEAGE_URL` (the server: `/api/v1/lineage` is added) | unset (**nothing is sent**) | Send the run of a `check`, a `diff` or an export (`head` or `query` writing `--out` to a file, and `serve`'s `/v1/export`) to this endpoint as OpenLineage events. The flag is the endpoint itself; on any other command it is refused. `OPENLINEAGE_API_KEY` authenticates. Needs the `openlineage` feature, which the release binaries have from 0.7.0. See [OpenLineage events](#openlineage-events). |
+| `--lineage-from <kind:url>` | `LAKELETO_LINEAGE_FROM` | unset | The lineage server `lineage` asks, and `serve` answers [`GET /v1/lineage`](#lineage-beside-a-table) from: `marquez:<url>` (Marquez) or `dagron:<url>` (dagron's gateway), by its root. `LAKELETO_LINEAGE_TOKEN` authenticates. Needs the `openlineage` feature (in the release binaries from 0.7.0). See [Lineage beside a table](#lineage-beside-a-table). |
 | `--format <name>` | — | inferred | Read the source as this format instead of inferring it (see [Supported inputs](#supported-inputs)); `?format=` on the API. |
-| `--json-path <pointer>` | — | detected | Read a JSON document's rows from this place: a JSON Pointer (`/response/items`) or a top-level member name (`data`); `""` unwraps nothing. `?json_path=` on the API. See [JSON layouts](#json-layouts). |
+| `--json-path <pointer>` | — | detected | Read a JSON document's rows (or a YAML, MessagePack or CBOR one's) from this place: a JSON Pointer (`/response/items`) or a top-level member name (`data`); `""` unwraps nothing. `?json_path=` on the API. See [JSON layouts](#json-layouts). |
 | `--flatten[=<levels>]` | — | off | Read struct columns as one column per field, named by its path (`user.geo.lat`); `--flatten` is every level, `--flatten=1` the first only. Any format. `?flatten=` on the API. See [Flattening nested columns](#flattening-nested-columns). |
+| `--sql-memory <bytes>` | `LAKELETO_SQL_MEMORY` | half the machine's memory | The most memory one SQL query's sorts, aggregates and joins hold. Past it a sort or an aggregate spills to disk (`--spill-dir`) and goes on, slower; a join, which cannot spill, stops the query with a `too large` error (HTTP 413 from `serve`) naming this flag. A size as for `--max-decompressed`, or `unlimited` (nothing spills, as before 0.7). The default is half the machine's memory, or of its container's limit in one; 4 GiB where it cannot be read (Windows, and any system other than Linux and macOS). Each query has its own, so `serve` holds at most this times the queries it runs at once: four by default, so twice the machine's memory in all. What it does not count: the rows a scan decodes on their way to an operator, and an Iceberg table's deletes (held for the query as the grid holds them). Builds with `sql`. |
+| `--spill-dir <dir>` | `LAKELETO_SPILL_DIR` | the system's temporary directory | Where SQL queries spill past `--sql-memory`: an existing directory, on a disk with room for what a query sorts. A query's files are removed when it ends. Refused at start if it is not a directory. Builds with `sql`. |
 | `--max-decompressed <bytes>` | `LAKELETO_MAX_DECOMPRESSED` | `4GiB` | The most bytes one read decompresses a compressed file (`t.csv.gz`) to; a read that needs more stops with a `too large` error (HTTP 413 from `serve`). A guard against a small file that inflates without end: the grid's first rows stop long before it. A number of bytes, or one with a suffix in powers of 1024 (`512M`, `8GiB`). Applies to SQL, `serve` and `mcp` too. |
 
 ## Subcommands
@@ -39,11 +42,13 @@ Available on every subcommand (clap `global = true`).
 | `info <path>` | `path` | — | Quick source info: path, format, engine, size (a table directory: the files under it), row count, column count. |
 | `engines` | — | — | List the engine backends compiled into this binary and their capabilities. |
 | `drift <dir>` | `dir` | `--ref <file>`, `--fail-on <kinds>`, `-o table\|json` | The schema variants across a directory of Parquet files, read from their footers with no row read: which files and partitions hold each, how each differs from a reference, and every column the files give more than one type. Exits 3 on a kind `--fail-on` names. See [Schema drift across a directory](#schema-drift-across-a-directory). |
+| `lineage <table>` | `table` | `--lineage-from` (global), `-o table\|json` | The jobs that wrote the table and the jobs that read it, as the lineage server `--lineage-from` names knows them, by the name Lakeleto's own events give the table. A table the server has no record of is said so, with exit 0. See [Lineage beside a table](#lineage-beside-a-table). **Needs the `openlineage` feature** (in the release binaries from 0.7.0). |
+| `observe <table>` | `table` | `--monitor <slug>` (required), `--pulse <url>` (or `DONEYET_API_URL`), `--at-now`, `-o table\|json` | Send the table's row count, size and last change to a Pulse monitor, from its metadata only. The token is `DONEYET_ADMIN_TOKEN`'s. See [Pulse observations](#pulse-observations). **Needs the `observe` feature** (in the release binaries from 0.7.0). |
 | `query <sql>` | `sql` | `--file <path>`, `--table <NAME=PATH>` (repeatable) | Run read-only SQL over one or more tables. Needs `--engine sql` (`--features sql`) or `--engine remote`. `--file` registers the source as table `t`; `--table name=path` registers a named table. Rejects non-`SELECT`/`WITH`/`EXPLAIN`. |
 | `create-table <name>` | `name` | `--write-dir <dir>` (env `LAKELETO_WRITE_DIR`), `--sql <sql>` or `--sql-file <file>`, `--file <path>`, `--table <NAME=PATH>` (repeatable), or `--check-report <file>…` | Write a query's result, a copy of one table, or `check -o json` reports as rows ([Check reports as a table](#check-reports-as-a-table)), as a **new** Parquet table at `<write-dir>/<name>.parquet`. Never replaces anything: a name that exists is refused (exit 1). Streams to disk, with no row cap. See [New tables](#new-tables). **Needs `--features parquet-out`**, as the release binaries have. |
 | `serve` | — | see [`serve` flags](#serve-flags) | Serve the HTTP/JSON API + embedded SPA. **Needs `--features serve`.** |
 | `open <path>` | `path` | `--addr`, `--default-scan`, `--token`, `--root` | Start the server and launch a browser tab deep-linked to `path` (`?path=`). **Needs `--features serve`.** |
-| `mcp` | — | see [`mcp` flags](#mcp-flags) | Serve the tables to an AI agent over the Model Context Protocol, on stdin and stdout: the read-only tools in [`mcp` tools](#mcp-tools). An MCP client starts it. **Needs `--features mcp`.** |
+| `mcp` | — | see [`mcp` flags](#mcp-flags) | Serve the tables to an AI agent over the Model Context Protocol, on stdin and stdout: the read-only tools in [`mcp` tools](#mcp-tools). An MCP client starts it. `serve` answers the same tools at `POST /v1/mcp`: see [MCP over HTTP](#mcp-over-http). **Needs `--features mcp`.** |
 | `flight` | — | see [`flight` flags](#flight-flags) | Serve the tables named with `--table` to Flight SQL clients (ADBC in Python, R, Go and Java; JDBC tools; notebooks), read-only, over gRPC. See [Flight SQL server](#flight-sql-server). **Needs `--features flight`.** |
 
 `query` on `--engine local` is an error (the local reader has no SQL planner). Without
@@ -58,15 +63,44 @@ The `serve` subcommand exists only when built with `--features serve`.
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
 | `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
-| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened, by the kernel or by the opened file's own path on Linux and macOS: see [What `--root` confines](#what---root-confines). |
+| `--allowed-host <NAME>` | `LAKELETO_ALLOWED_HOSTS` (comma-separated) | none | With no `--token`, also answer requests addressed to this host name. Repeatable. A name alone (`lakeleto.internal`): no scheme, port or wildcard. Ignored with a `--token`. See [Which names a server with no token answers](#which-names-a-server-with-no-token-answers). |
+| `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. A relative path is taken from it, not from where the server was started. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened, by the kernel or by the opened file's own path on Linux and macOS: see [What `--root` confines](#what---root-confines). |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
 | `--workspace-remote-token <tok>` | `LAKELETO_WORKSPACE_REMOTE_TOKEN` | unset | Bearer token for `--workspace-remote`. |
 | `--write-dir <dir>` | — (deliberately no env var) | unset (**creates no tables**) | Let the API write **new** tables under `<dir>`: `POST /v1/tables` and saving a run as a table. With `--root`, `<dir>` must be inside it. A table is never replaced. See [New tables](#new-tables). |
 | `--stream-max-time <SECONDS>` | `LAKELETO_STREAM_MAX_TIME` | unset (**no limit**) | How long a streamed query may take to deliver in all, its client reading or not, before it is cut as a stalled one is: 1 to 86400. Unset, a client that keeps reading, however slowly, keeps its stream's place for as long as its answer takes. See [the query limits](#serve-httpjson-endpoints). |
 | `--stream-stall <SECONDS>` | `LAKELETO_STREAM_STALL` | `60` | How long a streamed query waits for a client that stays connected and reads none of it, before the stream is cut and its place given back: 1 to 3600. There is no "never": a stalled reader holds one of the 16 stream places until it is up. See [the query limits](#serve-httpjson-endpoints). |
+| `--otlp-endpoint <url>` | — | unset (**nothing is sent**) | Send a trace of each `/v1` request, and of the engine calls made for it, to this OpenTelemetry collector over OTLP/HTTP: its base URL (`http://localhost:4318`, to which `/v1/traces` is added) or its `/v1/traces` URL. `https`, or plain `http` to this machine only. Refused, before the server starts, by a build without `--features otel`, which the release binaries do not have yet. See [OpenTelemetry traces](#opentelemetry-traces). |
 
 `open` takes the same `--addr`/`--default-scan`/`--token`/`--root` flags as `serve`
-(no workspace-remote flags).
+(no workspace-remote flags, and no `--allowed-host`).
+
+#### Which names a server with no token answers
+
+A server with no `--token` answers a request only when it is addressed to an IP address
+(`127.0.0.1`, `[::1]`, `192.168.1.20`, any other), to `localhost` or a name under `.localhost`,
+to the name in `--addr` if it has one, or to a name listed with `--allowed-host`. Anything else
+is a `403` naming the flag, on every route: the UI and `/healthz` too.
+
+This is the server's guard against DNS rebinding. A web page on a name its author controls can
+point that name at `127.0.0.1` after the page loads; the browser then treats the server as the
+page's own origin, and would hand the page whatever `/v1/*` answers, every file under `--root`
+included. The browser still sends the page's name as `Host`, and that is what is refused. An IP
+address cannot be rebound, and browsers keep `localhost` and its subdomains on the machine.
+
+A server with a `--token` answers any name: a page that rebound a name has no token.
+
+What needs a name listed, on a server with no token:
+
+- a container or pod reached by its service name (`http://lakeleto:8080` from another container
+  in the same compose project or cluster): `--allowed-host lakeleto`;
+- a name in `/etc/hosts` or on the LAN (`http://nas.local:8080`): `--allowed-host nas.local`;
+- a reverse proxy that passes the client's `Host` through: the name clients use. A proxy that
+  sends its own upstream address as `Host` (an IP, or `localhost`) needs nothing.
+
+A tokenless server reached by a name beyond your own machine is open to whoever reaches it;
+`--token` is what closes it. The name a request was addressed to is checked whether it came as
+`Host` or as the authority of an HTTP/2 or absolute-form request.
 
 ### `mcp` flags
 
@@ -85,6 +119,18 @@ build has, as `serve` does; the global `--engine`, `--remote-url` and `-o` flags
 
 `serve`, `open` and `mcp` take `--root <dir>`. Every read is then confined to `<dir>`:
 
+- **A relative path is the root's.** `sales/orders.parquet` names `<dir>/sales/orders.parquet`
+  on every route and tool that takes a path, wherever the server was started, and one that climbs
+  out (`../orders.parquet`) is refused as any path outside is. An absolute path is read as given,
+  and confined. Without `--root`, a relative path is the working directory's. Over HTTP since
+  protocol `1.12`: before it, `serve` read a relative path from its working directory.
+- **A path sent back is named from the root too,** so an answer doesn't say where the root sits
+  on the server's machine. A listing's folder, its parent and each entry (`/v1/list`, MCP's
+  `list`) are `sub`, `.` and `sub/a.csv` however the folder was asked for, relatively, absolutely
+  or through a link; the root itself is `.` and has no parent. `/v1/info`'s `path` and
+  `/v1/drift`'s `dataset` are named the same way. Since protocol `1.13`; before, they were
+  absolute. What the server keeps for later names a table absolutely still: a workspace run's
+  source, a new table's origin and a table's name in the lineage events it sends.
 - **When a read is planned,** its path is resolved, links and all, and must lie under the root.
   Anything else, and every object-store, database and catalog reference, is refused uniformly
   (`403`, or a `forbidden` error over MCP), whether or not it exists. A single file, and the data
@@ -134,7 +180,8 @@ build has, as `serve` does; the global `--engine`, `--remote-url` and `-o` flags
 
 ### `flight` flags
 
-The `flight` subcommand exists only when built with `--features flight`. It reads with the build's
+The `flight` subcommand exists only when built with `--features flight`, as the release binaries
+are from 0.7.0. It reads with the build's
 engines, its statements run by the SQL engine; `--remote-url` is refused, and `-o` and `--out` don't
 apply.
 
@@ -179,12 +226,60 @@ catalog), `not_found`, `query` (the SQL failed, or wrote and was refused), `dead
 a feature), `too_large`, `remote`, `invalid_arguments` and `failed`. A malformed request, an unknown tool or an unknown
 method is a JSON-RPC error instead (`-32602`, `-32601`).
 
+### MCP over HTTP
+
+A `serve` built with the `mcp` feature answers the same tools at `POST /v1/mcp`, on MCP's
+streamable HTTP transport (protocol `1.11`), so an agent can reach a running server rather than
+start a process of its own. Every message is read as `lakeleto mcp` reads a line: the same tools,
+the same results and refusals. One answer differs: a call its client cancels is answered at once
+with a `cancelled` refusal, which the client sets aside, where `lakeleto mcp` sends nothing,
+since the transport answers every request.
+
+- **Access.** It is a `/v1` route: under the server's `--token` (as `Authorization: Bearer`; the
+  `?token=` form only on a loopback bind) and confined to its `--root`. A relative `path` is
+  taken from the root, as over stdio and on every route.
+- **Limits.** Those of `lakeleto mcp` when no flag is given: 1,000 rows and 32 KiB of JSON a call,
+  and a 30-second deadline. `profile` scans the server's `--default-scan`. Eight calls run at
+  once, and a ninth is answered `busy`. A `query` also takes one of the server's places for
+  queries, waiting up to 10 seconds, so an agent runs no more SQL at once than the web app may.
+- **One message per request.** The body is one JSON-RPC message, as `Content-Type:
+  application/json` (`415` otherwise). A request is answered `200` with its JSON-RPC response as
+  `application/json`. A notification or a response is accepted `202` with no body. A message
+  that can't be read as a request (not JSON, a batch, an `id` that isn't a string or number) is a
+  `400` carrying a JSON-RPC error with a `null` id.
+- **Revisions.** `2025-03-26` to `2025-11-25`, the ones with this transport. A client asking
+  `initialize` for `2024-11-05` is offered `2025-11-25`. A request naming any other revision in
+  `MCP-Protocol-Version` is a `400`; one naming none is taken as `2025-03-26`, as the transport
+  says.
+- **No stream, and a session only for cancelling.** A `GET` (the transport's server-to-client
+  stream) and a `DELETE` (ending a session) are `405`. `initialize` is answered with an
+  `Mcp-Session-Id` no one can guess (128 random bits), and a client sends it back on each request,
+  as the transport says. A `notifications/cancelled` sent with it stops the call its `requestId`
+  names among that session's calls, a `query` waiting for a place included: the call is answered
+  `cancelled` at once, and its engine stops at its next check, keeping its place until then. Request
+  ids repeat across clients, so a cancellation sent without a session does nothing. In a session,
+  an `id` names one running call at a time; a second is refused, as over stdio. The server keeps
+  nothing else for a session: it takes any `Mcp-Session-Id` of up to 128 visible ASCII characters
+  (`400` otherwise), and requests with none. A call also stops at its deadline, or when its client
+  closes the connection.
+- **From a web page.** A request with an `Origin` header is answered only when the origin is the
+  server's own, as `Host` names it, and, on a loopback bind, only by a loopback name
+  (`localhost`, `127.0.0.1`, `[::1]`). Otherwise it is a `403`. This is the transport's guard
+  against a page that rebinds its own name to `127.0.0.1`. Agents and proxies send no `Origin`.
+  Off loopback, a page is stopped by the server's token, or, on a server with none, by the
+  [names it answers](#which-names-a-server-with-no-token-answers).
+
+`examples/mcpdef/lakeleto.toml` puts [MCPdef](https://github.com/lucheeseng827/mcpdef) in front
+of the route. MCPdef holds the server's token, allows only the read tools, and keeps its own audit
+log of each call. It has not yet been run through `mcpdef validate`.
+
 ## Supported inputs
 
 Format detection order (`src/source.rs`): **object-store URI → directory shape →
 extension → magic bytes**. Override with `--format` / `?format=` (accepts
 `parquet`/`pq`, `csv`, `tsv`, `json`/`ndjson`/`jsonl`/`geojson`, `arrow`/`arrows`/`feather`/`ipc`,
-`text`/`txt`/`data`/`dat`, `arff`, `excel`/`xlsx`/`xls`/`ods`, `xml`, `iceberg`).
+`text`/`txt`/`data`/`dat`, `arff`, `excel`/`xlsx`/`xls`/`ods`, `xml`, `avro`,
+`msgpack`/`messagepack`/`mpk`, `cbor`, `yaml`/`yml`, `iceberg`).
 
 When Lakeleto chooses how to read a file — a separator it sniffed, a header it found or did not,
 lines it skipped, the sheet it read — `schema` says so on a `read as:` line, and `/v1/schema`
@@ -196,13 +291,15 @@ header) has none.
 | `.parquet` / `.pq` file | extension, or `PAR1` magic bytes when the extension is unknown | local (default): pages compressed with Snappy, gzip or LZ4 in every build, zstd (Polars' default) and Brotli with `--features compression`, and zstd with `iceberg` too; a codec the build lacks is refused, naming the feature. `schema`, `info` and `profile --fast` read only the footer, so they read any codec. |
 | `.csv` file | extension. Comma-separated under a header; when commas do not split its lines and `;`, a tab or `|` does, that is the separator (Europe's CSV, `winequality-red.csv`), and a row whose every field is empty is skipped (a comma CSV keeps it, as nulls). Text whose first 64 KiB is not UTF-8 is read as Windows-1252; a byte past them that is not UTF-8, in a file whose first 64 KiB are, fails the read. | local (default); `sql` natively for a comma CSV, through the local reader otherwise |
 | `.tsv` file | extension (read tab-delimited); `--format tsv` forces tab for any name | local (default) |
-| Plain-text table: `.data`, `.test`, `.txt`, `.dat` | extension; the separator (`,` `;` tab `\|`, or runs of spaces and tabs), the header (text over columns of numbers; `column_1`… when there is none), lines before the table, spaces after each separator and `?` as missing are sniffed from the first 64 KiB, as the UCI repository writes its files. Text that splits into no table is refused. A row whose every field is empty or `?` is skipped, as the UCI files' trailing `;;;;` rows are. A listing (the browser, `/v1/list`, MCP's `list`) shows a `.txt` or `.dat` only in a folder that holds no other table. | local (default); `sql` through the local reader |
+| Plain-text table: `.data`, `.test`, `.txt`, `.dat` | extension; the separator (`,` `;` tab `\|`, or runs of spaces and tabs), the header (text over columns of numbers; `column_1`… when there is none), lines before the table, spaces after each separator and `?` as missing are sniffed from the first 64 KiB, as the UCI repository writes its files. Text that splits into no table is refused. A row whose every field is empty or `?` is skipped, as the UCI files' trailing `;;;;` rows are. A listing (the browser, `/v1/list`, MCP's `list`) shows a `.txt` or `.dat` only in a folder that holds no other table, as it does a YAML file. | local (default); `sql` through the local reader |
 | Weka ARFF: `.arff` | extension; the header declares each column: `numeric`/`real` → Float64, `integer` → Int64, nominal (`{a,b}`) and `string` → text, `date` in ARFF's default form → Timestamp. Dense and sparse rows, `?` missing. | local (default); `sql` through the local reader |
 | Spreadsheet: `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | extension; the first sheet with cells, its header the widest row of text above the typed rows (a title above it is skipped; a row of text below it is data; of two as wide, the first), or the first row when text runs past ten rows or makes up the sheet, each column typed by its cells (whole numbers Int64, numbers Float64, dates Timestamp, booleans, mixed → text). Read whole: a file over 512 MiB is refused, and so is a `.xlsx`, `.xlsm`, `.xlsb` or `.ods` whose ZIP directory declares more than 512 MiB inflated. A member that inflates past the size it declares is refused as it is read, so a file cannot understate its way past the limit. A sheet is held as a grid of every cell from its first value to its last (and an `.xls` or `.ods` as all its sheets at once, with a grid of formulas each): grids over 256 MiB are built only when at least one cell in four holds a value, so a sheet of a few values far apart is refused before its grid is built, naming its cells and values. In an `.xls`, `.xlsx`, `.xlsm` or `.xlsb`, a cell is counted once however often the file writes it (a formula's string value, or a record or `<c>` written again to the same cell), as calamine builds it once, and a sheet spanning more cells than calamine builds (100,000,000 cells in calamine 0.39) is refused as too large; an `.ods` writes each cell once, in order. The text the cells hold counts toward the 256 MiB, and past it they may hold at most four times the sum of the text the file writes and 32 bytes (a cell, on 64-bit) for each cell it writes a string into: a long shared string copied into many cells, or a run of spaces an `.ods` makes from a count, is refused before it is copied. The text of an `.xls`'s formulas, which calamine renders from their tokens when it opens one, is not counted yet. A file is read as the format its bytes are, whatever its extension. A workbook file is parsed once a version: its schema, the grid's windows and SQL's passes read the sheet parsed the first time, and requests that arrive together wait for the one parse. Up to 256 MiB of parsed sheets are kept, the least recently used dropped first; a sheet heavier than that is parsed for each read. A workbook on an object store is fetched whole, by its version, and kept as a file is; one the store reports larger than 512 MiB is refused before it is fetched. A read of a kept workbook asks the store for its version and fetches its first byte, so a credential that can no longer fetch the object (an S3 `GET` refused, say, while its `HEAD` is not, as for an SSE-KMS object once `kms:Decrypt` is withdrawn) is refused rather than read from what was kept. | `--features excel` (the release binaries have it); `sql` through the local reader |
 | XML: `.xml` | extension, or `--format xml` / `?format=xml` for a feed (`.rss`, `.atom`); the rows are an element that repeats: from the root down, through elements wrapping a single child, to the first element whose children include a name that repeats, its most frequent child (an Atom feed's `<entry>`, a Socrata export's inner `<row>`), or where none repeats the child holding the most, and an element holding no elements below its children is one row. The columns are a row's attributes, and each element inside it by its path from the row (`address.city`), an attribute of one by the element's path and its name (`country.id`); names are local (a namespace prefix dropped, namespace declarations left out), and a name a row holds twice gets `_2`, `_3`…. A value is an element's own text, trimmed, with CDATA and character references; an element with none is null. Both are surveyed over the whole document, kept per version, so a field first seen in the last row is a column; then the rows are typed and read as CSV is (`read as:` names the rows' element and path). No entity a document declares is read, so an external one (XXE) or an expanding one fails the read; a document nested deeper than 256 elements, with more than 100,000 element paths or 16,384 columns, or whose element names or columns' paths take more than 64 MiB in all, is refused, and so is a row holding more than 16,384 values or more than 64 MiB by an estimate of what is held of it, counted as it is read (its text and attribute values, and each element's and attribute's path and 64 bytes besides). UTF-8, or Windows-1252 where the declaration names ISO-8859-1 or Windows-1252; UTF-16 and other encodings are refused by name. | `--features xml` (the release binaries have it); `sql` through the local reader |
-| A table in a ZIP: `data.zip/iris.data`, or `data.zip` alone | a path whose nearest existing ancestor is a `.zip` file names a member, through ZIPs inside it too (`outer.zip/inner.zip/t.csv`). The archive alone opens its one table — a `.txt`, `.dat` or `.test` only when it holds no other — and otherwise lists them with the paths to open. Hidden files and `__MACOSX` are skipped. The browser lists an archive as a folder. | `--features zip` (the release binaries have it). A member is inflated as it is read, each read stopping at `--max-decompressed`, and checked against its checksum; a ZIP inside one is opened in memory, under 512 MiB, once a version of the file (requests that arrive together wait for the one inflation) and kept inflated for the next read when it fits in 256 MiB of them, the least recently used dropped first — a heavier one is inflated for each read; and ZIPs inside ZIPs four deep at most: a deeper one is refused before it is inflated. Stored and deflated members are read; an encrypted one, another method, and Parquet or Arrow inside an archive (read by seeking) are refused, naming why. `--root` confines the archive. |
+| A table in a ZIP: `data.zip/iris.data`, or `data.zip` alone | a path whose nearest existing ancestor is a `.zip` file names a member, through ZIPs inside it too (`outer.zip/inner.zip/t.csv`). The archive alone opens its one table — a `.txt`, `.dat`, `.test`, `.yaml` or `.yml` only when it holds no other — and otherwise lists them with the paths to open. Hidden files and `__MACOSX` are skipped. The browser lists an archive as a folder. | `--features zip` (the release binaries have it). A member is inflated as it is read, each read stopping at `--max-decompressed`, and checked against its checksum; a ZIP inside one is opened in memory, under 512 MiB, once a version of the file (requests that arrive together wait for the one inflation) and kept inflated for the next read when it fits in 256 MiB of them, the least recently used dropped first — a heavier one is inflated for each read; and ZIPs inside ZIPs four deep at most: a deeper one is refused before it is inflated. Stored and deflated members are read; an encrypted one, another method, and Parquet or Arrow inside an archive (read by seeking) are refused, naming why. `--root` confines the archive. |
 | `.json` / `.ndjson` / `.jsonl` / `.geojson` | extension; the layout comes from the bytes — see [JSON layouts](#json-layouts) | local (default); `sql` through the local reader, streamed — from an object store too |
+| YAML, MessagePack, CBOR: `.yaml` / `.yml`, `.msgpack` / `.mpk`, `.cbor` | extension, or for CBOR its self-describe tag (`d9 d9 f7`) when the extension is unknown. Each is turned into JSON text as it is read and read as JSON is, so every [JSON layout](#json-layouts), `--json-path` and `--flatten` apply; one value, or YAML documents, MessagePack values or a CBOR sequence one after another, a row each. Bytes (MessagePack's and CBOR's, YAML's `!!binary`) are lower-case hex; MessagePack's timestamps and CBOR's epoch times (tag 1) RFC 3339 text in UTC, or seconds since the epoch outside the years 0000 to 9999; another MessagePack extension `{"type": n, "data": "<hex>"}`; a CBOR bignum its number, exact to 128 bits; any other CBOR tag the item it tags; `undefined` and a float that is not finite null; a CBOR simple value without a meaning `{"simple": n}`. A map key that is a number, a boolean or null is its JSON text; one that is a list or a map is refused. YAML is YAML 1.2's core schema: only `true`/`false` (any case) are booleans; a number written with a leading zero (`017`) or an underscore (`1_000`) is text; `0o17` and `0x1F` are numbers; `.nan` and `.inf` are null; dates are text; `!!binary` is hex, `!!timestamp` is refused, and other tags (`!Ref`) are dropped; anchors, aliases and merge keys (`<<`) are expanded, a map's own key over a merged one and before it; a key written twice in one map is refused; an empty document is no row. Limits: values nested deeper than 120 levels are refused; a YAML file's text may be at most 16 times its size, or 64 MiB for a smaller file, and within `--max-decompressed`, so aliases that expand past it are refused; an anchored value is kept to 100,000 parser events and 16 MiB; the YAML parser runs on a thread of its own, a chunk of input and of text at a time. | `--features yaml`, `msgpack`, `cbor` (not in the release binaries yet; a build without one says so, and a build without `yaml` does not claim `.yaml` or `.yml`, which are mostly configuration: one with it lists a YAML file only in a folder that holds no other table, and opens one as a ZIP's table only when the ZIP holds no other, as it does a `.txt`); `sql` through the local reader, streamed |
 | Arrow IPC: `.arrow` / `.feather` / `.ipc` file, `.arrows` stream | extension, or `ARROW1` magic bytes when the extension is unknown; which framing a file has, its first bytes say, whatever it is called | local (default): a file by its footer, so its row count is exact and a window reads only the record batches it covers, from an object store by ranged requests; a stream front to back. Buffers compressed with LZ4 (pyarrow's Feather default) read in every build, zstd with `--features compression`. Feather v1 is not read. `sql` natively. |
+| Avro: `.avro` Object Container File | extension, or `Obj` and the byte 1 when the extension is unknown. The file is read from its blocks. Its row count is exact, from each block's head, and a window decodes only the blocks it covers, from an object store by one ranged request; an object over 4 MiB is read front to back, and its count is not known. Blocks compressed with deflate or snappy read with `avro`, and zstandard, bzip2 and xz with `compression` too. Logical types arrive as Arrow's: decimals, dates, times, timestamps with and without a zone, and UUIDs as 16 bytes. An enum is a dictionary, and a union of a type and null is that type, nullable. A union of more types is a struct with a field for each type but null, null where the row holds null. Limits: a block is inflated to at most 64 MiB and within `--max-decompressed`; a header is read to at most 16 MiB; a schema that nests deeper than 64 levels, or whose rows or arrays' items are written in no bytes, is refused. | `--features avro` (not in the release binaries yet; a build without it says so); `sql` through the local reader, a block at a time (not DataFusion's Avro source, which inflates a block with no limit) |
 | Directory of `.parquet` files | a dir with `.parquet` files (recursive; `foo.parquet/part-*` splits and Hive `key=value` partition subdirs); `_`/`.` sidecars skipped, columns unioned, partition keys become columns | local (default) |
 | Iceberg table | a directory containing a `metadata/` subdir | `--features iceberg` |
 | `s3://` / `gs://` / `az://` URI | scheme (see below); classified by the key's extension (needs explicit `--format` if the name has no known extension) | `--features object-store` |
@@ -559,25 +656,31 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 | Feature | Turns on | Adds |
 |---|---|---|
 | *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, plain-text tables (`.data`, `.txt`…), Weka ARFF, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
-| `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg, Delta and Parquet directories through the local reader, loaded into memory for the query. |
+| `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg tables (a catalog's and a DuckLake's included) through the local reader, a data file at a time, for the columns a query names, skipping the files a filter's statistics rule out; Delta tables and Parquet directories likewise, skipping the files a filter on a partition column rules out. |
 | `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), schema evolution, statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
 | `catalog` | Iceberg REST catalogs and DuckLakes (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. A DuckLake's catalog database needs `sqlite` or `postgres` too, as the release binaries have. |
 | `object-store` | BYO-credential `s3://`/`gs://`/`az://` reads (object_store + url + futures + tokio) | Every read op over a remote URI with *your own* env credentials, zero hosted compute. Ranged Parquet reads (footer + touched row groups); JSON and CSV streamed, a request per read, and a located JSON records member by its range. With `iceberg`, a table in a store is read in place: the current snapshot's metadata and manifests are fetched, and its data files are read by ranged requests. Nothing is copied to disk. |
 | `serve` | `lakeleto serve` / `lakeleto open` (axum + rust-embed + tokio) | The HTTP/JSON `/v1/*` API and the embedded SPA (bundled via rust-embed — air-gapped). Add `sql` too for a working `POST /v1/query`. |
 | `remote` | `RemoteEngine` → the over-HTTP seam (reqwest) | `--engine remote` / `--remote-url`; a client for another `lakeleto serve` (optional). Also enables `--workspace-remote` sync in `serve`. |
-| `mcp` | `lakeleto mcp` (no new crate) | The MCP server for agents: [`mcp` tools](#mcp-tools) over stdio, read-only. Its tools read what the build's other features read. |
+| `mcp` | `lakeleto mcp` (no new crate) | The MCP server for agents: [`mcp` tools](#mcp-tools) over stdio, read-only, and with `serve`, [`POST /v1/mcp`](#mcp-over-http). Its tools read what the build's other features read. |
 | `parquet-out` | Parquet output from the CLI (no new crate) | `-o parquet`, and `--out` to a `.parquet` file. Every build writes the Arrow formats (`-o arrow`, `-o arrows`); Parquet is a feature because its writer is about 530 KB of the default build. |
 | `compression` | zstd, bzip2, xz and Brotli (zstd, bzip2, liblzma, brotli; zstd and xz are C) | `.zst`, `.bz2` and `.xz` text, zstd-compressed buffers in Arrow files, and Parquet pages compressed with zstd (Polars' default) or Brotli. gzip text, and Snappy, gzip and LZ4 Parquet, read in every build. With `sql` it adds no crate, as DataFusion links the same four. |
 | `zip` | tables inside ZIP archives (zip, crc32fast; members are inflated by flate2, which every build links) | `data.zip/iris.data`, through a ZIP inside one, or `data.zip` alone for its one table; a `.zip` listed as a folder by the browser, `/v1/list` and MCP. See [Supported inputs](#supported-inputs). |
 | `excel` | spreadsheets (calamine, which brings zip) | `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`: the first sheet with cells, its header found and its columns typed by their cells. |
 | `xml` | XML documents (quick-xml, which `excel` already links) | `.xml`, and feeds with `--format xml`: the element that repeats is the rows, its attributes and the text of what it holds the columns, typed as CSV is. No entity a document declares is read. |
+| `avro` | Avro files (arrow-avro, with none of its codecs; `snap` and `crc32fast`, which other features link) | `.avro` Object Container Files, as Spark, Kafka Connect, BigQuery exports and fastavro write them: an exact row count from the blocks, windows that decode only the blocks they cover, deflate and snappy blocks, zstandard, bzip2 and xz with `compression`. Not in the release binaries yet. |
+| `msgpack` | MessagePack files (no new crate) | `.msgpack` and `.mpk`, read as the JSON they hold: timestamps as RFC 3339 text, binary as hex. Not in the release binaries yet. |
+| `cbor` | CBOR files (no new crate) | `.cbor`, or a file that starts with CBOR's self-describe tag, read as the JSON it holds: a CBOR sequence a row an item, epoch times as RFC 3339 text, bignums as numbers. Not in the release binaries yet. |
+| `yaml` | YAML files (serde-saphyr and the four crates it brings; base64, which every build links through Arrow) | `.yaml` and `.yml`, read as the JSON they hold, as YAML 1.2: a stream a row a document, aliases and merge keys expanded within limits. Without it, `.yaml` and `.yml` are not listed as tables; with it, they are listed only in a folder that holds no other table. Not in the release binaries yet. |
 | `flight` | `lakeleto flight` (arrow-flight, tonic; brings `sql`) | The read-only [Flight SQL server](#flight-sql-server) for ADBC and JDBC clients. arrow-flight is held to the Arrow version in the lock. |
-| `openlineage` | OpenLineage events (reqwest) | `--openlineage` and `OPENLINEAGE_URL`: `check`, `diff` and exports sent as runs. Off unless an endpoint is given. See [OpenLineage events](#openlineage-events). |
+| `openlineage` | OpenLineage events (reqwest) | `--openlineage` and `OPENLINEAGE_URL`: `check`, `diff` and exports sent as runs. Off unless an endpoint is given. See [OpenLineage events](#openlineage-events). And `--lineage-from`: `lineage` and `GET /v1/lineage` ask a lineage server about a table. See [Lineage beside a table](#lineage-beside-a-table). |
+| `observe` | Pulse observations (reqwest) | `lakeleto observe`: a table's row count, size and last change sent to a Pulse monitor (doneyet's freshness and volume watch). Nothing is sent but by that command. With `openlineage`, `remote` or `catalog`, it adds no crate. See [Pulse observations](#pulse-observations). |
+| `otel` | OpenTelemetry traces from `serve` (reqwest, getrandom; brings `serve`) | `serve --otlp-endpoint`: each `/v1` request and its engine calls sent to a collector as spans. Off unless an endpoint is given. With `remote`, it adds no crate. See [OpenTelemetry traces](#opentelemetry-traces). |
 | `duckdb` | *(inert — no code)* | Nothing, and nothing is planned: the `sql` (DataFusion) engine covers what a DuckDB backend would. A no-op feature. |
 
 The release binaries and the published image are built with
-`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml`
-(`contracts`, `zip`, `excel` and `xml` from 0.6.0), and the Windows and macOS installers add `desktop`. The container image the
+`--features serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml,openlineage,observe,flight`
+(`contracts`, `zip`, `excel` and `xml` from 0.6.0, `openlineage`, `observe` and `flight` from 0.7.0), and the Windows and macOS installers add `desktop`. The container image the
 [`Dockerfile`](../Dockerfile) builds from source has
 `--features serve,sql,iceberg,object-store,catalog,mcp,compression`.
 
@@ -739,12 +842,239 @@ file is in place): `START`, then `COMPLETE` or `FAIL`.
 | A catalog table | its location, named as above | as above, with a `symlinks` facet naming it `<namespace>.<table>` in the catalog's URI, and a `catalog` facet (`iceberg` or `ducklake`, the catalog's type, name and URI, and its warehouse when that is a URI). A DuckLake's URI is its Postgres server, named by its host, without the login. Any other `metadata` (a SQLite file, a Postgres reached through a socket directory named as its host) has none: it is never sent, and the symlink's namespace is `catalog://<name>` |
 | Postgres | `postgres://<host>:<port>` | `<database>.<schema>.<table>`: the table names its schema |
 | MySQL | `mysql://<host>:<port>` | `<database>.<table>` |
-| A `diff` side at `@<snapshot>` | | its table |
+| A table at `@<snapshot>` (a `diff` side), or a mart read by `<mart>@latest` | | its table, or the mart: the version read is no part of the name. A file there by its whole name, `@` and all, is that file |
 
 No name carries a user, password or query. A table with no name in OpenLineage's naming
 conventions (SQLite), or one read through `--remote-url` by a relative path, sends no event and
 says why on stderr. The OpenLineage conventions name a local file `file://<host>`; Lakeleto uses
 `file`, as Covenant does, so the two name the same file alike.
+
+## Lineage beside a table
+
+With the `openlineage` feature, `lakeleto lineage <table>` asks a lineage server which jobs wrote a
+table and which read it. A server started with `--lineage-from` answers the same question at
+`GET /v1/lineage?path=`, which the web app shows as a table's **Lineage** view. The table is asked
+about by the name [the events Lakeleto sends](#openlineage-events) give it, so what Lakeleto's own
+checks, diffs and exports sent is found there beside what every other job sent about it.
+
+```bash
+export LAKELETO_LINEAGE_TOKEN=…                        # sent as a bearer token, never printed
+lakeleto --lineage-from marquez:https://marquez.internal lineage s3://lake/orders
+lakeleto serve --root /srv/lake --lineage-from dagron:https://dagron.internal
+```
+
+**Which server.** `--lineage-from` (or `LAKELETO_LINEAGE_FROM`) names it by its kind and its root:
+
+| Kind | What is asked | Written by | Read by |
+|---|---|---|---|
+| `marquez:<url>` | `GET <url>/api/v1/lineage?nodeId=dataset:<namespace>:<name>&depth=1`: the graph one job out from the table | the jobs with an edge into the table, each with its latest run's `state` and end (`at`) | **readers**: the jobs with an edge out of it, the same way |
+| `dagron:<url>` | `GET <url>/api/datasets/events?uri=&limit=100` (its latest updates) and `GET <url>/api/datasets?limit=500` | the workflows whose tasks updated the table, each task once, with when it last did | **subscribers**: the workflows its `on_datasets:` wakes, which is not the same as who reads it |
+
+- The root is `https`, or plain `http` only to this machine, with no user, password, query or
+  fragment, as an event endpoint is. One that breaks the rule is refused before anything is asked
+  (exit 1), and `serve` does not start.
+- `LAKELETO_LINEAGE_TOKEN`, when set, is sent as `Authorization: Bearer <key>`. Without it, Marquez
+  is sent `OPENLINEAGE_API_KEY`, the key the events go with; dagron is sent none.
+- dagron is asked by the URI it gives the table itself: `file://<path>` for a file here,
+  `<namespace>/<name>` for the rest (`s3://lake/orders`). dagron names a file it schedules with the
+  namespace `file://` where Lakeleto writes `file`; the URI is the same either way. A workflow
+  whose task writes a table declares that URI in `produces:` for its runs to be found here: a
+  mart's is its directory's, without `@latest` (see
+  [`examples/dagron/orders_mart.yaml`](../examples/dagron/orders_mart.yaml)).
+- dagron names a table's subscribers only beside the 500 tables it lists, the most recently updated
+  first. Beyond them, who subscribes is `null` (not known), never `[]` (no one), and a note says
+  so.
+- One request to Marquez, two to dagron, each waiting at most 10 seconds to connect and 30 in all.
+  No redirect is followed. An answer is read to at most 8 MiB, a side lists at most 200 jobs (a
+  note counts the rest), and a name keeps at most 512 characters.
+- Through `--remote-url`, `lineage` names a path as the server's file: an absolute path is asked
+  about as it is, and a relative one is refused.
+
+**What it answers.** `-o json` and `GET /v1/lineage` print the same:
+
+```json
+{
+  "dataset": { "namespace": "s3://lake", "name": "orders" },
+  "from": "marquez",
+  "known": true,
+  "producers": [
+    { "name": "load_orders", "namespace": "etl", "task": null, "state": "COMPLETED",
+      "at": "2026-12-01T10:00:00Z", "run_id": "870492da-ecfb-4be0-91b9-9a89ddd3db90" }
+  ],
+  "consumers": [],
+  "consumers_are": "readers",
+  "notes": []
+}
+```
+
+- `known` is `false` when the server has no record of the table by this name: Marquez's `404`, or
+  no update of it and no row for it in dagron. `producers` is then `[]`; `consumers` is `[]` from
+  Marquez, and `null` (not known) from dagron, which names subscribers only beside a table it
+  lists. That is an answer, not an error: exit 0, and `200` over HTTP.
+- `consumers` is `null` where the server cannot say; `consumers_are` says whether they are
+  `readers` (Marquez) or `subscribers` (dagron).
+- A job's keys are always there; what the server did not say is `null` (`task` is dagron's,
+  `namespace` and `state` Marquez's).
+- The text output prints the same lists, and escapes what in a name could move a terminal's
+  cursor.
+
+**Over HTTP.** `serve --lineage-from …` answers `GET /v1/lineage?path=` with the JSON above, and
+lists it in `/v1/engines`'s `endpoints`.
+- `path` is confined to `--root` as any table's is, so a path outside it, and any object-store,
+  database or catalog reference, is refused with `403` before anything is asked. It is named as
+  `/v1/export`'s run names it.
+- No row is read, and the table need not be there: a table since removed can still have a record.
+- A server without `--lineage-from` leaves the route out of `endpoints` and answers it with `501`.
+- A lineage server that cannot be reached, refuses the key, or sends something that is no answer
+  is a `502` naming it and why.
+- At most 4 lookups run at once; one asked for past them is refused with `429`, not queued.
+- The server asks with its own key, not the client's: anyone who may call the server sees what
+  the lineage server says about the tables under `--root`. A server with no `--root` asks about
+  any local path it is given, so its callers see what the key can see of every file's record.
+
+## Pulse observations
+
+With the `observe` feature, `lakeleto observe <table> --monitor <slug>` sends one observation of
+the table to a Pulse monitor: the step a pipeline runs after it writes the table, so Pulse's
+freshness and volume checks watch the table and not the job.
+
+```bash
+export DONEYET_API_URL=https://doneyet.example DONEYET_ADMIN_TOKEN=…
+lakeleto observe marts/orders@latest --monitor orders-daily
+```
+
+**What is sent.** The body Pulse's `POST /api/v1/pulse/monitors/{slug}/observe` takes, from the
+table's metadata and its listing. Nothing is read from a scan.
+- `observed_at` is when the table last changed: a table format's commit time (Iceberg, Delta), or
+  else the latest modification of its files. That is the watermark Pulse's freshness check reads,
+  so a pipeline that runs but writes nothing shows as stale.
+- `row_count` is the count a format keeps in its own metadata: Parquet, Arrow and Avro files,
+  Iceberg net of position deletes, Delta. A CSV or JSON file, or an Iceberg table with equality
+  deletes, has none, and nothing is counted to make one.
+- `byte_size` is the size of the table's files, when every one's size is known.
+- A field the table cannot tell is left out, and the output says why. Nothing is estimated:
+  Pulse's volume check skips an observation with no count, where an invented one would trip it.
+- A table whose last change is not known (a database's, say) is refused, as an
+  observation stamped with the time of the run would call it fresh when nobody knows.
+  `--at-now` leaves `observed_at` out instead, for Pulse to stamp with its own clock: for such a
+  table, or a step that has just written the table.
+
+**Where, and with what.**
+- The server is `--pulse <url>`, or `DONEYET_API_URL`, the variable doneyet's own CLI reads: the
+  bare address, without `/api/v1`. `https` anywhere, plain `http` only to this machine, and no
+  credentials, query or fragment in it, as for [OpenLineage events](#openlineage-events). A
+  redirect is not followed.
+- The token is `DONEYET_ADMIN_TOKEN`'s, sent as a bearer token: a workspace owner's or admin's,
+  or a workspace token. It is never a flag, which would put it in argv, and it is never printed.
+  Pulse takes no observation without one, so its absence is refused before the table is read.
+- The slug is sent as one path segment, every character but letters, digits and `-_.~`
+  percent-encoded; `.` and `..`, which a client would resolve away, are refused.
+
+**Output and exit.** `-o table` (the default) prints each field as sent, or why it was not;
+`-o json` prints `{"monitor", "pulse", "sent", "not_sent"}`, `not_sent` naming each field left
+out and why. Exit 0 once Pulse has taken it. Anything Pulse refuses is an error naming the
+status and what it most likely means (`401` the token, `403` its role, `404` the slug or the
+address), never the token or the response's body.
+
+**In a dagron workflow.** [`examples/dagron/orders_mart.yaml`](../examples/dagron/orders_mart.yaml)
+is a mart refresh as three dagron tasks:
+- `check --max-age`: the landing data is fresh, or the run stops;
+- `create-table --version`: a new version, promoted only when it passes. It declares
+  `produces: ["file:///srv/lake/marts/orders_daily"]`, the URI `lineage` asks dagron about;
+- `observe` of the mart's `@latest`, its token a dagron secret.
+
+A refused version exits 3, so `observe` does not run, and Pulse sees a mart that did not move.
+
+## OpenTelemetry traces
+
+With the `otel` feature, `serve --otlp-endpoint <url>` sends a trace of each `/v1` request to an
+OpenTelemetry collector (the OpenTelemetry Collector, Jaeger, Tempo, or any service that takes
+OTLP over HTTP). **Nothing is sent unless the flag is given**: no default and no environment
+variable names a collector.
+
+**Where to.**
+- `<url>` is the collector's base URL, `http://localhost:4318` for a collector on this machine,
+  and spans go to its `/v1/traces`. A URL that already ends with `/v1/traces` is used as it is.
+- It is `https`, or plain `http` only to this machine (`localhost`, `127.0.0.1`, `::1`), and
+  carries no user, password, query or fragment, since a URL is argv. One that breaks the rule is
+  refused before the server starts (exit 1), and the refusal does not repeat the URL.
+- A redirect is not followed. A proxy the environment names is used for the network, never for this
+  machine. Each batch waits at most 5 seconds to connect and 10 in all.
+- The `OTEL_EXPORTER_OTLP_*` variables are not read yet.
+
+**What is sent.**
+- Each `/v1` request is a span of kind `SERVER` named `<method> <route>`, `GET /v1/rows` say. The
+  route is the one the server declares (`/v1/workspaces/{id}`), never the path asked for; a path
+  the server has no route for is named by its method alone. The SPA and `/healthz` are not traced.
+- It carries `http.request.method`, `http.route` and `http.response.status_code`. A `5xx` makes it
+  an error, with `error.type` the status. It ends when the response's last byte is sent, or when
+  the client goes away, so a streamed answer is timed to its end.
+- Each engine call made for it is a span of kind `INTERNAL` under it, named `engine.<call>`
+  (`engine.scan`, `engine.query`, `engine.schema`…), carrying `lakeleto.engine`, the engine's name.
+  A call that fails is an error, with `error.type` the kind of failure (`Io`, `Query`,
+  `TooLarge`…), never its message. A streamed query's span ends when its stream does.
+- **No path, query string, filter value, SQL, column name or error message is sent**, nor any
+  row. A span carries the service (`service.name` `lakeleto`, `service.version`), its times, and
+  the attributes above.
+- Spans are sent as OTLP/HTTP JSON, in batches of at most 512, at least every 5 seconds, by one
+  thread. At most 2,048 wait while a collector is slow or down; past that they are dropped and
+  counted. A collector that fails is a warning on stderr, at most one a minute, never a request
+  that fails. A stopping server sends what it holds, waiting at most 5 seconds.
+
+**Whose trace.** A request that carries a W3C `traceparent` header continues its caller's trace,
+its span under the caller's. One whose caller is not recording (`sampled` off) is not recorded
+here either. Any other request, a `traceparent` that does not read as W3C's included, starts a
+trace of its own. Every request is recorded otherwise: there is no sampling of Lakeleto's own yet.
+`tracestate` is not read or passed on.
+
+`lakeleto serve` reads with its own engines; it does not read through `--remote-url`. A
+program that serves Lakeleto's API over the library's remote engine (`RemoteEngine`) passes
+the trace on: each request the remote engine sends carries a `traceparent` naming the engine
+call it is made for, so a traced server at the other end records its spans in the same trace,
+under that call, and one asked for a caller not recording records nothing either. The header is
+written from the ids read, never copied from the request, and is sent only while the request
+is being traced.
+
+## Deep links
+
+A deep link is the web app's address with a table in it: `lakeleto open` points the browser at
+one, and any tool can write one to open a table it made or watches (a run's outputs, a catalog
+entry, an incident). This is the contract, **version 1**:
+
+```text
+{server}/?path={reference}
+```
+
+- **`server`** is the address the web app is served at: `http://127.0.0.1:8080`, or a prefix
+  behind a proxy (`https://lake.example/lakeleto`). No credentials, query or fragment.
+- **`path`** is any reference the `/v1` routes take, as it is given to them, percent-encoded
+  whole: everything but `A–Z a–z 0–9 - _ . ~ /`, so `+` is `%2B` and a space `%20` (a query
+  string reads a bare `+` as a space). What rides inside it stays inside it:
+  - a version: `marts/orders@latest`, `s3://lake/orders@4821903`,
+    `catalog://prod/sales/orders@2026-12-01T00:00:00Z`;
+  - a database URI's table: `sqlite:///srv/shop.db?table=orders` is
+    `?path=sqlite%3A///srv/shop.db%3Ftable%3Dorders`.
+- **A relative reference is the server's**, as on every route: taken from its `--root`, or else
+  from the folder it was started in. A tool writes the reference as the server should read it,
+  never made absolute against the folder the tool runs in. (`lakeleto open` makes its file
+  absolute because it starts the server itself, there.)
+- **No credentials, ever.** A reference with a password in it (in the URI's userinfo, or a
+  `password`, `pwd`, `secret` or `token` in its query) is no link: a link is pasted, logged and
+  kept in history. `lakeleto open` refuses one.
+- **`v`** is the contract's version. A version-1 link carries none; the web app reads `v=1` as
+  version 1, and opens nothing from a link with any other `v`, saying it was made for another
+  version, rather than reading a later contract as this one.
+- **What else the app reads:** `api=<server>` points the app at a Lakeleto served elsewhere (the
+  connect dialog's address), and `#token=` is a token someone chose to share. Neither is the
+  link's: a tool never writes a token into a link. Any other parameter is ignored, and the first
+  `path` wins.
+- **Once.** The app opens the link with the first workspace it loads, as that workspace's active
+  tab, then takes `path` and `v` out of the address, so a reload does not open it again.
+
+The cases every emitter and the app agree on are `frontend/test/fixtures/deep-links.json`:
+Lakeleto's Rust tests write each reference's link from it (`lakeleto::link::deep_link`), and the
+web app's read each link back to its reference. A tool that writes links can test against the
+same file. A change that would read a version-1 link differently is version 2.
 
 ## `serve` HTTP/JSON endpoints
 
@@ -797,17 +1127,19 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/healthz` | Liveness (`ok`); always open, even with a token. |
 | `GET` | `/v1/engines` | The protocol version, what each engine does, the server's limits, and the endpoints it answers (see [below](#the-protocol-version-and-v1engines)). |
 | `GET` | `/v1/schema?path=&format=` | Columns, types, nullability, row count, and `read_as` when Lakeleto chose how to read the file (a sniffed separator or header, the sheet it read). `path` may name a table inside a ZIP: `d.zip/data/t.csv`. |
-| `GET` | `/v1/info?path=&format=` | Format (`ducklake` for a DuckLake table), engine, size, rows, columns. |
+| `GET` | `/v1/info?path=&format=` | Format (`ducklake` for a DuckLake table), engine, size, rows, columns. Under `--root`, `path` is named from the root. |
 | `GET` | `/v1/preview?path=&limit=&format=` | First N rows (default 50) as `{ columns, rows }`, or Arrow IPC (see below). |
 | `GET` | `/v1/profile?path=&scan=&format=&distributions=` | Per-column null %, distinct, min/max and [distribution](#distributions) (`scan=0` = Parquet footer fast path, with no distribution; `distributions=false` leaves them out). |
-| `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
+| `GET` | `/v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b` | Grid window: filter → sort (nulls last either way; a database table's as its database orders them) → page → project. `limit` clamped to 10000. Arrow IPC on request (see below). |
 | `GET` | `/v1/stats?path=&filter=col:op:value` | Column profile, distributions included, over the **filtered** view. |
+| `GET` | `/v1/files?path=&format=` | The data files a table is read from: how many (`files`), their bytes (`bytes`) and when the table last changed (`updated_ms`, milliseconds since the epoch), each `null` when unknown, and no paths. What `lakeleto check` gates files and freshness on through `--remote-url`. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/drift?path=&ref=` | The schema variants across a directory of Parquet files: the report `lakeleto drift -o json` prints (see [below](#schema-drift-across-a-directory)). |
 | `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
 | `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
-| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat` is listed only in a folder with no other table. |
+| `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). Under `--root`, `dir`, `parent` and each entry's `path` are [named from the root](#what---root-confines) (`.` for the root, with no `parent`). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat`, or a YAML file, is listed only in a folder with no other table. |
 | `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
+| `GET` | `/v1/lineage?path=` | Which jobs wrote the table and which read it, from the lineage server `--lineage-from` names: what `lakeleto lineage -o json` prints (see [Lineage beside a table](#lineage-beside-a-table)). Only on a server with one. |
 | `POST` | `/v1/query` | `{ sql, file?, tables[] }` → `{ columns, rows }`, or Arrow IPC (see below). Needs `sql`, or over database tables `sqlite`, `postgres` or `mysql`. |
 
 Every endpoint that reads a source also takes `json_path=` and `flatten=` (as the `--json-path` and
@@ -883,7 +1215,7 @@ two tables. The web app's **Diff** view is built on it.
 Filter ops: `eq ne lt le gt ge contains notcontains startswith endswith in isnull notnull`
 (aliases `= != < <= > >= ~ !~ ^ $`); `in` takes a comma-separated list (`status:in:new,open`).
 With `sql`, sort/filter/count are pushed into DataFusion and are exact over the whole table; an
-Iceberg or Delta table or a Parquet directory is read into memory whole for it first. A database
+Iceberg or Delta table or a Parquet directory is read a data file at a time. A database
 table's are pushed into the database's own SQL. Without `sql` the local reader works over a
 bounded set (`scan_cap`, default 200k) and the response's `bounded` flag marks a partial view. Either way a window is the same on every request: unsorted rows come
 in file order, and rows with equal sort keys in file order too, so consecutive pages meet
@@ -984,13 +1316,13 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.5`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.13`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
 doesn't know.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.5`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.13`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
@@ -1001,13 +1333,22 @@ a profile: `histogram` and `top_values`, each absent when the profile has none t
 `values`, the count a share of the column is over; [`viz`](#a-saved-querys-chart) on a saved
 query; and [a saved query's export](#a-saved-querys-export). `1.5` added [marts](#marts): a
 path ending in `@latest` names a mart's latest promoted version on every route, a mart's
-unpromoted version is a `403`, and an export of a version carries `lakeleto-mart`. It is the
-one minor that changed what a path means: a file literally named `…@latest` is no longer read by
-that name, and a directory holding a mart is no longer read as one table. `1.6` added
+unpromoted version is a `403`, and an export of a version carries `lakeleto-mart`. It changed
+what a path means: a file literally named `…@latest` is no longer read by that name, and a
+directory holding a mart is no longer read as one table. `1.6` added
 [`GET /v1/mart`](#a-marts-versions) and `format: "mart"` in a listing. `1.7` added
 [`HEAD /v1/export`](#following-a-mart-head-and-etag), which reads no row, and a mart version's
 `ETag` on its export. `1.8` added [`GET /v1/drift`](#schema-drift-across-a-directory), the
-schema variants across a directory's files.
+schema variants across a directory's files. `1.9` added `GET /v1/files`, a table's files, bytes
+and last change, which `check --remote-url` gates on. `1.10` added
+[`GET /v1/lineage`](#lineage-beside-a-table), on a server with a lineage server to ask. `1.11`
+added [`POST /v1/mcp`](#mcp-over-http), MCP on the server's own port. `1.12` is the other minor
+that changed what a path means: under `--root`, a relative path is
+[the root's](#what---root-confines) on every route, where it was the server's working
+directory's, and [`GET /v1/mart`](#a-marts-versions) names a mart and its versions from the root.
+`1.13` names the other paths a server under `--root` sends back from the root too: a listing's
+folder, parent and entries, `/v1/info`'s `path` and `/v1/drift`'s `dataset`, where they were
+absolute. Each part is a number: `1.10` is after `1.9`.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -1019,8 +1360,8 @@ schema variants across a directory's files.
 | `engine` | The read engine's entry, also first in `engines`. |
 | `sql_available` | Whether it runs SQL over files. |
 | `ee` | Whether it is a Lakeleto Cloud (`ee`) build. |
-| `limits` | The caps it enforces: export rows and bytes, query rows (and the default), workspace run rows, database connections per workspace (`null` for unlimited). |
-| `endpoints` | The endpoints it answers. `POST /v1/query` is left out when no engine runs SQL, and the two [new-table](#new-tables) endpoints when it has no `--write-dir`. |
+| `limits` | The caps it enforces: export rows and bytes, query rows (and the default), workspace run rows, and `max_db_connections`, which is always `null`: a workspace connects to as many databases as it holds. 0.6 builds reported `2`. |
+| `endpoints` | The endpoints it answers. `POST /v1/query` is left out when no engine runs SQL, the two [new-table](#new-tables) endpoints when it has no `--write-dir`, and [`GET /v1/lineage`](#lineage-beside-a-table) when it has no `--lineage-from`. |
 | `writes` | Present only when the server was started with `--write-dir`: `{dir, max_rows, max_bytes}`, where new tables go and how big one may be. Absent, the server creates no tables. |
 
 One set of rules, which the CLI shares, decides which engine answers a request: a database table
@@ -1063,15 +1404,39 @@ it, pointed at any server that speaks the contract:
 | trait method | request it makes | encoding |
 |---|---|---|
 | `schema` | `GET /v1/schema?path=&format=` | JSON |
-| `profile` | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON |
+| `profile`, and `stats` with no filter | `GET /v1/profile?path=&format=&scan=&distributions=` | JSON |
+| `stats` with filters | `GET /v1/stats?path=&format=&filter=` | JSON |
 | `preview` | `GET /v1/preview?path=&format=&limit=` | Arrow IPC |
+| `scan` (a grid window) | `GET /v1/rows?path=&format=&offset=&limit=&sort=&desc=&filter=&cols=` | Arrow IPC, counts in `X-Lakeleto-*` headers |
+| `files` | `GET /v1/files?path=&format=` (protocol 1.9) | JSON |
 | `query` / `query_capped` | `POST /v1/query` | Arrow IPC |
+| `query_stream` | `POST /v1/query` with `"stream": true` | Arrow IPC, read a message at a time |
 | `capabilities` | `GET /v1/engines`, once | JSON |
-| `scan` | *(nothing — not implemented)* | — |
+| `metadata` | *(nothing — deliberately not served)* | — |
 
-So `GET /v1/rows` is offered by the server and **not used by this client**: grid windowing
-(filter → sort → page → project) over a remote engine answers `501`, and the grid is served by
-the local and `sql` engines.
+So a server reading through another serves the grid: a window, its filters and its sort are the
+far server's, as are a filtered column's statistics. What the client checks:
+
+- **A window is refused before it is sent if the wire would carry it as another.** A filter on a
+  column whose name holds `:`, a column to show whose name holds `,`, and a window of no rows or
+  more than the most a server returns (which it would clamp) never leave the machine. An export
+  reads a table through one window past that cap, so an export through a remote engine is still
+  refused, `501`.
+- **A window's counts must agree with its rows.** A missing or unreadable `X-Lakeleto-*` count is
+  an error, as is a body holding other than the rows its header says, or more than were asked.
+- **Statistics with filters carry no `scan_limit`**: `/v1/stats` takes none, so the far server
+  profiles every row the filters keep. With no filter, `stats` is the table's profile, which does.
+- **`files` is asked only of a server at protocol 1.9 or later.** Before it, the files stay
+  unknown, as they were; `check --remote-url` gates on them when they are known.
+- **`metadata` is not served.** Nothing calls it through a remote engine (a diff through one is
+  refused), and its columns, statistics and notes name columns a column grant could not reliably
+  withhold.
+- **A streamed query hands over each batch as it arrives.** It is read a message at a time, under
+  the request's deadline and the caller's cancel, each message held to the byte cap below before
+  it is read. An answer that ends without Arrow's end-of-stream marker, or cut inside a message,
+  is an error, never a shorter result, and a compressed answer is refused. A query with no row cap
+  returns what the server returns with none: at most its default, 10,000 rows from `serve` and the
+  plane (`limits.default_query_rows`), not every row.
 
 `--remote-url` points at **whatever speaks this contract** — a `lakeleto serve` you host, or a
 hosted plane that serves part of it. Three things follow, and each is discovered the ordinary
@@ -1090,16 +1455,18 @@ way rather than configured:
   server's own message.
 
 The client's capabilities are the server's: the formats its read engine reads, whether it runs
-SQL over files and profiles, from `GET /v1/engines`, asked once and kept. `scan` and filtered
-`stats` stay off whatever the server does, since the client doesn't implement them. A server that
+SQL over files and profiles, and whether it answers `/v1/rows` and `/v1/stats` (`scan`,
+`filtered_stats`), from `GET /v1/engines`, asked once and kept. A server that
 doesn't answer `/v1/engines` within 5 seconds, because it is down or doesn't serve that route, is
 reported as capabilities unknown, with no formats and no SQL, and asked again next time; its other
 routes are still called. `lakeleto engines --remote-url …` prints what the server says: its
 version, its protocol, and a row per engine. It fails when the server can't say.
 
 A response body over **256 MiB** is refused by the client (`Content-Length` where the server
-declares one, and the read itself where it does not), and every call — metadata and rows alike —
-reports the server's own `{"error": …}` message rather than a bare status line.
+declares one, and the read itself where it does not; a streamed answer's messages count toward
+it as they arrive), and every call — metadata and rows alike — reports the server's own
+`{"error": …}` message rather than a bare status line. A body still arriving when the request's
+deadline passes ends as a deadline, not as a transport error.
 
 ### Workspace data-plane endpoints ("Postman" workbench)
 
@@ -1328,7 +1695,10 @@ writes no record, so an unpromoted version's listing says nothing of why: the re
 does. Every record is read, once, whatever `limit` is (where `@latest` reads only down to the
 first version not withdrawn), and a version's state is told from them as `@latest` tells it; a
 record that cannot be read is an error, never a version listed as unpromoted. Under `--root` the
-mart is confined as any path is. It reads no row, so it takes none of the four places a query
+mart is confined as any path is, and `mart` and each version's `path` are relative to the root
+however the mart was asked for (`.` when the root is the mart), so a name sent back reads the same
+table on a server started anywhere with that root (protocol `1.12`; before, they were the path
+asked for). Without `--root` they are the path asked for. It reads no row, so it takes none of the four places a query
 takes. In `GET /v1/list`, a mart's directory has `format: "mart"`. Protocol `1.6`.
 
 The web app opens a mart from its file list on these versions: what `@latest` is, each version's
@@ -1341,8 +1711,9 @@ refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows
 stops at that many rows without saying so, and dagpane refuses one that may have been cut. A
 server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
 right. It is offered only while `@latest` names a version, and reads nothing else to write the
-file. The file names the server's address and the mart's path on the server, as `/v1/mart`
-gives it (the path the tab was opened by); it holds no token. The tab writes
+file. The file names the server's address and the mart's path as `/v1/mart` gives it: under
+`--root`, relative to the root, so the file reads the mart from a server started anywhere with
+that root; without one, the path the tab was opened by. It holds no token. The tab writes
 nothing: a version is withdrawn with `lakeleto create-table <mart> --withdraw <version>`.
 
 #### A mart's version on an export

@@ -1354,9 +1354,9 @@ fn dataset_surfaces_multi_key_hive_partition_columns() {
     );
 }
 
-/// SQL reads a Hive-partitioned Parquet directory through the local engine, as the grid does, so
-/// it keeps the `key=value` partition columns that `register_parquet` would drop. A plain Parquet
-/// file DataFusion scans itself, rather than holding it as a table in memory.
+/// SQL reads a Hive-partitioned Parquet directory as the local engine plans it, as the grid does,
+/// so it keeps the `key=value` partition columns that `register_parquet` would drop. A plain
+/// Parquet file DataFusion scans itself.
 #[cfg(feature = "sql")]
 #[test]
 fn sql_keeps_hive_partition_columns_and_scans_a_parquet_file_itself() {
@@ -2150,8 +2150,8 @@ fn a_sorted_sql_window_with_ties_is_the_same_on_every_run() {
 }
 
 /// A sorted window deep into a table, past the 50,000 rows a one-pass read would keep in every
-/// partition, is the one a sort of every row gives: by key, nulls after every value and first when
-/// descending, ties in the order of the source. So it is however the table is read: a CSV, and a
+/// partition, is the one a sort of every row gives: by key, nulls after every value in either
+/// direction, ties in the order of the source. So it is however the table is read: a CSV, and a
 /// Parquet file in row groups, over the 10 MiB at which DataFusion splits a file across partitions
 /// and numbered as their scans read them; an NDJSON file, streamed, alone and flattened into a
 /// view; and a directory of Parquet files, read into memory — the last three numbered on one
@@ -2283,24 +2283,19 @@ fn a_deep_sorted_sql_window_is_the_one_a_sort_of_every_row_gives() {
             ("tag", true, true),
             ("id", true, false),
         ] {
-            // Nulls compare above every value; a stable sort keeps tied rows in the file's order.
+            // Values in the direction asked, nulls after every value either way; a stable sort
+            // keeps tied rows in the file's order.
+            let by_value = |order: Ordering| if descending { order.reverse() } else { order };
             let key_order = |a: usize, b: usize| match column {
-                "grp" => grp(a).cmp(&grp(b)),
+                "grp" => by_value(grp(a).cmp(&grp(b))),
                 "tag" => match (tag(a), tag(b)) {
-                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(x), Some(y)) => by_value(x.cmp(&y)),
                     (x, y) => x.is_none().cmp(&y.is_none()),
                 },
-                _ => a.cmp(&b),
+                _ => by_value(a.cmp(&b)),
             };
             let mut want: Vec<usize> = (0..rows).filter(|&i| !filtered || grp(i) != 2).collect();
-            want.sort_by(|&a, &b| {
-                let order = key_order(a, b);
-                if descending && order != Ordering::Equal {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
+            want.sort_by(|&a, &b| key_order(a, b));
             let matched = want.len();
             // 49,850 reaches 49,950 and 49,950 reaches 50,050: read one way and the other, they
             // meet.

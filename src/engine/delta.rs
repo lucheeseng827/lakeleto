@@ -1510,9 +1510,11 @@ pub fn schema(plan: &TablePlan) -> Result<SchemaRef> {
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
-/// Reorder/pad one data-file batch to the full `target` schema: partition columns become constant
-/// arrays from this file's `partitionValues`; data columns are taken by name (cast if the Parquet
-/// type differs, null-filled if the file omits the column — schema evolution best-effort).
+/// Put one data-file batch in the shape of `target`: some of the table's columns, by name, in any
+/// order — all of them, in the table's, for the grid. A partition column is a constant array from
+/// this file's `partitionValues`; a data column is taken by name (cast if the Parquet type differs,
+/// null-filled if the file omits the column — schema evolution best-effort). The batch keeps its
+/// row count with no column at all, as a count reads it.
 pub(crate) fn project_file_batch(
     batch: &RecordBatch,
     target: &SchemaRef,
@@ -1522,13 +1524,17 @@ pub(crate) fn project_file_batch(
     let src = batch.schema();
     let n = batch.num_rows();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-    // `target` is built from `plan.schema.fields` in the same order, so they zip 1:1.
-    for (field, dfield) in target.fields().iter().zip(&plan.schema.fields) {
+    for field in target.fields() {
         let dt = field.data_type();
-        if dfield.is_partition {
+        let partition = plan
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.is_partition && f.name == *field.name());
+        if partition {
             let value = file
                 .partition_values
-                .get(&dfield.name)
+                .get(field.name())
                 .and_then(|v| v.as_deref());
             cols.push(partition_array(value, dt, n));
         } else {
@@ -1545,13 +1551,44 @@ pub(crate) fn project_file_batch(
             }
         }
     }
-    RecordBatch::try_new(target.clone(), cols).map_err(EngineError::arrow)
+    RecordBatch::try_new_with_options(
+        target.clone(),
+        cols,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(n)),
+    )
+    .map_err(EngineError::arrow)
+}
+
+/// The top-level columns of a data file whose Arrow schema is `file` that a read of `target` needs,
+/// by their indices in it: each of `target`'s data columns the file holds, by name, as
+/// [`project_file_batch`] finds them. A partition column is never read from the file.
+#[cfg(feature = "sql")]
+pub(crate) fn file_columns(
+    file: &ArrowSchema,
+    target: &ArrowSchema,
+    plan: &TablePlan,
+) -> Vec<usize> {
+    let mut read: Vec<usize> = target
+        .fields()
+        .iter()
+        .filter(|field| {
+            !plan
+                .schema
+                .fields
+                .iter()
+                .any(|f| f.is_partition && f.name == *field.name())
+        })
+        .filter_map(|field| file.index_of(field.name()).ok())
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    read
 }
 
 /// Build a length-`n` constant array for a partition column: the string value cast to the column's
 /// Arrow type (`null`-filled when the value is null/absent, or when the cast fails — best-effort,
 /// never an error so one odd partition value can't fail the whole read).
-fn partition_array(value: Option<&str>, dt: &DataType, n: usize) -> ArrayRef {
+pub(crate) fn partition_array(value: Option<&str>, dt: &DataType, n: usize) -> ArrayRef {
     match value {
         Some(v) => {
             let strings = StringArray::from(vec![v.to_string(); n]);

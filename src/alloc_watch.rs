@@ -66,6 +66,19 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+/// Count `bytes` this thread allocated as no longer its own: it hands them to another thread,
+/// which frees them. Only the YAML reader hands memory between threads.
+#[cfg(feature = "yaml")]
+pub(crate) fn handed_off(bytes: usize) {
+    shrank(bytes);
+}
+
+/// Count `bytes` another thread allocated as this one's: it was handed them, and frees them.
+#[cfg(feature = "yaml")]
+pub(crate) fn taken_over(bytes: usize) {
+    grew(bytes);
+}
+
 /// `f`'s result, and the most this thread held on the heap at once while it ran, beyond what it
 /// held when `f` began.
 pub(crate) fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {

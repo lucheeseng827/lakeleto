@@ -79,7 +79,11 @@ fn head_cli(path: &str, remote_url: Option<String>, format: Option<&str>) -> Cli
         json_path: None,
         flatten: None,
         max_decompressed: lakeleto::source::DEFAULT_MAX_DECOMPRESSED,
+        sql_memory: None,
+        spill_dir: None,
         openlineage: None,
+        #[cfg(feature = "openlineage")]
+        lineage_from: None,
         unpromoted: false,
         cmd: Cmd::Head {
             path: path.into(),

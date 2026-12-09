@@ -49,7 +49,7 @@ use apache_avro::types::Value;
 use apache_avro::Reader;
 use arrow_array::{
     new_null_array, Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, RecordBatch,
-    StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    RecordBatchOptions, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
@@ -1314,9 +1314,45 @@ pub fn target_schema(schema: &IcebergSchema, sample: &ArrowSchema) -> Result<Sch
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
+/// Where column `target` is in a data file whose Arrow schema is `src`: by its field id
+/// (`by_id`, from [`field_id_index`]), else by name. `None` when the file predates the column.
+fn source_column(src: &ArrowSchema, by_id: &HashMap<i32, usize>, target: &Field) -> Option<usize> {
+    target
+        .metadata()
+        .get("PARQUET:field_id")
+        .and_then(|v| v.parse::<i32>().ok())
+        .and_then(|id| by_id.get(&id).copied())
+        .or_else(|| {
+            src.fields()
+                .iter()
+                .position(|sf| sf.name() == target.name())
+        })
+}
+
+/// The columns of a data file whose Arrow schema is `file` that a read into `target` needs, as
+/// indices of the file's top-level columns, in the file's order: each of `target`'s columns the
+/// file has, found as [`project_batch`] finds it, and each column `ids` names by field id, as
+/// [`row_keys`] finds an equality delete's key columns. A column the file predates is not among
+/// them; [`project_batch`] fills it.
+pub fn file_columns(
+    file: &ArrowSchema,
+    target: &ArrowSchema,
+    ids: impl IntoIterator<Item = i32>,
+) -> Vec<usize> {
+    let by_id = field_id_index(file);
+    let mut columns: BTreeSet<usize> = target
+        .fields()
+        .iter()
+        .filter_map(|tf| source_column(file, &by_id, tf))
+        .collect();
+    columns.extend(ids.into_iter().filter_map(|id| by_id.get(&id).copied()));
+    columns.into_iter().collect()
+}
+
 /// Project a data-file batch onto `target` (schema evolution): match each target column to the
 /// file's by field-id (falling back to name when the file carries no field-ids), cast promoted
-/// types, and null-fill columns the file predates.
+/// types, and null-fill columns the file predates. A `target` of no columns keeps the batch's
+/// row count.
 pub fn project_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     let src = batch.schema();
     let by_id = field_id_index(&src);
@@ -1324,14 +1360,7 @@ pub fn project_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBa
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
     for tf in target.fields() {
         let want = tf.data_type();
-        let tid = tf
-            .metadata()
-            .get("PARQUET:field_id")
-            .and_then(|v| v.parse::<i32>().ok());
-        let src_idx = tid
-            .and_then(|id| by_id.get(&id).copied())
-            .or_else(|| src.fields().iter().position(|sf| sf.name() == tf.name()));
-        let col = match src_idx {
+        let col = match source_column(&src, &by_id, tf) {
             Some(i) => {
                 let c = batch.column(i).clone();
                 if c.data_type() == want {
@@ -1348,7 +1377,12 @@ pub fn project_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBa
         };
         cols.push(col);
     }
-    RecordBatch::try_new(target.clone(), cols).map_err(EngineError::arrow)
+    RecordBatch::try_new_with_options(
+        target.clone(),
+        cols,
+        &RecordBatchOptions::new().with_row_count(Some(n)),
+    )
+    .map_err(EngineError::arrow)
 }
 
 // ---- where a table's files are ----------------------------------------------------------
@@ -1979,9 +2013,17 @@ fn chunk_might_match(
     if op == FilterOp::Contains {
         return true; // substring — bounds can't prove absence
     }
-    // Under Arrow's total order NaN is the maximum, so `!=` / `>` / `>=` can be satisfied by a
-    // NaN that the finite bounds exclude — only prune those on a float column proven NaN-free.
-    if is_float && matches!(op, FilterOp::Ne | FilterOp::Gt | FilterOp::Ge) && !nan_free {
+    // Under Arrow's total order a NaN sorts above every number, and one with its sign bit set
+    // (what x86 computes for 0.0 / 0.0) below every number, so a NaN the finite bounds exclude can
+    // satisfy every comparison but `=` with a number: on a float column, prune the others only
+    // when the column is proven NaN-free.
+    if is_float
+        && matches!(
+            op,
+            FilterOp::Ne | FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le
+        )
+        && !nan_free
+    {
         return true;
     }
     match (lower, upper, value) {
@@ -2228,10 +2270,18 @@ fn transform_value(t: &Transform, dt: &DataType, value: &str) -> Option<PartVal>
             };
             Some(PartVal::Int(((hash & i32::MAX as u32) % n) as i64))
         }
+        // The spec's `v - (((v % W) + W) % W)`, in the column's own width as its writers compute
+        // it: near the type's least value the subtraction wraps, and the partition holds that.
         Transform::Truncate(w) if *w > 0 => match dt {
-            DataType::Int32 | DataType::Int64 => {
-                let v: i64 = value.parse().ok()?;
-                Some(PartVal::Int(v - v.rem_euclid(*w as i64)))
+            DataType::Int32 => {
+                let (v, w): (i32, i32) = (value.parse().ok()?, (*w).try_into().ok()?);
+                let r = v.wrapping_rem(w).wrapping_add(w).wrapping_rem(w);
+                Some(PartVal::Int(i64::from(v.wrapping_sub(r))))
+            }
+            DataType::Int64 => {
+                let (v, w): (i64, i64) = (value.parse().ok()?, i64::from(*w));
+                let r = v.wrapping_rem(w).wrapping_add(w).wrapping_rem(w);
+                Some(PartVal::Int(v.wrapping_sub(r)))
             }
             DataType::Utf8 => Some(PartVal::Str(value.chars().take(*w as usize).collect())),
             _ => None,
@@ -2301,9 +2351,18 @@ fn murmur3_32(data: &[u8]) -> u32 {
 /// A keep-mask over `plan.files`: `true` = the file may contain rows matching **all** `filters`
 /// (ANDed), `false` = provably cannot (safe to skip). Files whose column has no usable stats, and
 /// every undecidable case, are kept. With no current schema nothing is prunable → all kept.
+///
+/// A file's partition values are compared only when the table has one partition spec
+/// ([`TablePlan::single_partition_spec`]): a tuple carries no spec id, and one written under an
+/// earlier spec read as the default spec's would skip files that hold matching rows.
 pub fn keep_mask(plan: &TablePlan, filters: &[FilterSpec]) -> Vec<bool> {
     let Some(schema) = &plan.schema else {
         return vec![true; plan.files.len()];
+    };
+    let spec: &[PartField] = if plan.single_partition_spec {
+        &plan.partition_spec
+    } else {
+        &[]
     };
     let by_name: HashMap<&str, &IcebergField> =
         schema.fields.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -2317,7 +2376,7 @@ pub fn keep_mask(plan: &TablePlan, filters: &[FilterSpec]) -> Vec<bool> {
                 .all(|filter| match by_name.get(filter.column.as_str()) {
                     Some(field) => {
                         file_might_match(filter, &entry.stats, field)
-                            && partition_might_match(filter, entry, &plan.partition_spec, field)
+                            && partition_might_match(filter, entry, spec, field)
                     }
                     None => true, // filter on an unknown column → can't prune
                 })
@@ -2527,6 +2586,28 @@ mod tests {
         assert_eq!(
             transform_value(&Transform::Truncate(10), &DataType::Int64, "-1"),
             Some(PartVal::Int(-10))
+        );
+        // An int truncates in 32 bits, as the spec's writers do: truncate[10](i32::MIN) wraps to
+        // 2147483646, and a long in 64. An int the column cannot hold names no partition.
+        assert_eq!(
+            transform_value(&Transform::Truncate(10), &DataType::Int32, "-2147483648"),
+            Some(PartVal::Int(2147483646))
+        );
+        assert_eq!(
+            transform_value(&Transform::Truncate(10), &DataType::Int64, "-2147483648"),
+            Some(PartVal::Int(-2147483650))
+        );
+        assert_eq!(
+            transform_value(
+                &Transform::Truncate(10),
+                &DataType::Int64,
+                &i64::MIN.to_string()
+            ),
+            Some(PartVal::Int(i64::MAX - 1))
+        );
+        assert_eq!(
+            transform_value(&Transform::Truncate(10), &DataType::Int32, "3000000000"),
+            None
         );
         // truncate[3] of "hello" → "hel".
         assert_eq!(

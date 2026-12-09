@@ -1101,8 +1101,9 @@ fn distributions(
 }
 
 /// Each side's columns as the SQL engine reads them, asked once and shared by the statistics and
-/// the rows: every query is a read of the side, and for a table loaded whole to be queried —
-/// Iceberg, Delta, JSON, a Parquet directory — the probe is one too.
+/// the rows: every query registers the side, and registering one can read before any row does —
+/// an Iceberg or Delta table's metadata, a Parquet directory's listing and footers — so the probe
+/// does too.
 #[derive(Default)]
 struct Probes([Option<Vec<(String, DataType)>>; 2]);
 

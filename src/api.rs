@@ -97,7 +97,7 @@ use crate::context::RequestContext;
 use crate::engine::registry::{EngineRegistry, Need};
 use crate::engine::{
     Capabilities, ColumnSchema, Engine, NamedSource, RowBatch, RowStream, ScanResult, ScanSpec,
-    TableProfile, TableSchema,
+    TableFiles, TableProfile, TableSchema,
 };
 use crate::error::{CancelReason, EngineError};
 use crate::protocol::{PROTOCOL_HEADER, PROTOCOL_VERSION};
@@ -105,6 +105,13 @@ use crate::render::SourceInfo;
 use crate::source::{DirListing, Flatten, RemoteProbe, Source};
 use crate::table_out::{NewTable, Origin, OriginTable, WriteDir};
 use crate::workspace::{RunRecord, RunStatus, Workspace, WorkspaceBundle, WorkspaceStore};
+
+/// Which names a server with no token answers: its guard against DNS rebinding.
+mod hosts;
+
+/// `POST /v1/mcp`: MCP's streamable HTTP transport.
+#[cfg(feature = "mcp")]
+mod mcp_http;
 
 /// Export view cap — the most rows `GET /v1/export` will materialize.
 const EXPORT_CAP: usize = 1_000_000;
@@ -136,6 +143,11 @@ const DRIFT_FILES_CAP: usize = 100_000;
 /// neither: what bounds the work is how many may run, and one asked for past it is refused (429)
 /// rather than queued behind the others.
 const DIFFS_AT_ONCE: usize = 2;
+
+/// How many `GET /v1/lineage`s ask the lineage server at once. Each holds a blocking thread for up
+/// to the lookup's 30-second bound (two requests to dagron) whether or not its client is still
+/// there; one asked for past it is refused (429) rather than queued.
+const LINEAGES_AT_ONCE: usize = 4;
 
 /// How many requests that run a query over a source run at once: `POST /v1/query`, `GET
 /// /v1/export`, a saved query's export, `POST /v1/tables` and a workspace run. Each holds its
@@ -256,6 +268,7 @@ const ENDPOINTS: &[&str] = &[
     "GET /v1/engines",
     "GET /v1/schema?path=&format=",
     "GET /v1/info?path=&format=",
+    "GET /v1/files?path=&format=",
     "GET /v1/preview?path=&limit=&format=",
     "GET /v1/profile?path=&scan=&format=&distributions=",
     "GET /v1/rows?path=&offset=&limit=&sort=&desc=&filter=col:op:value&cols=a,b",
@@ -266,6 +279,7 @@ const ENDPOINTS: &[&str] = &[
     "HEAD /v1/export?path=&fmt=csv|tsv|json|ndjson|parquet&sort=&filter=&cols=",
     "GET /v1/list?dir=",
     "GET /v1/mart?path=&limit=",
+    "GET /v1/lineage?path=",
     "POST /v1/query",
     "GET|POST /v1/workspaces",
     "GET|PUT|DELETE /v1/workspaces/{id}",
@@ -279,6 +293,14 @@ const ENDPOINTS: &[&str] = &[
     "POST /v1/tables",
     "POST /v1/workspaces/{id}/runs/{run_id}/table",
 ];
+
+/// The endpoint that asks a lineage server about a table, advertised only by a server started with
+/// `--lineage-from`.
+const LINEAGE_ENDPOINT: &str = "GET /v1/lineage?path=";
+
+/// MCP's streamable HTTP transport, advertised by a build with the `mcp` feature.
+#[cfg(feature = "mcp")]
+const MCP_ENDPOINT: &str = "POST /v1/mcp";
 
 /// The endpoints that write a new table, advertised only by a server started with `--write-dir`.
 const WRITE_ENDPOINTS: &[&str] = &[
@@ -304,6 +326,10 @@ pub struct AppState {
     /// Whether the server is bound to a loopback address. A `?token=` query credential is only
     /// honoured on loopback — over the network the header is required (a token in a URL leaks).
     loopback: bool,
+    /// The names, beyond IP addresses and `localhost`, a request may be addressed to, when this
+    /// server has no token (`--allowed-host`, and a name it was bound to). `None` when it has a
+    /// token, which answers any name. See [`hosts`].
+    hosts: Option<Arc<[String]>>,
     /// Persistent workspaces + query history + result cache (the "Postman" data plane). Behind the
     /// [`WorkspaceStore`] trait so a synced cloud store drops in later without a route change.
     store: Arc<dyn WorkspaceStore>,
@@ -318,6 +344,13 @@ pub struct AppState {
     /// or OPENLINEAGE_URL). `None`, the default, sends nothing.
     #[cfg_attr(not(feature = "openlineage"), allow(dead_code))]
     lineage: Option<ExportLineage>,
+    /// The lineage server `GET /v1/lineage` asks which jobs wrote and read a table, when there is
+    /// one (`serve --lineage-from`, or LAKELETO_LINEAGE_FROM). `None`, the default, answers 501.
+    #[cfg_attr(not(feature = "openlineage"), allow(dead_code))]
+    lineage_from: Option<Arc<LineageFrom>>,
+    /// The lineage lookups running, at most [`LINEAGES_AT_ONCE`], held as diffs are.
+    #[cfg_attr(not(feature = "openlineage"), allow(dead_code))]
+    lineages: Arc<tokio::sync::Semaphore>,
     /// The diffs running, at most [`DIFFS_AT_ONCE`]: each holds a permit until its work ends,
     /// whether or not its client is still there.
     diffs: Arc<tokio::sync::Semaphore>,
@@ -325,6 +358,14 @@ pub struct AppState {
     queries: Arc<tokio::sync::Semaphore>,
     /// The streamed answers being delivered, at most [`STREAMS_AT_ONCE`].
     streams: Arc<tokio::sync::Semaphore>,
+    /// The MCP tools `POST /v1/mcp` answers with: `lakeleto mcp`'s, reading through these engines
+    /// under this root.
+    #[cfg(feature = "mcp")]
+    mcp: Arc<crate::mcp::Tools>,
+    /// The MCP tool calls running, at most [`mcp_http::CALLS_AT_ONCE`], held as queries are, and
+    /// the ones their clients may cancel.
+    #[cfg(feature = "mcp")]
+    mcp_calls: Arc<mcp_http::Calls>,
     /// How long a streamed answer waits for its client, and may take in all.
     streaming: StreamLimits,
 }
@@ -407,6 +448,24 @@ enum ExportLineage {}
 #[derive(Debug, Clone)]
 pub enum Lineage {}
 
+/// The lineage server a server asks about a table: the one `serve --lineage-from` names.
+#[cfg(feature = "openlineage")]
+pub type LineageFrom = crate::lineage::read::Server;
+
+/// Without the `openlineage` feature there is no lineage server to ask: no value of this exists.
+#[cfg(not(feature = "openlineage"))]
+#[derive(Debug, Clone)]
+pub enum LineageFrom {}
+
+/// Where a server sends traces of its `/v1` requests: the collector `serve --otlp-endpoint` names.
+#[cfg(feature = "otel")]
+pub type Traces = crate::otel::Endpoint;
+
+/// Without the `otel` feature there is nowhere to send a trace: no value of this exists.
+#[cfg(not(feature = "otel"))]
+#[derive(Debug, Clone)]
+pub enum Traces {}
+
 impl AppState {
     /// The engine for `need`, or a refusal naming the feature this build lacks.
     fn engine(&self, need: Need<'_>) -> Result<Arc<dyn Engine>, ApiError> {
@@ -433,7 +492,16 @@ impl AppState {
     /// HTTP timeout — so what is missing is a server-side policy, not engine support.
     fn ctx(&self) -> RequestContext {
         // Confined to --root: each file a directory read opens is checked as it is opened.
-        RequestContext::detached().with_root(self.root.as_deref().map(PathBuf::as_path))
+        let ctx = RequestContext::detached().with_root(self.root.as_deref().map(PathBuf::as_path));
+        // In the span of the request being answered, when it is traced (`--otlp-endpoint`), so
+        // the engine's calls are recorded under it. Read here, on the request's task: a blocking
+        // thread has no task to read it from.
+        #[cfg(feature = "otel")]
+        let ctx = match crate::otel::current() {
+            Some(span) => ctx.with_span(span),
+            None => ctx,
+        };
+        ctx
     }
 
     /// The catalog this server resolves and browses caller-supplied paths through: a
@@ -442,7 +510,7 @@ impl AppState {
     /// The posture is `Ambient`, and the reason is what `serve` is: a local explorer the operator
     /// ran on their own machine, against their own credentials, bound to loopback by default.
     /// There is no second principal for a probe to be confused about. With `--root` set the
-    /// question does not arise at all — [`confine_entry`] refuses every object-store and database
+    /// question does not arise at all — [`locate_within`] refuses every object-store and database
     /// URI before a read or a listing reaches the catalog, because `--root` is a local-filesystem
     /// gate.
     ///
@@ -466,6 +534,16 @@ impl AppState {
             .with_flatten(flatten))
     }
 
+    /// The source a request's `path` names, read as every route reads one: located and confined
+    /// to `--root` ([`locate_within`]), resolved, and each file it reads confined too. With the
+    /// path it is read from, which under `--root` is the root's when the request's was relative.
+    fn confined(&self, path: &str, read: &ReadAs) -> Result<(String, Source), ApiError> {
+        let path = locate_within(&self.root, path)?;
+        let source = self.resolve(&path, read)?;
+        confine_members(&self.root, &source)?;
+        Ok((path, source))
+    }
+
     /// One side of `GET /v1/diff`, by the rule `lakeleto diff` reads its arguments by
     /// ([`crate::diff::side`]), as this server reads any path: confined to `--root` first, so that
     /// whether a name exists is never told for one outside it.
@@ -478,7 +556,7 @@ impl AppState {
         reference: &str,
         read: &ReadAs,
     ) -> Result<(Source, Option<crate::snapshot::SnapshotRef>), ApiError> {
-        confine_entry(&self.root, reference)?;
+        let reference = &locate_within(&self.root, reference)?;
         // Refused before anything is resolved: a name that is not there whole and ends in a
         // snapshot is a snapshot address here, since --root refuses every URI above.
         if self.root.is_some() && !Path::new(reference).exists() {
@@ -573,6 +651,19 @@ fn too_many_streams() -> Response {
         .into_response()
 }
 
+/// The answer to a `GET /v1/lineage` past [`LINEAGES_AT_ONCE`].
+#[cfg_attr(not(feature = "openlineage"), allow(dead_code))]
+fn too_many_lineages() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({ "error": format!(
+            "this server is already asking its lineage server about {LINEAGES_AT_ONCE} tables: \
+             try again when one answers"
+        ) })),
+    )
+        .into_response()
+}
+
 /// The answer to a diff asked for while [`DIFFS_AT_ONCE`] are running.
 fn too_many_diffs() -> Response {
     (
@@ -641,7 +732,40 @@ pub fn router_with_lineage(
         store,
         write_dir,
         lineage,
+        None,
         StreamLimits::default(),
+        no_names(),
+    )
+}
+
+/// No names beyond IP addresses and `localhost`: what a server with no token answers when its
+/// operator listed none.
+fn no_names() -> Arc<[String]> {
+    Arc::from(Vec::new())
+}
+
+/// [`router`], answering `GET /v1/lineage` from the lineage server `from` when it is given.
+pub fn router_with_lineage_from(
+    engines: EngineRegistry,
+    default_scan: usize,
+    token: Option<String>,
+    root: Option<PathBuf>,
+    loopback: bool,
+    store: Arc<dyn WorkspaceStore>,
+    from: Option<LineageFrom>,
+) -> Router {
+    router_from(
+        engines,
+        default_scan,
+        token,
+        root,
+        loopback,
+        store,
+        None,
+        None,
+        from,
+        StreamLimits::default(),
+        no_names(),
     )
 }
 
@@ -671,7 +795,8 @@ fn limits_within_bounds(limits: &StreamLimits) -> crate::error::Result<()> {
 }
 
 /// [`router_with_lineage`], with `streaming` in place of [`StreamLimits::default`]: what [`serve`]
-/// builds.
+/// builds. With no token, a request is answered only when addressed to an IP address,
+/// `localhost` or one of `hosts` ([`hosts::guard`]).
 #[allow(clippy::too_many_arguments)]
 fn router_from(
     engines: EngineRegistry,
@@ -682,11 +807,16 @@ fn router_from(
     store: Arc<dyn WorkspaceStore>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
+    lineage_from: Option<LineageFrom>,
     streaming: StreamLimits,
+    hosts: Arc<[String]>,
 ) -> Router {
+    #[cfg(feature = "mcp")]
+    let mcp = mcp_http::tools(engines.clone(), root.clone(), default_scan);
     let state = AppState {
         engines,
         default_scan,
+        hosts: token.is_none().then_some(hosts),
         token: token.map(Arc::from),
         root: root.map(Arc::new),
         loopback,
@@ -698,9 +828,15 @@ fn router_from(
         lineage: lineage.map(ExportLineage::start),
         #[cfg(not(feature = "openlineage"))]
         lineage: lineage.map(|never| match never {}),
+        lineage_from: lineage_from.map(Arc::new),
+        lineages: Arc::new(tokio::sync::Semaphore::new(LINEAGES_AT_ONCE)),
         diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
         queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
         streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+        #[cfg(feature = "mcp")]
+        mcp,
+        #[cfg(feature = "mcp")]
+        mcp_calls: Arc::new(mcp_http::Calls::new(mcp_http::CALLS_AT_ONCE)),
         streaming,
     };
     routes(state)
@@ -708,11 +844,12 @@ fn router_from(
 
 /// The routes, over `state`.
 fn routes(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/engines", get(engines))
         .route("/v1/schema", get(schema))
         .route("/v1/info", get(info))
+        .route("/v1/files", get(files))
         .route("/v1/preview", get(preview))
         .route("/v1/profile", get(profile))
         .route("/v1/rows", get(rows))
@@ -722,7 +859,12 @@ fn routes(state: AppState) -> Router {
         .route("/v1/export", get(export).head(export_head))
         .route("/v1/list", get(list))
         .route("/v1/mart", get(mart))
-        .route("/v1/query", post(query))
+        .route("/v1/lineage", get(lineage))
+        .route("/v1/query", post(query));
+    // An AI agent's tools, on MCP's streamable HTTP transport.
+    #[cfg(feature = "mcp")]
+    let router = router.route("/v1/mcp", post(mcp_http::answer));
+    router
         // Workspaces (persistent Postman-style data plane).
         .route("/v1/workspaces", get(ws_list).post(ws_create))
         .route("/v1/workspaces/import", post(ws_import))
@@ -760,6 +902,9 @@ fn routes(state: AppState) -> Router {
         .fallback(spa)
         // Bearer-auth gate on /v1/* (no-op when no token is configured).
         .layer(from_fn_with_state(state.clone(), auth))
+        // With no token, a request addressed to a name this server does not answer is refused
+        // before anything else sees it: the UI and `/healthz` too.
+        .layer(from_fn_with_state(state.clone(), hosts::guard))
         // Outermost, so every response says which protocol it speaks, a refusal included.
         .layer(map_response(protocol_header))
         .with_state(state)
@@ -875,7 +1020,10 @@ fn asset_response(path: &str, body: &[u8]) -> Response {
 /// synchronous [`crate::cli::run`] can call it directly. When `open_url` is set (`lakeleto open`),
 /// the browser is launched once the socket is bound. `streaming` is how long a streamed answer waits
 /// for its client and may take in all ([`StreamLimits::default`] unless `--stream-stall` or
-/// `--stream-max-time` says otherwise), held to the bounds those flags have.
+/// `--stream-max-time` says otherwise), held to the bounds those flags have. `traces` is the
+/// collector each `/v1` request is sent to as a trace, when there is one (`--otlp-endpoint`).
+/// `allowed_hosts` are the names, beyond IP addresses and `localhost`, a request to a server with
+/// no token may be addressed to (`--allowed-host`); the name in `addr`, if it has one, is added.
 // The stream settings travel together as `StreamLimits`; the rest are positional, each an
 // independent operator choice the callers spell out.
 #[allow(clippy::too_many_arguments)]
@@ -889,9 +1037,15 @@ pub fn serve(
     store: Option<Arc<dyn WorkspaceStore>>,
     write_dir: Option<WriteDir>,
     lineage: Option<Lineage>,
+    lineage_from: Option<LineageFrom>,
     streaming: StreamLimits,
+    traces: Option<Traces>,
+    allowed_hosts: &[String],
 ) -> crate::error::Result<()> {
     limits_within_bounds(&streaming)?;
+    let mut hosts = hosts::names(allowed_hosts).map_err(EngineError::Other)?;
+    hosts.extend(hosts::bind_name(addr));
+    let hosts_note = (token.is_none() && !hosts.is_empty()).then(|| hosts.join(", "));
     let loopback = is_loopback(addr);
     let root_note = root.as_ref().map(|r| r.display().to_string());
     // A server writes only where it can also read: a table it could not then open would be a
@@ -915,6 +1069,18 @@ pub fn serve(
         None => Arc::new(crate::workspace::LocalStore::open()?),
     };
     let lineage_note = lineage.as_ref().map(lineage_url);
+    let lineage_from_note = lineage_from.as_ref().map(lineage_from_shown);
+    #[cfg(feature = "otel")]
+    let traces_note = traces.as_ref().map(|to| to.url().to_string());
+    #[cfg(not(feature = "otel"))]
+    let traces_note: Option<String> = traces.map(|never| match never {});
+    #[cfg(feature = "otel")]
+    let tracer = traces.map(crate::otel::Tracer::start).transpose()?;
+    #[cfg(feature = "otel")]
+    let engines = match &tracer {
+        Some(tracer) => crate::otel::instrument(engines, tracer),
+        None => engines,
+    };
     let app = router_from(
         engines,
         default_scan,
@@ -924,8 +1090,15 @@ pub fn serve(
         store,
         write_dir,
         lineage,
+        lineage_from,
         streaming,
+        Arc::from(hosts),
     );
+    #[cfg(feature = "otel")]
+    let app = match &tracer {
+        Some(tracer) => crate::otel::traced(app, tracer.clone()),
+        None => app,
+    };
     // A non-loopback bind with no token is an open API on the network — warn loudly.
     if token.is_none() && !is_loopback(addr) {
         eprintln!("lakeleto: WARNING binding {addr} (non-loopback) with no --token — the API is unauthenticated");
@@ -945,6 +1118,18 @@ pub fn serve(
     }
     if let Some(to) = &lineage_note {
         eprintln!("lakeleto: each /v1/export is sent as an OpenLineage run to {to}");
+    }
+    if let Some(from) = &lineage_from_note {
+        eprintln!("lakeleto: GET /v1/lineage asks {from} which jobs wrote and read a table");
+    }
+    if let Some(to) = &traces_note {
+        eprintln!("lakeleto: each /v1 request is sent as a trace to {to} (OTLP/HTTP)");
+    }
+    if let Some(names) = &hosts_note {
+        eprintln!(
+            "lakeleto: with no --token, requests are answered when addressed to an IP address, \
+             localhost, or {names}"
+        );
     }
     if streaming.stall != STREAM_STALL {
         eprintln!(
@@ -975,7 +1160,7 @@ pub fn serve(
         .enable_all()
         .build()
         .map_err(|e| EngineError::Other(format!("build server runtime: {e}")))?;
-    rt.block_on(async move {
+    let served = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| EngineError::Other(format!("bind {addr}: {e}")))?;
@@ -993,8 +1178,19 @@ pub fn serve(
             .await
             .map_err(|e| EngineError::Other(format!("server: {e}")))?;
         Ok::<(), EngineError>(())
-    })
+    });
+    // The last spans, sent before the process ends, for as long as a collector answering in time
+    // would take.
+    #[cfg(feature = "otel")]
+    if let Some(tracer) = tracer {
+        tracer.flush(TRACES_FLUSH);
+    }
+    served
 }
+
+/// How long a stopping server waits for its last spans to be sent.
+#[cfg(feature = "otel")]
+const TRACES_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Append `?token=`/`&token=` to a URL when a token is configured (so the browser authenticates).
 fn append_token(base: &str, token: Option<&str>) -> String {
@@ -1016,9 +1212,14 @@ fn is_loopback(addr: &str) -> bool {
         || addr.starts_with("::1")
 }
 
-/// [`crate::confine::entry`]: refuse a request path outside `--root` before it is resolved.
-fn confine_entry(root: &Option<Arc<PathBuf>>, path: &str) -> Result<(), ApiError> {
-    crate::confine::entry(root.as_deref().map(PathBuf::as_path), path).map_err(ApiError)
+/// A request's path as this server reads it ([`crate::confine::locate`]: under `--root` a relative
+/// path is the root's), refused by [`crate::confine::entry`] before it is resolved when it is
+/// outside the root. What is read is the path this returns, never the one asked with.
+fn locate_within(root: &Option<Arc<PathBuf>>, path: &str) -> Result<String, ApiError> {
+    let root = root.as_deref().map(PathBuf::as_path);
+    let path = crate::confine::locate(root, path);
+    crate::confine::entry(root, &path).map_err(ApiError)?;
+    Ok(path)
 }
 
 /// [`crate::confine::members`]: refuse a source that reads any file outside `--root`.
@@ -1075,19 +1276,8 @@ pub(crate) fn open_browser(url: &str) {
     }
 }
 
-/// Percent-encode a query-parameter value (used to deep-link `lakeleto open <file>` to `?path=`).
-pub fn encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
+/// Percent-encode a query-parameter value. It lives with the deep links it writes.
+pub use crate::link::encode_query;
 
 // ---- request / response wire types ----------------------------------------------------
 
@@ -1213,15 +1403,11 @@ struct Limits {
     default_query_rows: usize,
     /// Max rows a workspace run will execute and cache ([`WORKSPACE_RUN_CAP`]).
     max_run_rows: usize,
-    /// Simultaneous database connections a workspace may hold; `null` means unlimited. The
-    /// open-source edition caps this and the EE build lifts it — the number lived in the SPA as a
-    /// literal, which meant changing an edition's terms meant rebuilding the frontend.
+    /// Simultaneous database connections a workspace may hold; `null` means unlimited, which is
+    /// what every build reports now. Kept on the wire so a client that reads it, such as an older
+    /// web app that capped 0.6 builds at two, sees no cap rather than a missing field.
     max_db_connections: Option<usize>,
 }
-
-/// Databases a single workspace may connect to at once in the open-source edition. Any mix of
-/// SQLite/Postgres/MySQL; file and object-store connections are uncapped.
-const OSS_MAX_DB_CONNECTIONS: usize = 2;
 
 #[derive(Serialize)]
 struct EnginesResponse {
@@ -1396,13 +1582,13 @@ async fn engines(State(st): State<AppState>) -> Result<Json<EnginesResponse>, Ap
             max_query_rows: QUERY_CAP,
             default_query_rows: QUERY_DEFAULT_LIMIT,
             max_run_rows: WORKSPACE_RUN_CAP,
-            max_db_connections: if cfg!(feature = "ee") {
-                None
-            } else {
-                Some(OSS_MAX_DB_CONNECTIONS)
-            },
+            max_db_connections: None,
         },
-        endpoints: endpoints(&st.engines, st.write_dir.is_some()),
+        endpoints: endpoints(
+            &st.engines,
+            st.write_dir.is_some(),
+            st.lineage_from.is_some(),
+        ),
         writes: st.write_dir.as_ref().map(|w| WritesInfo {
             dir: w.path().display().to_string(),
             max_rows: TABLE_ROW_CAP,
@@ -1418,27 +1604,44 @@ fn runs_sql(endpoint: &str) -> bool {
 
 /// The endpoints this server answers: [`ENDPOINTS`], less those that run SQL (`POST /v1/query`,
 /// a saved query's export) when it has no engine to run SQL on, which would answer each with a
-/// 501, and less the [`WRITE_ENDPOINTS`] when it has no `--write-dir`, which would answer every
-/// write with a 403.
-fn endpoints(engines: &EngineRegistry, writes: bool) -> Vec<&'static str> {
-    ENDPOINTS
+/// 501, less the [`WRITE_ENDPOINTS`] when it has no `--write-dir`, which would answer every
+/// write with a 403, and less [`LINEAGE_ENDPOINT`] when it has no `--lineage-from`, which would
+/// answer with a 501. A build with the `mcp` feature adds [`MCP_ENDPOINT`].
+fn endpoints(engines: &EngineRegistry, writes: bool, lineage: bool) -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut endpoints: Vec<&'static str> = ENDPOINTS
         .iter()
         .copied()
         .filter(|endpoint| !runs_sql(endpoint) || engines.can_query())
         .filter(|endpoint| writes || !WRITE_ENDPOINTS.contains(endpoint))
-        .collect()
+        .filter(|endpoint| lineage || *endpoint != LINEAGE_ENDPOINT)
+        .collect();
+    #[cfg(feature = "mcp")]
+    endpoints.push(MCP_ENDPOINT);
+    endpoints
 }
 
 async fn schema(
     State(st): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<TableSchema>, ApiError> {
-    confine_entry(&st.root, &q.path)?;
-    let source = st.resolve(&q.path, &q.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&q.path, &q.read)?;
     let engine = st.engine(Need::Read(&source))?;
     let ctx = st.ctx();
     Ok(Json(blocking(move || engine.schema(&ctx, &source)).await?))
+}
+
+/// `GET /v1/files`: the data files the read engine reads for a table, how many, their bytes and
+/// when the table last changed, as far as it can tell without reading a row ([`TableFiles`]).
+/// What `lakeleto check` gates its files and freshness on, for a check run through this server.
+async fn files(
+    State(st): State<AppState>,
+    Query(q): Query<SourceQuery>,
+) -> Result<Json<TableFiles>, ApiError> {
+    let (_, source) = st.confined(&q.path, &q.read)?;
+    let engine = st.engine(Need::Read(&source))?;
+    let ctx = st.ctx();
+    Ok(Json(blocking(move || engine.files(&ctx, &source)).await?))
 }
 
 /// `GET /v1/info`: what `lakeleto info -o json` prints, in the same [`SourceInfo`] shape, with an
@@ -1447,9 +1650,7 @@ async fn info(
     State(st): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<SourceInfo>, ApiError> {
-    confine_entry(&st.root, &q.path)?;
-    let source = st.resolve(&q.path, &q.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&q.path, &q.read)?;
     // Local files answer from the filesystem; a remote object answers from a `HEAD`. Both are
     // cheap and neither reads data — an unknown size here used to mean "this URI is remote".
     let size_bytes = if source.is_remote() {
@@ -1472,7 +1673,7 @@ async fn info(
     };
     let format = source.format.to_string();
     let catalog = source.is_catalog();
-    let path = source.display();
+    let path = shown_path(&st.root, source.display());
     let engine = st.engine(Need::Read(&source))?;
     let engine_name = engine.name().to_string();
     let ctx = st.ctx();
@@ -1498,9 +1699,7 @@ async fn preview(
     headers: HeaderMap,
     Query(q): Query<PreviewQuery>,
 ) -> Result<Response, ApiError> {
-    confine_entry(&st.root, &q.path)?;
-    let source = st.resolve(&q.path, &q.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&q.path, &q.read)?;
     // Bound a caller-supplied limit above by the same ceiling `POST /v1/query` enforces — otherwise
     // `?limit=999999999` materialises the whole table. Only the upper bound is clamped, so
     // `limit=0` (an explicit "no rows" probe) keeps returning zero rows; the absent-value default
@@ -1528,9 +1727,7 @@ async fn profile(
     State(st): State<AppState>,
     Query(q): Query<ProfileQuery>,
 ) -> Result<Json<TableProfile>, ApiError> {
-    confine_entry(&st.root, &q.path)?;
-    let source = st.resolve(&q.path, &q.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&q.path, &q.read)?;
     // A caller-supplied `?scan=` is bounded above by the query ceiling so it can't ask the profiler
     // to walk an unbounded number of rows; the operator-configured default (trusted) is left as-is.
     // Only the upper bound is clamped — `scan=0` is the footer-statistics fast path (see
@@ -1566,18 +1763,14 @@ async fn query(
     // regardless of the build.
     let mut named = Vec::new();
     if let Some(f) = &body.file {
-        confine_entry(&st.root, f)?;
-        let source = st.resolve(f, &ReadAs::default())?;
-        confine_members(&st.root, &source)?;
+        let (_, source) = st.confined(f, &ReadAs::default())?;
         named.push(NamedSource {
             name: "t".to_string(),
             source,
         });
     }
     for t in &body.tables {
-        confine_entry(&st.root, &t.path)?;
-        let source = st.resolve(&t.path, &t.read)?;
-        confine_members(&st.root, &source)?;
+        let (_, source) = st.confined(&t.path, &t.read)?;
         named.push(NamedSource {
             name: t.name.clone(),
             source,
@@ -1896,9 +2089,7 @@ async fn rows(
     RawQuery(q): RawQuery,
 ) -> Result<Response, ApiError> {
     let params = parse_scan_params(&q.unwrap_or_default())?;
-    confine_entry(&st.root, &params.path)?;
-    let source = st.resolve(&params.path, &params.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&params.path, &params.read)?;
     let spec = params.spec;
     let registry = st.engines.clone();
     let ctx = st.ctx();
@@ -1935,9 +2126,7 @@ async fn stats(
     RawQuery(q): RawQuery,
 ) -> Result<Json<TableProfile>, ApiError> {
     let params = parse_scan_params(&q.unwrap_or_default())?;
-    confine_entry(&st.root, &params.path)?;
-    let source = st.resolve(&params.path, &params.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&params.path, &params.read)?;
     let filters = params.spec.filters;
     let scan = st.default_scan;
     let engine = st.engine(Need::Read(&source))?;
@@ -2120,7 +2309,7 @@ async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Resp
             "a drift needs `path`, a directory of Parquet files".to_string(),
         )));
     };
-    confine_entry(&st.root, &path)?;
+    let path = locate_within(&st.root, &path)?;
     if crate::source::is_object_uri(&path) {
         return Err(ApiError(crate::drift::remote_refused(&path)));
     }
@@ -2129,7 +2318,8 @@ async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Resp
     let Some(permit) = admit_diff(&st.diffs) else {
         return Ok(too_many_diffs());
     };
-    let report = blocking(move || {
+    let root = st.root.clone();
+    let mut report = blocking(move || {
         // Held by the work, not the request: a client that gives up does not free its place.
         let _permit = permit;
         let source = st.resolve(&path, &ReadAs::default()).map_err(|e| e.0)?;
@@ -2144,6 +2334,8 @@ async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Resp
         crate::drift::drift_at_most(&st.ctx(), &source, reference.as_deref(), DRIFT_FILES_CAP)
     })
     .await?;
+    // Under `--root`, the dataset is named from the root, as a client names it back.
+    report.dataset = shown_path(&root, report.dataset);
     Ok(Json(report).into_response())
 }
 
@@ -2154,9 +2346,10 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     // Export the whole current view, not just the visible window.
     params.spec.offset = 0;
     params.spec.limit = EXPORT_CAP;
-    confine_entry(&st.root, &params.path)?;
-    let source = st.resolve(&params.path, &params.read)?;
-    confine_members(&st.root, &source)?;
+    let (path, source) = st.confined(&params.path, &params.read)?;
+    // What the lineage run names; nothing else wants it.
+    #[cfg(not(feature = "openlineage"))]
+    let _ = path;
     // Before the lineage run starts: an export refused for want of a place read nothing.
     let Some(permit) = admit_query(&st.queries).await else {
         return Ok(too_many_queries());
@@ -2165,7 +2358,7 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     #[cfg(feature = "openlineage")]
     let lineage = st.lineage.clone().map(|sender| {
         let run = crate::lineage::Run::start(sender.to.clone());
-        (sender, run, params.path.clone())
+        (sender, run, path.clone())
     });
     let spec = params.spec;
     let registry = st.engines.clone();
@@ -2214,9 +2407,7 @@ async fn export_head(
     let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
     params.spec.offset = 0;
     params.spec.limit = EXPORT_CAP;
-    confine_entry(&st.root, &params.path)?;
-    let source = st.resolve(&params.path, &params.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&params.path, &params.read)?;
     let spec = params.spec;
     let registry = st.engines.clone();
     let labels = blocking(move || {
@@ -2410,9 +2601,7 @@ async fn ws_query_export(
     } = saved_query_run(&st, &id, &query_id).await?;
     let file_stem = export_stem(&name);
 
-    confine_entry(&st.root, &path)?;
-    let source = st.resolve(&path, &read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&path, &read)?;
     let named = vec![NamedSource {
         name: "t".to_string(),
         source,
@@ -2652,6 +2841,94 @@ fn send_export_lineage(queued: QueuedExport) {
     }
 }
 
+/// `GET /v1/lineage?path=`: which jobs wrote the table `path` and which read it, as the lineage
+/// server `--lineage-from` names knows them, by the name the OpenLineage events Lakeleto sends give
+/// the table: `Neighbours`, as `lakeleto lineage -o json` prints them.
+///
+/// `path` is confined to `--root` as any table's is, and named as `/v1/export`'s run names it. No
+/// row of it is read, and it need not be there: a table since removed can still have a record. A
+/// server with no lineage server answers 501; one whose lineage server cannot be asked, or refuses,
+/// answers 502 saying which and why. A dataset the lineage server has no record of is no error:
+/// `known` is false.
+async fn lineage(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
+    let mut path = None;
+    for (name, value) in decode_pairs(&q.unwrap_or_default())? {
+        if name == "path" {
+            path = Some(value);
+        }
+    }
+    let Some(path) = path else {
+        return Err(ApiError(EngineError::Other(
+            "a lineage needs `path`, the table to ask about".to_string(),
+        )));
+    };
+    let Some(from) = st.lineage_from.clone() else {
+        return Err(ApiError(no_lineage_server()));
+    };
+    let path = locate_within(&st.root, &path)?;
+    lineage_of(st, from, path).await
+}
+
+/// What a server with no `--lineage-from` says to `GET /v1/lineage`.
+fn no_lineage_server() -> EngineError {
+    EngineError::UnsupportedOperation {
+        engine: "serve".to_string(),
+        op: "ask a lineage server about a table".to_string(),
+        hint: if cfg!(feature = "openlineage") {
+            "start the server with --lineage-from marquez:<url> or dagron:<url>".to_string()
+        } else {
+            "this build has no `openlineage` feature".to_string()
+        },
+    }
+}
+
+#[cfg(feature = "openlineage")]
+async fn lineage_of(
+    st: AppState,
+    from: Arc<LineageFrom>,
+    path: String,
+) -> Result<Response, ApiError> {
+    let Ok(permit) = st.lineages.clone().try_acquire_owned() else {
+        return Ok(too_many_lineages());
+    };
+    let ctx = st.ctx();
+    let asked = blocking(move || {
+        // Held until the lookup ends, whether or not the client is still waiting for it.
+        let _permit = permit;
+        // `why` names the table without a database URI's password; `path` would not.
+        let dataset = crate::lineage::dataset(&ctx, &path, false)
+            .map_err(|why| EngineError::Other(format!("no lineage name: {why}")))?;
+        Ok(crate::lineage::read::lookup(&from, &dataset)
+            .map_err(|why| format!("lineage from {}: {why}", from.shown())))
+    })
+    .await?;
+    Ok(match asked {
+        Ok(neighbours) => Json(neighbours).into_response(),
+        // The lineage server's failure, not this one's: said as it is, not as an engine's.
+        Err(why) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": why })),
+        )
+            .into_response(),
+    })
+}
+
+#[cfg(not(feature = "openlineage"))]
+async fn lineage_of(_: AppState, from: Arc<LineageFrom>, _: String) -> Result<Response, ApiError> {
+    match *from {}
+}
+
+/// The lineage server a server asks, as it says so on start.
+#[cfg(feature = "openlineage")]
+fn lineage_from_shown(from: &LineageFrom) -> String {
+    from.shown()
+}
+
+#[cfg(not(feature = "openlineage"))]
+fn lineage_from_shown(from: &LineageFrom) -> String {
+    match *from {}
+}
+
 /// The endpoint a server's exports are sent to, as it says so on start.
 #[cfg(feature = "openlineage")]
 fn lineage_url(to: &Lineage) -> String {
@@ -2692,7 +2969,7 @@ async fn list(
     }
     // Confine browsing to the root when set (also refuses object-store prefixes and catalogs —
     // `--root` is local-filesystem only). Uses the same pre-access gate as the read handlers.
-    confine_entry(&st.root, &dir)?;
+    let dir = locate_within(&st.root, &dir)?;
     // A catalog reference lists the configured catalogs, a catalog's namespaces, or a namespace's
     // namespaces and tables: directories and files, so the browser walks it as it walks a disk.
     #[cfg(feature = "catalog")]
@@ -2710,7 +2987,19 @@ async fn list(
         .await
         .map_err(|e| ApiError(EngineError::Other(format!("worker task failed: {e}"))))?
         .map_err(ApiError)?;
-    Ok(Json(listing))
+    // Under `--root`, named from the root, as a client names a path back.
+    let root = st.root.as_deref().map(PathBuf::as_path);
+    Ok(Json(crate::confine::named_listing(listing, root)))
+}
+
+/// A path this server read, named from `--root` ([`crate::confine::named`]) when there is one, as
+/// a client names it back; as read when there is none.
+fn shown_path(root: &Option<Arc<PathBuf>>, path: String) -> String {
+    match root.as_deref() {
+        Some(root) => crate::confine::named(root, Path::new(&path))
+            .map_or(path, |name| name.display().to_string()),
+        None => path,
+    }
 }
 
 /// How many of a mart's versions `GET /v1/mart` lists unless asked for more: the newest hundred.
@@ -2726,17 +3015,19 @@ struct MartQuery {
 /// `GET /v1/mart?path=<a mart's directory>&limit=` — the mart's versions, newest first, each with
 /// where it stands and the record that promoted it, and what `@latest` resolves to; the newest
 /// `limit` (100 unless given, [`crate::mart::LISTED_AT_MOST`] at most), with how many there are in
-/// all. Under `--root` the mart is confined as any path is, symlinks resolved. It reads the mart's
+/// all. Under `--root` the mart is confined as any path is, symlinks resolved, and it and its
+/// versions are named relative to the root however they were asked for, as a client names them
+/// back: a dagpane file written from this names the mart wherever the root is. It reads the mart's
 /// records and markers and its versions' sizes, never a row, so it takes no query's place.
 async fn mart(
     State(st): State<AppState>,
     Query(q): Query<MartQuery>,
 ) -> Result<Json<crate::mart::Listing>, ApiError> {
-    confine_entry(&st.root, &q.path)?;
+    let dir = PathBuf::from(locate_within(&st.root, &q.path)?);
     let limit = q.limit.unwrap_or(MART_VERSIONS_DEFAULT);
-    let dir = PathBuf::from(&q.path);
+    let root = st.root.clone();
     let listing = blocking(move || match crate::mart::Mart::at(&dir) {
-        Some(mart) => mart.listing(limit),
+        Some(mart) => Ok(named_from_root(mart.listing(limit)?, &dir, root.as_deref())),
         None if !dir.exists() => Err(EngineError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("{} does not exist", dir.display()),
@@ -2750,6 +3041,37 @@ async fn mart(
     })
     .await?;
     Ok(Json(listing))
+}
+
+/// `listing`, of the mart at `dir`, with the mart and its versions named relative to `root`: the
+/// mart's own directory as the root sees it, symlinks resolved, and `.` for a mart that is the
+/// root. As listed when there is no root, or when the mart can't be named under it, which
+/// [`locate_within`] has already refused.
+fn named_from_root(
+    mut listing: crate::mart::Listing,
+    dir: &Path,
+    root: Option<&PathBuf>,
+) -> crate::mart::Listing {
+    let Some(root) = root else { return listing };
+    let Some(name) = std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|dir| dir.strip_prefix(root).ok().map(Path::to_path_buf))
+    else {
+        return listing;
+    };
+    let name = if name.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        name
+    };
+    for version in &mut listing.versions {
+        // Each version's file is in the mart's directory, as the listing named that.
+        if let Ok(file) = Path::new(&version.path).strip_prefix(dir) {
+            version.path = name.join(file).display().to_string();
+        }
+    }
+    listing.mart = name.display().to_string();
+    listing
 }
 
 // ---- workspaces (Postman-style data plane) --------------------------------------------
@@ -2884,9 +3206,7 @@ async fn ws_run(
     Json(req): Json<RunRequest>,
 ) -> Result<Response, ApiError> {
     // Confine + resolve the source up front (same gate as the read handlers).
-    confine_entry(&st.root, &req.path)?;
-    let source = st.resolve(&req.path, &req.read)?;
-    confine_members(&st.root, &source)?;
+    let (_, source) = st.confined(&req.path, &req.read)?;
 
     let sql = req.sql.filter(|s| !s.trim().is_empty());
     let cache = req.cache.unwrap_or(false);
@@ -3121,18 +3441,14 @@ async fn create_table(
     wd.target(&body.name)?;
     let mut named = Vec::new();
     if let Some(f) = &body.file {
-        confine_entry(&st.root, f)?;
-        let source = st.resolve(f, &ReadAs::default())?;
-        confine_members(&st.root, &source)?;
+        let (_, source) = st.confined(f, &ReadAs::default())?;
         named.push(NamedSource {
             name: "t".to_string(),
             source,
         });
     }
     for t in &body.tables {
-        confine_entry(&st.root, &t.path)?;
-        let source = st.resolve(&t.path, &t.read)?;
-        confine_members(&st.root, &source)?;
+        let (_, source) = st.confined(&t.path, &t.read)?;
         named.push(NamedSource {
             name: t.name.clone(),
             source,
@@ -3507,14 +3823,25 @@ mod tests {
             token: None,
             root: Some(Arc::new(root.clone())),
             loopback: true,
+            hosts: None,
             store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
             write_dir: None,
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
             lineage: None,
+            lineage_from: None,
+            lineages: Arc::new(tokio::sync::Semaphore::new(LINEAGES_AT_ONCE)),
             diffs: diffs.clone(),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            #[cfg(feature = "mcp")]
+            mcp: mcp_http::tools(
+                EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+                None,
+                10,
+            ),
+            #[cfg(feature = "mcp")]
+            mcp_calls: Arc::new(mcp_http::Calls::new(mcp_http::CALLS_AT_ONCE)),
             streaming: StreamLimits::default(),
         };
         // Each request's reads carry the root down to where files are opened.
@@ -3550,7 +3877,14 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(running);
-        assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
+        let answer = ask().await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        // The dataset is named from the root, as it was asked for there.
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["dataset"], "t", "{report}");
     }
 
     /// An engine that answers `query` with eight batches of 50 000 rows, big enough that an
@@ -3687,14 +4021,25 @@ mod tests {
             token: None,
             root: None,
             loopback: true,
+            hosts: None,
             store: Arc::new(crate::workspace::LocalStore::at(dir.path().join("home")).unwrap()),
             write_dir: None,
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
             lineage: None,
+            lineage_from: None,
+            lineages: Arc::new(tokio::sync::Semaphore::new(LINEAGES_AT_ONCE)),
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(places)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            #[cfg(feature = "mcp")]
+            mcp: mcp_http::tools(
+                EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+                None,
+                10,
+            ),
+            #[cfg(feature = "mcp")]
+            mcp_calls: Arc::new(mcp_http::Calls::new(mcp_http::CALLS_AT_ONCE)),
             streaming: StreamLimits::default(),
         };
         let uri = format!(
@@ -4009,14 +4354,25 @@ mod tests {
             token: None,
             root: None,
             loopback: true,
+            hosts: None,
             store: Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
             write_dir: None,
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
             lineage: None,
+            lineage_from: None,
+            lineages: Arc::new(tokio::sync::Semaphore::new(LINEAGES_AT_ONCE)),
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: streams.clone(),
+            #[cfg(feature = "mcp")]
+            mcp: mcp_http::tools(
+                EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+                None,
+                10,
+            ),
+            #[cfg(feature = "mcp")]
+            mcp_calls: Arc::new(mcp_http::Calls::new(mcp_http::CALLS_AT_ONCE)),
             streaming: StreamLimits::default().with_stall(stall),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4082,6 +4438,80 @@ mod tests {
         assert!(got.len() < 16_000_000, "the whole answer was sent");
     }
 
+    /// A server with no token answers a name its operator listed, as well as IP addresses and
+    /// `localhost`, and refuses every other; with a token it answers any name. And `serve`
+    /// refuses a listed name that is not a host name before it binds anything.
+    #[tokio::test]
+    async fn a_server_answers_the_names_it_was_given() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let home = tempfile::tempdir().unwrap();
+        let app = |token: Option<&str>| {
+            router_from(
+                EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+                10,
+                token.map(str::to_string),
+                None,
+                false,
+                Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
+                None,
+                None,
+                None,
+                StreamLimits::default(),
+                Arc::from(hosts::names(&["Lakeleto.Internal".to_string()]).unwrap()),
+            )
+        };
+        let status = |app: Router, host: &'static str| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        for host in [
+            "lakeleto.internal:8080",
+            "LAKELETO.internal.",
+            "10.1.2.3:8080",
+        ] {
+            assert_eq!(status(app(None), host).await, StatusCode::OK, "{host}");
+        }
+        for host in ["other.internal:8080", "lakeleto.internal.evil.example"] {
+            assert_eq!(
+                status(app(None), host).await,
+                StatusCode::FORBIDDEN,
+                "{host}"
+            );
+        }
+        assert_eq!(
+            status(app(Some("s3cret")), "other.internal").await,
+            StatusCode::OK
+        );
+
+        let refused = serve(
+            "127.0.0.1:0",
+            EngineRegistry::local(),
+            10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            StreamLimits::default(),
+            None,
+            &["*.internal".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("--allowed-host"), "{refused}");
+    }
+
     /// The stall time a server is built with is the one it cuts by: one built as `serve` builds it,
     /// with `--stream-stall 1`, cuts a client that reads nothing within seconds, where the default
     /// would hold it for a minute. And the check `serve` makes first takes no stall time outside
@@ -4108,7 +4538,9 @@ mod tests {
             Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
             None,
             None,
+            None,
             StreamLimits::default().with_stall(Duration::from_secs(1)),
+            no_names(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4252,6 +4684,7 @@ mod tests {
             token: None,
             root: root.map(Arc::new),
             loopback: true,
+            hosts: None,
             store: Arc::new(crate::workspace::LocalStore::at(home.path()).unwrap()),
             write_dir: None,
             catalogs: Arc::new(
@@ -4266,9 +4699,19 @@ mod tests {
                 .unwrap(),
             ),
             lineage: None,
+            lineage_from: None,
+            lineages: Arc::new(tokio::sync::Semaphore::new(LINEAGES_AT_ONCE)),
             diffs: Arc::new(tokio::sync::Semaphore::new(DIFFS_AT_ONCE)),
             queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_AT_ONCE)),
             streams: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE)),
+            #[cfg(feature = "mcp")]
+            mcp: mcp_http::tools(
+                EngineRegistry::new(Arc::new(crate::LocalReaderEngine::default())),
+                None,
+                10,
+            ),
+            #[cfg(feature = "mcp")]
+            mcp_calls: Arc::new(mcp_http::Calls::new(mcp_http::CALLS_AT_ONCE)),
             streaming: StreamLimits::default(),
         };
         let get = |root: Option<PathBuf>, uri: &str| {

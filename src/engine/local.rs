@@ -24,6 +24,10 @@ use super::{
     ProfileOptions, RowBatch, ScanResult, ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+use crate::engine::sql::planned::stats_filter;
+#[cfg(feature = "sql")]
+use crate::engine::sql::planned::{Compare, PlannedTable, ScanColumns};
 use crate::error::{EngineError, Result};
 use crate::format::codec::{Decompressed, Stored};
 use crate::format::{self, FileSchema, FormatReader, Input, ReadOptions, RemoteObject};
@@ -276,6 +280,7 @@ impl LocalReaderEngine {
                     offset: to_skip,
                     limit: Some(remaining),
                     row_groups: None,
+                    columns: None,
                 },
                 |b| {
                     got += b.num_rows();
@@ -740,7 +745,8 @@ impl LocalReaderEngine {
         ctx: &RequestContext,
         source: &Source,
     ) -> Result<(SchemaRef, Option<u64>)> {
-        let layout = self.dataset_layout(ctx, source)?;
+        let files = crate::source::list_parquet_files(&source.path);
+        let layout = self.dataset_layout(ctx, source, &files)?;
         Ok((layout.full, layout.rows))
     }
 
@@ -751,8 +757,15 @@ impl LocalReaderEngine {
     /// column is dropped (the file's own column wins), so partition names never shadow data.
     /// Each file is opened through [`crate::confine::open`], confined to `ctx`'s root as it is
     /// opened.
-    fn dataset_layout(&self, ctx: &RequestContext, source: &Source) -> Result<DatasetLayout> {
-        let files = crate::source::list_parquet_files(&source.path);
+    ///
+    /// `files` are the directory's, as [`crate::source::list_parquet_files`] lists them: a read
+    /// lists them once and reads the files it laid out, never a file listed after.
+    fn dataset_layout(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        files: &[std::path::PathBuf],
+    ) -> Result<DatasetLayout> {
         if files.is_empty() {
             return Err(EngineError::UnsupportedFormat {
                 detail: format!("{} contains no .parquet files", source.display()),
@@ -762,7 +775,7 @@ impl LocalReaderEngine {
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut part_keys: Vec<String> = Vec::new();
         let mut total: i64 = 0;
-        for f in &files {
+        for f in files {
             let builder =
                 ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
                     .map_err(EngineError::parquet)?;
@@ -795,6 +808,8 @@ impl LocalReaderEngine {
                 }
             }
         }
+        // A key seen before a later file showed it to be a data column is that column too.
+        part_keys.retain(|k| !index.contains_key(k));
         let data = Arc::new(ArrowSchema::new(fields.clone()));
         for k in &part_keys {
             fields.push(Field::new(k, DataType::Utf8, true));
@@ -817,8 +832,8 @@ impl LocalReaderEngine {
         offset: usize,
         limit: usize,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let layout = self.dataset_layout(ctx, source)?;
         let files = crate::source::list_parquet_files(&source.path);
+        let layout = self.dataset_layout(ctx, source, &files)?;
         let mut batches = Vec::new();
         let mut to_skip = offset;
         let mut remaining = limit;
@@ -1215,6 +1230,7 @@ impl LocalReaderEngine {
                     offset: to_skip,
                     limit: Some(remaining),
                     row_groups: selected,
+                    columns: None,
                 },
                 |b| {
                     got += b.num_rows();
@@ -1264,31 +1280,7 @@ impl LocalReaderEngine {
             if got >= want {
                 break; // schema captured from the first file; window already covered
             }
-            // An equality delete applies to this file only when BOTH halves of the spec's rule
-            // hold: a strictly higher sequence number (so rows re-inserted after a delete
-            // survive), and a matching partition (so a delete written for one partition does not
-            // reach into another). The second half is `applies_to_partition`, which only skips a
-            // delete when the two partitions are provably different.
-            let eq: Vec<&crate::iceberg::EqualityDelete> = plan
-                .equality_deletes
-                .iter()
-                .filter(|d| {
-                    if d.seq <= entry.seq {
-                        return false;
-                    }
-                    // A partition tuple records no spec id, so two of them are only comparable when
-                    // the table has exactly one partition spec. Under spec evolution, same-arity
-                    // tuples may be over different source columns, and "provably different" would
-                    // then skip a delete that should apply — resurfacing deleted rows, which is the
-                    // one direction this reader refuses. An evolved table therefore applies the
-                    // delete, erring the same way `applies_to_partition` already does when it
-                    // cannot prove a difference.
-                    if !plan.single_partition_spec {
-                        return true;
-                    }
-                    d.applies_to_partition(&entry.partition)
-                })
-                .collect();
+            let eq = applicable_equality_deletes(plan, entry);
             let mut phys = 0i64;
             file.read(
                 ctx,
@@ -1297,6 +1289,7 @@ impl LocalReaderEngine {
                     offset: 0,
                     limit: None,
                     row_groups: None,
+                    columns: None,
                 },
                 |b| {
                     let rows = b.num_rows();
@@ -1526,7 +1519,7 @@ fn local_files(files: &[std::path::PathBuf]) -> TableFiles {
 }
 
 /// Is this source a directory of Parquet files (a multi-file dataset) rather than a single file?
-fn is_parquet_dataset(source: &Source) -> bool {
+pub(crate) fn is_parquet_dataset(source: &Source) -> bool {
     source.format == Format::Parquet && !source.is_remote() && source.path.is_dir()
 }
 
@@ -1792,6 +1785,8 @@ struct RowsToRead {
     offset: usize,
     limit: Option<usize>,
     row_groups: Option<Vec<usize>>,
+    /// The file's top-level columns to read, by index: every column when `None`.
+    columns: Option<Vec<usize>>,
 }
 
 #[cfg(any(feature = "iceberg", feature = "delta"))]
@@ -1810,17 +1805,22 @@ impl RowsToRead {
         if let Some(row_groups) = self.row_groups {
             builder = builder.with_row_groups(row_groups);
         }
+        if let Some(columns) = self.columns {
+            let mask = ProjectionMask::roots(builder.parquet_schema(), columns);
+            builder = builder.with_projection(mask);
+        }
         builder
     }
 }
 
 #[cfg(any(feature = "iceberg", feature = "delta"))]
 impl ParquetFile {
-    /// The file's own Arrow schema. A Delta read takes the log's instead.
-    #[cfg(feature = "iceberg")]
+    /// The file's own Arrow schema. A Delta read takes the log's, and finds its columns in it.
+    #[cfg(any(feature = "iceberg", all(feature = "delta", feature = "sql")))]
     fn schema(&self) -> &SchemaRef {
         match self {
             ParquetFile::Local(builder) => builder.schema(),
+            #[cfg(feature = "iceberg")]
             ParquetFile::Memory(builder) => builder.schema(),
             #[cfg(feature = "object-store")]
             ParquetFile::Remote(builder) => builder.schema(),
@@ -1883,6 +1883,541 @@ impl ParquetFile {
         }
         Ok(())
     }
+}
+
+/// An Iceberg table planned once, for a reader that reads it a data file at a time: SQL's
+/// ([`crate::engine::sql`]), which reads the files in partitions as each query asks for them.
+///
+/// Planned as the grid plans the table ([`LocalReaderEngine::iceberg_plan`]): from disk, through an
+/// object store as the call's identity, or through a catalog, a DuckLake's own planner included.
+/// Its files are read through the stores resolved then, never resolved again as they are read.
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+pub(crate) struct PlannedIceberg {
+    plan: crate::iceberg::TablePlan,
+    files: DataFiles,
+    /// The table's schema, by the rule the grid's read follows ([`Self::schema`]).
+    schema: SchemaRef,
+}
+
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+impl LocalReaderEngine {
+    /// Plan the Iceberg table `source` names for [`PlannedTable::read_file`], and settle its
+    /// schema as the grid's read does: a plan with no data files whose metadata gives the whole
+    /// schema reads as no rows of it, and any other takes its first data file's footer, unified to
+    /// the metadata's current schema when it declares one. A plan with no data files and no whole
+    /// schema is refused, as the grid refuses it.
+    pub(crate) fn plan_iceberg(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> Result<PlannedIceberg> {
+        let (plan, files) = self.iceberg_plan(ctx, source)?;
+        if plan.files.is_empty() && plan.empty_schema()?.is_none() {
+            return Err(EngineError::UnsupportedFormat {
+                detail: format!("iceberg table {} has no data files", source.display()),
+            });
+        }
+        let schema = self.iceberg_schema_only(&plan, &files)?;
+        Ok(PlannedIceberg {
+            plan,
+            files,
+            schema,
+        })
+    }
+}
+
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+impl PlannedTable for PlannedIceberg {
+    /// The table's schema: the metadata's current one, its types the first data file's where the
+    /// metadata maps none; or, when the metadata declares no schema, the first data file's own.
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn files(&self) -> usize {
+        self.plan.files.len()
+    }
+
+    /// A value of the column's own kind, as the files' statistics can compare it
+    /// ([`stats_filter`]).
+    fn prunes(&self, compare: &Compare) -> bool {
+        stats_filter(&self.schema, compare).is_some()
+    }
+
+    /// The data files the grid's filtered read would not skip by their statistics and partitions
+    /// ([`crate::iceberg::keep_mask`]).
+    fn may_match(&self, compares: &[Compare]) -> Vec<usize> {
+        let filters: Vec<FilterSpec> = compares
+            .iter()
+            .filter_map(|c| stats_filter(&self.schema, c))
+            .collect();
+        if filters.is_empty() {
+            return (0..self.plan.files.len()).collect();
+        }
+        crate::iceberg::keep_mask(&self.plan, &filters)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, keep)| keep.then_some(i))
+            .collect()
+    }
+
+    /// Read data file `i`'s live rows of `columns`, `batch_size` to a batch, and hand them to
+    /// `each` until it returns `false`. Returns whether it never did.
+    ///
+    /// Only the file's columns that `columns` and the deletes need are read: each column found by
+    /// field id, else by name, as the batch is unified below, and the key columns of each equality
+    /// delete that applies to the file ([`applicable_equality_deletes`]), found by field id as the
+    /// delete matches them. A query of no columns reads only the row counts. A table whose
+    /// metadata declares no schema reads each file as it reads its first: by position.
+    ///
+    /// The file is read from its first row, as the grid's read of a table with deletes reads it: the
+    /// rows at the positions its positional deletes name are dropped, then the rows an equality
+    /// delete that applies to the file matches. Each batch is then unified to `columns` by field id
+    /// ([`crate::iceberg::project_batch`]): a file written under an older schema has its renamed
+    /// columns found, its promoted types cast and the columns it predates filled.
+    fn read_file(
+        &self,
+        ctx: &RequestContext,
+        i: usize,
+        batch_size: usize,
+        columns: &ScanColumns,
+        each: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        ctx.check()?;
+        let entry = &self.plan.files[i];
+        let eq = applicable_equality_deletes(&self.plan, entry);
+        let file = self.files.open(entry)?;
+        let keys = eq.iter().flat_map(|d| d.field_ids.iter().copied());
+        // The file's columns to read, and — by position, for a table with no schema — where each
+        // of `columns` is among them.
+        let (read, at) = match &self.plan.schema {
+            Some(_) => (
+                crate::iceberg::file_columns(file.schema(), &columns.schema, keys),
+                None,
+            ),
+            None => {
+                let width = file.schema().fields().len();
+                if width != self.schema.fields().len() {
+                    return Err(EngineError::Other(format!(
+                        "iceberg data file {} has {width} columns, and the table's first has {}",
+                        entry.path.display(),
+                        self.schema.fields().len()
+                    )));
+                }
+                let wanted: Vec<usize> = match &columns.indices {
+                    Some(indices) => indices.clone(),
+                    None => (0..width).collect(),
+                };
+                let mut read = crate::iceberg::file_columns(
+                    file.schema(),
+                    &arrow_schema::Schema::empty(),
+                    keys,
+                );
+                read.extend(&wanted);
+                read.sort_unstable();
+                read.dedup();
+                let at: Vec<usize> = wanted
+                    .iter()
+                    .map(|w| read.partition_point(|r| r < w))
+                    .collect();
+                (read, Some(at))
+            }
+        };
+        let mut phys = 0i64;
+        let mut more = true;
+        file.read(
+            ctx,
+            RowsToRead {
+                batch_size: batch_size.max(1),
+                offset: 0,
+                limit: None,
+                row_groups: None,
+                columns: Some(read),
+            },
+            |batch| {
+                let rows = batch.num_rows();
+                let live = drop_positions(batch, phys, &entry.deletes)?;
+                phys += rows as i64;
+                let live = apply_equality_deletes(live, &eq)?;
+                if live.num_rows() == 0 {
+                    return Ok(true);
+                }
+                let live = match &at {
+                    None => crate::iceberg::project_batch(&live, &columns.schema)?,
+                    Some(at) => RecordBatch::try_new_with_options(
+                        columns.schema.clone(),
+                        at.iter().map(|&c| live.column(c).clone()).collect(),
+                        &arrow_array::RecordBatchOptions::new()
+                            .with_row_count(Some(live.num_rows())),
+                    )
+                    .map_err(EngineError::arrow)?,
+                };
+                more = each(live)?;
+                Ok(more)
+            },
+        )?;
+        Ok(more)
+    }
+}
+
+/// A Delta table planned once, for a reader that reads it a data file at a time: SQL's
+/// ([`crate::engine::sql`]), which reads the files in partitions as each query asks for them.
+///
+/// Planned as the grid plans the table ([`LocalReaderEngine::delta_plan`]): by replaying its log,
+/// on this machine or in an object store as the call's identity. Its files are read through the
+/// stores resolved then, never resolved again as they are read.
+#[cfg(all(feature = "delta", feature = "sql"))]
+pub(crate) struct PlannedDelta {
+    plan: crate::engine::delta::TablePlan,
+    files: DataFiles,
+    /// The log's schema, partition columns in their places ([`crate::engine::delta::schema`]).
+    schema: SchemaRef,
+}
+
+#[cfg(all(feature = "delta", feature = "sql"))]
+impl LocalReaderEngine {
+    /// Plan the Delta table `source` names for [`PlannedTable::read_file`]. Its schema is the
+    /// log's, so a table with no live files reads as no rows of it, as the grid reads it. A table
+    /// the replay refuses (deletion vectors, column mapping) is refused here, as the grid refuses
+    /// it.
+    pub(crate) fn plan_delta(&self, ctx: &RequestContext, source: &Source) -> Result<PlannedDelta> {
+        let (plan, files) = self.delta_plan(ctx, source)?;
+        let schema = crate::engine::delta::schema(&plan)?;
+        Ok(PlannedDelta {
+            plan,
+            files,
+            schema,
+        })
+    }
+}
+
+#[cfg(all(feature = "delta", feature = "sql"))]
+impl PlannedDelta {
+    /// The type of the partition column `compare` compares, when a file's partition value shows
+    /// whether the comparison holds for its rows: the value is of the column's own type, and one
+    /// whose values compare without question — a boolean, an integer, a string, a date, a
+    /// timestamp or a decimal, never a float, whose NaN and signed zeros are not worth ruling a
+    /// file out by.
+    fn partition_type(&self, compare: &Compare) -> Option<&DataType> {
+        let partition = self
+            .plan
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.is_partition && f.name == compare.column);
+        if !partition {
+            return None;
+        }
+        let dt = self
+            .schema
+            .field_with_name(&compare.column)
+            .ok()?
+            .data_type();
+        let ordered = matches!(
+            dt,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Utf8
+                | DataType::Date32
+                | DataType::Timestamp(..)
+                | DataType::Decimal128(..)
+        );
+        (ordered && *dt == compare.value.data_type()).then_some(dt)
+    }
+}
+
+#[cfg(all(feature = "delta", feature = "sql"))]
+impl PlannedTable for PlannedDelta {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn files(&self) -> usize {
+        self.plan.files.len()
+    }
+
+    /// A comparison of a partition column with a value of the column's type
+    /// ([`PlannedDelta::partition_type`]) rules out the files whose partition value it does not
+    /// hold for.
+    fn prunes(&self, compare: &Compare) -> bool {
+        self.partition_type(compare).is_some()
+    }
+
+    /// The files whose partition values every comparison of a partition column holds for, as SQL
+    /// compares the rows of the file, each of which holds the file's value: the value as a read of
+    /// the file builds the column ([`crate::engine::delta::partition_array`]), null where the log
+    /// has none or it does not read as the column's type, and a comparison with null holds for no
+    /// row. Each distinct value is compared once.
+    fn may_match(&self, compares: &[Compare]) -> Vec<usize> {
+        let compares: Vec<(&Compare, &DataType)> = compares
+            .iter()
+            .filter_map(|compare| Some((compare, self.partition_type(compare)?)))
+            .collect();
+        let mut held: Vec<std::collections::HashMap<Option<&str>, bool>> =
+            vec![Default::default(); compares.len()];
+        (0..self.plan.files.len())
+            .filter(|&i| {
+                let file = &self.plan.files[i];
+                compares
+                    .iter()
+                    .zip(held.iter_mut())
+                    .all(|((compare, dt), held)| {
+                        let value = file
+                            .partition_values
+                            .get(&compare.column)
+                            .and_then(|v| v.as_deref());
+                        *held.entry(value).or_insert_with(|| {
+                            let cell = crate::engine::delta::partition_array(value, dt, 1);
+                            compare.holds(&cell).unwrap_or(true)
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    /// Data file `i` is read from its first row, as the grid's read of it, for the data columns of
+    /// `columns` alone, found by name ([`crate::engine::delta::file_columns`]); a query of no
+    /// column, or of partition columns only, reads the row counts. Each batch is put in the shape
+    /// of `columns` ([`crate::engine::delta::project_file_batch`]): its partition columns filled
+    /// from the file's `partitionValues`, a column the file predates filled with nulls.
+    fn read_file(
+        &self,
+        ctx: &RequestContext,
+        i: usize,
+        batch_size: usize,
+        columns: &ScanColumns,
+        each: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        ctx.check()?;
+        let entry = &self.plan.files[i];
+        let file = self.files.open_at(&entry.path, entry.size)?;
+        let read = crate::engine::delta::file_columns(file.schema(), &columns.schema, &self.plan);
+        let mut more = true;
+        file.read(
+            ctx,
+            RowsToRead {
+                batch_size: batch_size.max(1),
+                offset: 0,
+                limit: None,
+                row_groups: None,
+                columns: Some(read),
+            },
+            |batch| {
+                more = each(crate::engine::delta::project_file_batch(
+                    &batch,
+                    &columns.schema,
+                    &self.plan,
+                    entry,
+                )?)?;
+                Ok(more)
+            },
+        )?;
+        Ok(more)
+    }
+}
+
+/// A directory of Parquet files laid out once, for a reader that reads it a data file at a time:
+/// SQL's ([`crate::engine::sql`]), which reads the files in partitions as each query asks for them.
+///
+/// Laid out as the grid lays the directory out ([`LocalReaderEngine::dataset_layout`]): its files
+/// listed once, every file's footer read for the union of their columns, and the `key=value`
+/// directories each file sits under read for its partition columns. Each file is opened again as
+/// it is read, confined to the call's root as it is opened.
+#[cfg(feature = "sql")]
+pub(crate) struct PlannedDataset {
+    files: Vec<std::path::PathBuf>,
+    /// Each file's `key=value` directories, outermost first ([`crate::source::hive_partitions`]).
+    parts: Vec<Vec<(String, String)>>,
+    layout: DatasetLayout,
+}
+
+#[cfg(feature = "sql")]
+impl LocalReaderEngine {
+    /// Lay out the directory of Parquet files `source` names for [`PlannedTable::read_file`], as
+    /// the grid lays it out. A directory with no Parquet file, or whose files give a column two
+    /// types, is refused here, as the grid refuses it.
+    pub(crate) fn plan_dataset(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> Result<PlannedDataset> {
+        let files = crate::source::list_parquet_files(&source.path);
+        let layout = self.dataset_layout(ctx, source, &files)?;
+        let parts = files
+            .iter()
+            .map(|f| crate::source::hive_partitions(f, &source.path))
+            .collect();
+        Ok(PlannedDataset {
+            files,
+            parts,
+            layout,
+        })
+    }
+}
+
+#[cfg(feature = "sql")]
+impl PlannedDataset {
+    /// Data file `i`'s value of partition column `key`: the value the directory named for `key`
+    /// it sits under gives, or none when it sits under no such directory.
+    fn partition_value(&self, i: usize, key: &str) -> Option<&str> {
+        self.parts[i]
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[cfg(feature = "sql")]
+impl PlannedTable for PlannedDataset {
+    fn schema(&self) -> &SchemaRef {
+        &self.layout.full
+    }
+
+    fn files(&self) -> usize {
+        self.files.len()
+    }
+
+    /// A comparison of a partition column with a string rules out the files whose directory's
+    /// value it does not hold for: a partition column is text, and a string compares with it as
+    /// text.
+    fn prunes(&self, compare: &Compare) -> bool {
+        self.layout.part_keys.contains(&compare.column)
+            && compare.value.data_type() == DataType::Utf8
+    }
+
+    /// The files whose partition values every comparison of a partition column holds for, as SQL
+    /// compares the rows of the file, each of which holds the file's value: the text of the
+    /// directory it sits under, or null where it sits under none, and a comparison with null holds
+    /// for no row. Each distinct value is compared once.
+    fn may_match(&self, compares: &[Compare]) -> Vec<usize> {
+        let compares: Vec<&Compare> = compares.iter().filter(|c| self.prunes(c)).collect();
+        let mut held: Vec<std::collections::HashMap<Option<&str>, bool>> =
+            vec![Default::default(); compares.len()];
+        (0..self.files.len())
+            .filter(|&i| {
+                compares.iter().zip(held.iter_mut()).all(|(compare, held)| {
+                    let value = self.partition_value(i, &compare.column);
+                    *held.entry(value).or_insert_with(|| {
+                        let cell: ArrayRef = Arc::new(StringArray::from(vec![value]));
+                        compare.holds(&cell).unwrap_or(true)
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Data file `i` is read from its first row, as the grid's read of it, for the data columns of
+    /// `columns` it has alone, found by name; a query of no column, or of partition columns only,
+    /// reads the row counts. Each batch is put in the shape of `columns`, as the grid's read puts
+    /// it in the directory's: a data column the file lacks null, a partition column the text of
+    /// the directory the file sits under, null where it sits under none.
+    fn read_file(
+        &self,
+        ctx: &RequestContext,
+        i: usize,
+        batch_size: usize,
+        columns: &ScanColumns,
+        each: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        ctx.check()?;
+        let data = self.layout.data.fields().len();
+        let indices: Vec<usize> = match &columns.indices {
+            Some(indices) => indices.clone(),
+            None => (0..self.layout.full.fields().len()).collect(),
+        };
+        let builder = ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(
+            ctx.root(),
+            &self.files[i],
+        )?)
+        .map_err(EngineError::parquet)?;
+        let wanted: Vec<&str> = indices
+            .iter()
+            .filter(|&&j| j < data)
+            .map(|&j| self.layout.data.field(j).name().as_str())
+            .collect();
+        let roots: Vec<usize> = builder
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| wanted.contains(&f.name().as_str()))
+            .map(|(root, _)| root)
+            .collect();
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        let reader = builder
+            .with_projection(mask)
+            .with_batch_size(batch_size.max(1))
+            .build()
+            .map_err(EngineError::parquet)?;
+        for batch in reader {
+            ctx.check()?;
+            let batch = batch.map_err(EngineError::arrow)?;
+            let n = batch.num_rows();
+            let cells: Vec<ArrayRef> = indices
+                .iter()
+                .zip(columns.schema.fields())
+                .map(|(&j, field)| {
+                    if j < data {
+                        return batch
+                            .column_by_name(field.name())
+                            .cloned()
+                            .unwrap_or_else(|| arrow_array::new_null_array(field.data_type(), n));
+                    }
+                    match self.partition_value(i, field.name()) {
+                        Some(v) => Arc::new(StringArray::from(vec![v; n])) as ArrayRef,
+                        None => arrow_array::new_null_array(&DataType::Utf8, n),
+                    }
+                })
+                .collect();
+            let batch = RecordBatch::try_new_with_options(
+                columns.schema.clone(),
+                cells,
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(n)),
+            )
+            .map_err(EngineError::arrow)?;
+            if !each(batch)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The equality deletes of `plan` that apply to data file `entry`: those with a strictly higher
+/// sequence number (so rows re-inserted after a delete survive), and a partition that matches the
+/// file's (so a delete written for one partition does not reach into another). The second half is
+/// [`crate::iceberg::EqualityDelete::applies_to_partition`], which only skips a delete when the two
+/// partitions are provably different.
+#[cfg(feature = "iceberg")]
+fn applicable_equality_deletes<'a>(
+    plan: &'a crate::iceberg::TablePlan,
+    entry: &crate::iceberg::DataFileEntry,
+) -> Vec<&'a crate::iceberg::EqualityDelete> {
+    plan.equality_deletes
+        .iter()
+        .filter(|d| {
+            if d.seq <= entry.seq {
+                return false;
+            }
+            // A partition tuple records no spec id, so two of them are only comparable when the
+            // table has exactly one partition spec. Under spec evolution, same-arity tuples may be
+            // over different source columns, and "provably different" would then skip a delete that
+            // should apply — resurfacing deleted rows, which is the one direction this reader
+            // refuses. An evolved table therefore applies the delete, erring the same way
+            // `applies_to_partition` already does when it cannot prove a difference.
+            if !plan.single_partition_spec {
+                return true;
+            }
+            d.applies_to_partition(&entry.partition)
+        })
+        .collect()
 }
 
 /// Drop the rows of `batch` whose **physical** position (`phys_start + row_index`) is in `del`

@@ -199,8 +199,10 @@ fn a_client_session_over_stdio() {
     assert_eq!(described["columns"][0]["max"], json!("999"));
     assert_eq!(described["columns"][1]["min"], json!("Lima"));
 
+    // Named from the root, so the answer doesn't say where the root sits on this machine.
     let (_, listed) = server.call("list", json!({}));
-    assert_eq!(listed["dir"], json!(root));
+    assert_eq!(listed["dir"], json!("."));
+    assert!(!listed.to_string().contains(root), "{listed}");
     assert_eq!(listed["entries"].as_array().unwrap().len(), 2);
 
     // `--max-rows` caps what a call may ask for.

@@ -60,9 +60,14 @@ env:
   # and `compression`, zstd, bzip2 and xz text. None of the last three adds a crate: reqwest is
   # already in for `catalog`, the Parquet writer for `serve`'s exports, and the three codecs for
   # DataFusion's own reads. `contracts` (from 0.6) is `check --contract` and a mart's
-  # `--contract`, through Covenant (covenant-data, +3 crates). This list is copied by hand into
-  # packaging/windows/build-msi.ps1, RELEASING.md and docs/CONFIG, DEPLOY and GUIDE.
-  FEATURES: serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml
+  # `--contract`, through Covenant: covenant-data, serde-saphyr (which it parses YAML with from
+  # 0.3) and the six crates serde-saphyr brings, 8 in all. `openlineage` and `observe` (from 0.7)
+  # send a run to an OpenLineage endpoint and a table to a Pulse monitor, and only when asked; both
+  # are the reqwest client `catalog` already links, so they add no crate. `flight` (from 0.7) is `lakeleto flight`, a read-only
+  # Flight SQL server for ADBC, JDBC and notebooks: arrow-flight, tonic and prost, +8 crates and
+  # 681,472 bytes on x86_64 Linux. This list is copied by hand into packaging/windows/build-msi.ps1,
+  # RELEASING.md and docs/CONFIG, DEPLOY and GUIDE.
+  FEATURES: serve,sql,iceberg,object-store,catalog,sqlite,postgres,mysql,delta,mcp,remote,parquet-out,compression,contracts,zip,excel,xml,openlineage,observe,flight
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:

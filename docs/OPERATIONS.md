@@ -146,8 +146,8 @@ it. `chmod 600` it, or move the secret to its variable.
   `--default-scan` (server). Without the `sql` feature, grid sort/filter runs over a
   bounded working set (~200k rows) and the `/v1/rows` response's `bounded` flag marks a
   partial view; with `sql`, sort/filter/count are pushed into DataFusion and are exact over
-  the whole table, an Iceberg or Delta table or a Parquet directory being read into memory
-  whole for it first. Exports are capped at 1,000,000 rows **and** 512 MiB (413 past either) —
+  the whole table, an Iceberg or Delta table or a Parquet directory read a data file at a
+  time. Exports are capped at 1,000,000 rows **and** 512 MiB (413 past either) —
   narrow the view (filters / fewer columns) for large downloads.
 - **Four queries at a time.** `POST /v1/query`, `/v1/export`, a saved query's export,
   `POST /v1/tables` and a workspace run hold their answer in memory while they work, so `serve`

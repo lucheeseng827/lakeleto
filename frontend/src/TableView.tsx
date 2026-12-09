@@ -4,9 +4,10 @@
 // the tab object so they round-trip through the workspace store. SQL "Run" goes up to the shell
 // (onRunSql) so the run is recorded in the workspace history and its result is cached.
 import { useEffect, useState, type CSSProperties } from "react";
-import { displayPath, isJsonSource, normalizeJsonPath, type Backend, type Conn, type Profile, type Row, type SchemaResp } from "./api";
+import { displayPath, isJsonSource, normalizeJsonPath, readsAsJson, type Backend, type Conn, type Profile, type Row, type SchemaResp } from "./api";
 import { Banner, Button, cellText, Chip, DataGrid, filterRows, InlineEdit, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
 import { DiffPane } from "./diff";
+import { LineagePane } from "./lineage";
 import { isSchemaMismatch } from "./drifts";
 import { DistributionDetail, MiniDistribution } from "./viz";
 import { answerNote, ResultPane } from "./chart";
@@ -21,13 +22,14 @@ const basename = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastI
 // Shows and copies a clean `C:\…` path instead of the server's canonical `\\?\C:\…`.
 const cleanPath = displayPath;
 
-/** One tab's explorer for a single source: its Grid, Schema, Profile, Diff and SQL views. Diff is
- *  offered when `canDiff`: the server answers `GET /v1/diff`. A directory whose files give a column
- *  more than one type offers its schema drift, when `onDrift` is given. */
-export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift }: {
+/** One tab's explorer for a single source: its Grid, Schema, Profile, Diff, Lineage and SQL views.
+ *  Diff is offered when `canDiff`: the server answers `GET /v1/diff`; Lineage when `canLineage`: it
+ *  has a lineage server to ask (`GET /v1/lineage`). A directory whose files give a column more than
+ *  one type offers its schema drift, when `onDrift` is given. */
+export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, canLineage = false, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift }: {
   backend: Backend; conn: Conn; tab: OpenTab;
   onPatch: (p: Partial<OpenTab>) => void;
-  onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean;
+  onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean; canLineage?: boolean;
   resolve: (s: string) => string; onOpenRow: (r: Row) => void;
   /** Writes the SQL's whole result as a new table under the name typed in place, offered as
    * `tableName`: present when the server writes them. */
@@ -47,8 +49,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   // it (that errors "names a whole database"); show a table picker instead. Guarded HERE so a tab
   // that lands on a whole-DB path by ANY route (restore, launcher, add) browses rather than errors.
   const wholeDb = /^(sqlite|postgres|postgresql|mysql):\/\//i.test(rpath) && !/[?&]table=/.test(rpath);
-  // A tab left on Diff, on a server that has none or at a whole database, shows its grid.
-  const sub = tab.sub === "Diff" && (!canDiff || wholeDb) ? "Grid" : tab.sub;
+  // A tab left on Diff or Lineage, on a server that has none or at a whole database, shows its grid.
+  const sub = (tab.sub === "Diff" && (!canDiff || wholeDb)) || (tab.sub === "Lineage" && (!canLineage || wholeDb)) ? "Grid" : tab.sub;
   const [schema, setSchema] = useState<SchemaResp | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   // The column whose distribution is drawn large under the Profile table, by name.
@@ -120,7 +122,7 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   };
   // Where a JSON source's rows come from: the path the tab was given — `""` being the whole
   // document — or else the member the reader found, if it found one.
-  const isJson = schema?.format === "json" || isJsonSource(rpath);
+  const isJson = readsAsJson(schema?.format) || isJsonSource(rpath);
   const detected = jsonPath == null ? schema?.records_path ?? null : null;
   const recordsLabel = jsonPath === "" ? "whole document" : jsonPath ?? (detected ? `${detected} · auto` : "auto");
   const applyPath = (next: string | null) => {
@@ -165,7 +167,7 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   return (
     <main style={{ flex: "1 1 auto", minWidth: 0, display: "flex", flexDirection: "column" }}>
       <div style={{ padding: "var(--space-4) var(--gutter) 0", borderBottom: "var(--border-hairline)", background: "var(--panel)", flex: "0 0 auto" }}>
-        <Tabs tabs={canDiff && !wholeDb ? ["Grid", "Schema", "Profile", "Diff", "SQL"] : ["Grid", "Schema", "Profile", "SQL"]} value={sub} onChange={(t) => onPatch({ sub: t as SubView })} />
+        <Tabs tabs={["Grid", "Schema", "Profile", ...(canDiff && !wholeDb ? ["Diff"] : []), ...(canLineage && !wholeDb ? ["Lineage"] : []), "SQL"]} value={sub} onChange={(t) => onPatch({ sub: t as SubView })} />
       </div>
       <div style={toolbar}>
         <span role="button" tabIndex={0} onClick={copyPath}
@@ -303,6 +305,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
       {!wholeDb && sub === "Diff" && (
         <DiffPane backend={backend} path={rpath} flatten={flatten} jsonPath={jsonPath} tab={tab} onPatch={onPatch} sqlAvailable={sqlAvailable} />
       )}
+
+      {!wholeDb && sub === "Lineage" && <LineagePane backend={backend} path={rpath} />}
 
       {sub === "SQL" && (
         <div style={pane}>

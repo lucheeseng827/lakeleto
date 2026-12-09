@@ -1629,6 +1629,124 @@ fn prunes_by_bucket_partition() {
     assert_eq!(res.scanned_rows, 3, "range op: no bucket pruning");
 }
 
+/// A table whose two data files were written under bucket[16] on `id`: `a.parquet` holds id 34,
+/// in bucket 3, and `b.parquet` ids 10 and 100, declared in bucket 5 — a range that holds 34, so
+/// its own statistics can't skip it for `id = 34` and its partition value can. Each manifest entry
+/// carries its bucket as its partition tuple and no column bounds. `specs` are the metadata's
+/// partition specs and `default` its default spec's id.
+fn build_bucketed_table(dir: &Path, specs: serde_json::Value, default: i64) -> PathBuf {
+    let tbl = dir.join("tbl");
+    let meta = tbl.join("metadata");
+    let data = tbl.join("data");
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let mut entries = Vec::new();
+    for (name, ids, bucket) in [("a", vec![34], 3), ("b", vec![10, 100], 5)] {
+        let path = data.join(format!("{name}.parquet"));
+        write_parquet(
+            &path,
+            vec![id_field("id", DataType::Int64, false, 1)],
+            vec![Arc::new(Int64Array::from(ids)) as ArrayRef],
+        );
+        entries.push(Value::Record(vec![
+            ("status".into(), Value::Int(1)),
+            (
+                "data_file".into(),
+                Value::Record(vec![
+                    ("content".into(), Value::Int(0)),
+                    (
+                        "file_path".into(),
+                        Value::String(path.display().to_string()),
+                    ),
+                    ("file_format".into(), Value::String("PARQUET".into())),
+                    (
+                        "partition".into(),
+                        Value::Record(vec![("id_bucket".into(), Value::Int(bucket))]),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+    let manifest = meta.join("manifest-1.avro");
+    write_avro(&manifest, MANIFEST_PART_SCHEMA, entries);
+    let snap = meta.join("snap-1.avro");
+    write_avro(
+        &snap,
+        MANIFEST_LIST_SCHEMA,
+        vec![Value::Record(vec![
+            (
+                "manifest_path".into(),
+                Value::String(manifest.display().to_string()),
+            ),
+            ("content".into(), Value::Int(0)),
+        ])],
+    );
+    let metadata = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000000",
+        "location": tbl.display().to_string(),
+        "current-snapshot-id": 1,
+        "current-schema-id": 0,
+        "schemas": [ { "schema-id": 0, "type": "struct", "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"}
+        ] } ],
+        "default-spec-id": default,
+        "partition-specs": specs,
+        "snapshots": [ { "snapshot-id": 1, "manifest-list": snap.display().to_string() } ]
+    });
+    fs::write(
+        meta.join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(meta.join("version-hint.text"), "1").unwrap();
+    tbl
+}
+
+/// The partition specs of a table whose files were written under bucket[16] on `id` (spec 0) and
+/// whose default is now identity on `id` (spec 1).
+fn respecced() -> serde_json::Value {
+    serde_json::json!([
+        { "spec-id": 0, "fields": [
+            {"source-id": 1, "field-id": 1000, "name": "id_bucket", "transform": "bucket[16]"}
+        ] },
+        { "spec-id": 1, "fields": [
+            {"source-id": 1, "field-id": 1001, "name": "id", "transform": "identity"}
+        ] }
+    ])
+}
+
+/// A partition tuple carries no spec id, so once a table has had more than one partition spec, a
+/// file's tuple is not read as the default spec's: here the files' tuples are spec 0's buckets,
+/// which the default spec (identity on `id`) would read as ids, and `id = 34` would skip the file
+/// that holds it. The filter reads both files and finds its row; with one spec, the bucket still
+/// skips `b.parquet`.
+#[test]
+fn partition_values_prune_nothing_once_the_spec_has_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Source::detect(build_bucketed_table(dir.path(), respecced(), 1)).unwrap();
+    let res = LocalReaderEngine::default()
+        .scan(
+            &RequestContext::detached(),
+            &source,
+            &filter("id", FilterOp::Eq, "34"),
+        )
+        .unwrap();
+    assert_eq!((res.matched_rows, res.scanned_rows), (1, 3));
+
+    let dir = tempfile::tempdir().unwrap();
+    let one = serde_json::json!([respecced()[0].clone()]);
+    let source = Source::detect(build_bucketed_table(dir.path(), one, 0)).unwrap();
+    let res = LocalReaderEngine::default()
+        .scan(
+            &RequestContext::detached(),
+            &source,
+            &filter("id", FilterOp::Eq, "34"),
+        )
+        .unwrap();
+    assert_eq!((res.matched_rows, res.scanned_rows), (1, 1));
+}
+
 /// Build a table at `format-version` `version`, optionally carrying a **deletion vector**: a
 /// delete-manifest entry whose `file_format` is `puffin`, which is how Iceberg v3 represents
 /// positional deletes. The reader parses Parquet delete files only, so the DV would be dropped —
@@ -2185,4 +2303,645 @@ fn diff_compares_a_snapshot_with_the_table_now() {
         keyed.contains("`--key`") && keyed.contains("metadata"),
         "{keyed}"
     );
+}
+
+// ---- SQL reads the table as the grid does ----------------------------------------------
+
+/// The SQL engine reads an Iceberg table a data file at a time, through the reader the grid uses.
+/// Each fixture's columns, rows, count and windows through SQL are the grid's: deletes of either
+/// kind applied, an evolved schema unified, a flattened struct spread out, ties kept in the
+/// table's order across its files, and a file it cannot read refused as the grid refuses it.
+#[cfg(feature = "sql")]
+mod sql {
+    use super::*;
+    use arrow_array::StructArray;
+    use arrow_schema::{Fields, SchemaRef};
+    use lakeleto::engine::sql::DataFusionEngine;
+    use lakeleto::engine::{NamedSource, SortSpec};
+
+    type Rows = Vec<Vec<Option<String>>>;
+
+    fn at(tbl: &Path) -> Source {
+        Source::detect(tbl).unwrap()
+    }
+
+    /// Every row of `batches` as text, a cell at a time: `None` for null.
+    fn cells(batches: &[RecordBatch]) -> Rows {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let columns: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|c| arrow_cast::cast(c, &DataType::Utf8).unwrap())
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    columns
+                        .iter()
+                        .map(|c| {
+                            let c = c.as_any().downcast_ref::<StringArray>().unwrap();
+                            c.is_valid(row).then(|| c.value(row).to_string())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        rows
+    }
+
+    /// `sql` over `source` as table `t`.
+    fn run(source: &Source, sql: &str) -> lakeleto::Result<(SchemaRef, Vec<RecordBatch>)> {
+        let tables = [NamedSource {
+            name: "t".into(),
+            source: source.clone(),
+        }];
+        let out = DataFusionEngine::new().query(&RequestContext::detached(), sql, &tables)?;
+        Ok((out.schema, out.batches))
+    }
+
+    fn query(source: &Source, sql: &str) -> Rows {
+        cells(&run(source, sql).unwrap().1)
+    }
+
+    /// Each column's name and type.
+    fn columns(schema: &ArrowSchema) -> Vec<(String, DataType)> {
+        schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().clone(), f.data_type().clone()))
+            .collect()
+    }
+
+    /// `source` through SQL is the grid's table: the same columns of the same types, the same rows
+    /// (in any order for a query, in the grid's for the unsorted window the SQL engine's `scan`
+    /// reads on one partition), the same count, and each column on its own. Returns the grid's
+    /// rows, in its order.
+    fn same_as_the_grid(source: &Source) -> Rows {
+        let ctx = RequestContext::detached();
+        let grid = LocalReaderEngine::default()
+            .preview(&ctx, source, usize::MAX)
+            .unwrap();
+        let want = cells(&grid.batches);
+        let (schema, _) = run(source, "SELECT * FROM t LIMIT 0").unwrap();
+        assert_eq!(columns(&schema), columns(&grid.schema), "the columns");
+
+        let mut all = query(source, "SELECT * FROM t");
+        let mut sorted = want.clone();
+        all.sort();
+        sorted.sort();
+        assert_eq!(all, sorted, "SELECT *");
+
+        let window = DataFusionEngine::new()
+            .scan(
+                &ctx,
+                source,
+                &ScanSpec {
+                    offset: 0,
+                    limit: 1_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cells(&window.batch.batches), want, "the unsorted window");
+        assert_eq!(window.matched_rows, want.len());
+
+        assert_eq!(
+            query(source, "SELECT count(*) FROM t"),
+            [[Some(want.len().to_string())]],
+            "count(*)"
+        );
+        for (i, field) in grid.schema.fields().iter().enumerate() {
+            let mut column = query(source, &format!("SELECT \"{}\" FROM t", field.name()));
+            let mut expected: Vec<_> = want.iter().map(|row| vec![row[i].clone()]).collect();
+            column.sort();
+            expected.sort();
+            assert_eq!(column, expected, "column {}", field.name());
+        }
+        want
+    }
+
+    fn text(cells: &[&str]) -> Vec<Option<String>> {
+        cells.iter().map(|c| Some(c.to_string())).collect()
+    }
+
+    #[test]
+    fn a_minimal_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = same_as_the_grid(&at(&build_table(dir.path())));
+        assert_eq!(
+            rows,
+            [
+                text(&["1", "ada"]),
+                text(&["2", "grace"]),
+                text(&["3", "linus"])
+            ]
+        );
+    }
+
+    #[test]
+    fn positional_deletes_are_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = same_as_the_grid(&at(&build_table_with_deletes(dir.path())));
+        let ids: Vec<_> = rows.iter().map(|r| r[0].clone().unwrap()).collect();
+        assert_eq!(ids, ["1", "3", "4"]);
+    }
+
+    /// The equality delete is on `id`; a query of `name` alone still drops the rows it deletes.
+    #[test]
+    fn equality_deletes_are_applied_by_sequence_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = at(&build_equality_delete_table(dir.path()));
+        let rows = same_as_the_grid(&tbl);
+        assert_eq!(
+            rows,
+            [text(&["1", "a"]), text(&["3", "c"]), text(&["2", "b2"])]
+        );
+        let mut names = query(&tbl, "SELECT name FROM t");
+        names.sort();
+        assert_eq!(names, [text(&["a"]), text(&["b2"]), text(&["c"])]);
+    }
+
+    /// A promoted type, a renamed column and a column a file predates, through SQL.
+    #[test]
+    fn an_evolved_schema_is_unified_by_field_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = at(&build_evolved_table(dir.path()));
+        let rows = same_as_the_grid(&tbl);
+        assert_eq!(
+            rows,
+            [
+                vec![Some("1".into()), Some("ada".into()), None],
+                vec![Some("2".into()), Some("grace".into()), None],
+                vec![Some("3".into()), Some("linus".into()), Some("42".into())],
+            ]
+        );
+        assert_eq!(
+            query(&tbl, "SELECT name FROM t WHERE score = 42"),
+            [text(&["linus"])]
+        );
+    }
+
+    /// A struct column read flattened: SQL spreads it into the columns, names and nulls the grid
+    /// does, over the table SQL now reads itself rather than the grid's flattened copy.
+    #[test]
+    fn a_flattened_struct_column_is_the_grids() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = dir.path().join("people");
+        let data = tbl.join("data");
+        let meta = tbl.join("metadata");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&meta).unwrap();
+        let inner = Fields::from(vec![id_field("city", DataType::Utf8, true, 3)]);
+        let user = StructArray::new(
+            inner.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("oslo"), None, Some("lima")])) as ArrayRef],
+            Some(vec![true, true, false].into()),
+        );
+        let file = data.join("people.parquet");
+        write_parquet(
+            &file,
+            vec![
+                id_field("id", DataType::Int64, false, 1),
+                id_field("user", DataType::Struct(inner), true, 2),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(user) as ArrayRef,
+            ],
+        );
+        finalize_table(
+            &tbl,
+            &meta,
+            vec![stats_entry(&file, 3, &[], &[], &[], &[])],
+            serde_json::json!([
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "user", "required": false, "type": {
+                    "type": "struct",
+                    "fields": [ { "id": 3, "name": "city", "required": false, "type": "string" } ]
+                } }
+            ]),
+        );
+        let flat = at(&tbl).with_flatten(Some(lakeleto::Flatten::All));
+        let rows = same_as_the_grid(&flat);
+        assert_eq!(
+            rows,
+            [
+                vec![Some("1".into()), Some("oslo".into())],
+                vec![Some("2".into()), None],
+                vec![Some("3".into()), None],
+            ]
+        );
+        assert_eq!(
+            query(&flat, "SELECT id FROM t WHERE \"user.city\" = 'oslo'"),
+            [text(&["1"])]
+        );
+    }
+
+    /// Rows written to each data file, and how many files: 60,000 rows, past the depth at which
+    /// a sorted window is read in two passes.
+    const PER_FILE: i64 = 15_000;
+    const FILES: i64 = 4;
+
+    /// A table of four data files listed out of their names' order, each row's `id` its place in
+    /// the table and its `grp` that place modulo 3, so every `grp` is tied across every file.
+    fn build_tied_table(dir: &Path) -> PathBuf {
+        let tbl = dir.join("tied");
+        let data = tbl.join("data");
+        let meta = tbl.join("metadata");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&meta).unwrap();
+        let mut entries = Vec::new();
+        for (f, name) in ["d", "b", "a", "c"].iter().enumerate() {
+            let file = data.join(format!("{name}.parquet"));
+            let ids: Vec<i64> = (f as i64 * PER_FILE..(f as i64 + 1) * PER_FILE).collect();
+            let grps: Vec<i64> = ids.iter().map(|i| i % 3).collect();
+            write_parquet(
+                &file,
+                vec![
+                    id_field("id", DataType::Int64, false, 1),
+                    id_field("grp", DataType::Int64, false, 2),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(Int64Array::from(grps)) as ArrayRef,
+                ],
+            );
+            entries.push(stats_entry(&file, PER_FILE, &[], &[], &[], &[]));
+        }
+        finalize_table(
+            &tbl,
+            &meta,
+            entries,
+            serde_json::json!([
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "grp", "required": true, "type": "long" }
+            ]),
+        );
+        tbl
+    }
+
+    fn ids(rows: &Rows) -> Vec<i64> {
+        rows.iter()
+            .map(|r| r[0].as_ref().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// Over a table of several data files, read on as many partitions as the session plans for,
+    /// a window is exact: unsorted, it crosses from one file into the next in the table's order;
+    /// sorted by a key every file ties on, the tied rows come in the table's order, in a page
+    /// inside a run of ties, one crossing from one key to the next, and one deep enough to be read
+    /// in two passes.
+    #[test]
+    fn windows_over_several_data_files_are_exact_ties_and_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = at(&build_tied_table(dir.path()));
+        let rows = (PER_FILE * FILES) as usize;
+        let sql = DataFusionEngine::new();
+        let ctx = RequestContext::detached();
+
+        let from = PER_FILE as usize - 50;
+        let window = sql
+            .scan(
+                &ctx,
+                &tbl,
+                &ScanSpec {
+                    offset: from,
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let want: Vec<i64> = (from as i64..from as i64 + 100).collect();
+        assert_eq!(ids(&cells(&window.batch.batches)), want, "unsorted");
+        assert_eq!(window.matched_rows, rows);
+
+        let mut order: Vec<i64> = (0..rows as i64).collect();
+        order.sort_by_key(|&i| (i % 3, i));
+        for offset in [0, rows / 7, rows / 3 - 50, rows - 5_000] {
+            let window = sql
+                .scan(
+                    &ctx,
+                    &tbl,
+                    &ScanSpec {
+                        offset,
+                        limit: 100,
+                        sort: Some(SortSpec {
+                            column: "grp".into(),
+                            descending: false,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                ids(&cells(&window.batch.batches)),
+                order[offset..offset + 100],
+                "sorted, from row {offset}"
+            );
+            assert_eq!(window.matched_rows, rows);
+        }
+    }
+
+    /// A data file the plan names but that is not there is refused through SQL as the grid
+    /// refuses it, with the same kind of error, though SQL meets it only once the query reads it.
+    #[test]
+    fn a_missing_data_file_is_the_same_error_through_sql_as_in_the_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = build_tied_table(dir.path());
+        fs::remove_file(tbl.join("data").join("a.parquet")).unwrap();
+        let source = at(&tbl);
+        let Err(grid) =
+            LocalReaderEngine::default().preview(&RequestContext::detached(), &source, usize::MAX)
+        else {
+            panic!("the grid read a table with a data file missing");
+        };
+        let sql = run(&source, "SELECT count(*) FROM t").unwrap_err();
+        assert!(matches!(grid, lakeleto::EngineError::Io(_)), "grid: {grid}");
+        assert!(matches!(sql, lakeleto::EngineError::Io(_)), "sql: {sql}");
+        assert_eq!(sql.to_string(), grid.to_string());
+    }
+
+    /// A table of three data files, `a`, `b` and `c`, of 100 rows each: an `id` (a long) of
+    /// 0..100, 100..200 and 200..300, a `name` of `n` and the id in three digits, and the id as
+    /// a `score` (a double), a `small` (an int) and a `ratio` (a float). Its manifest records each
+    /// file's bounds on all five.
+    fn build_ranged_table(dir: &Path) -> PathBuf {
+        let tbl = dir.join("ranged");
+        let data = tbl.join("data");
+        let meta = tbl.join("metadata");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&meta).unwrap();
+        let mut entries = Vec::new();
+        for (f, name) in ["a", "b", "c"].iter().enumerate() {
+            let file = data.join(format!("{name}.parquet"));
+            let (lo, hi) = (f as i64 * 100, f as i64 * 100 + 99);
+            let ids: Vec<i64> = (lo..=hi).collect();
+            let names: Vec<String> = ids.iter().map(|i| format!("n{i:03}")).collect();
+            let scores: Vec<f64> = ids.iter().map(|&i| i as f64).collect();
+            let smalls: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
+            let ratios: Vec<f32> = ids.iter().map(|&i| i as f32).collect();
+            write_parquet(
+                &file,
+                vec![
+                    id_field("id", DataType::Int64, false, 1),
+                    id_field("name", DataType::Utf8, false, 2),
+                    id_field("score", DataType::Float64, false, 3),
+                    id_field("small", DataType::Int32, false, 4),
+                    id_field("ratio", DataType::Float32, false, 5),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(StringArray::from(names)) as ArrayRef,
+                    Arc::new(Float64Array::from(scores)) as ArrayRef,
+                    Arc::new(Int32Array::from(smalls)) as ArrayRef,
+                    Arc::new(arrow_array::Float32Array::from(ratios)) as ArrayRef,
+                ],
+            );
+            entries.push(stats_entry(
+                &file,
+                100,
+                &[(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)],
+                &[(3, 0), (5, 0)],
+                &[
+                    (1, lo.to_le_bytes().to_vec()),
+                    (2, format!("n{lo:03}").into_bytes()),
+                    (3, (lo as f64).to_le_bytes().to_vec()),
+                    (4, (lo as i32).to_le_bytes().to_vec()),
+                    (5, (lo as f32).to_le_bytes().to_vec()),
+                ],
+                &[
+                    (1, hi.to_le_bytes().to_vec()),
+                    (2, format!("n{hi:03}").into_bytes()),
+                    (3, (hi as f64).to_le_bytes().to_vec()),
+                    (4, (hi as i32).to_le_bytes().to_vec()),
+                    (5, (hi as f32).to_le_bytes().to_vec()),
+                ],
+            ));
+        }
+        finalize_table(
+            &tbl,
+            &meta,
+            entries,
+            serde_json::json!([
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "name", "required": true, "type": "string" },
+                { "id": 3, "name": "score", "required": true, "type": "double" },
+                { "id": 4, "name": "small", "required": true, "type": "int" },
+                { "id": 5, "name": "ratio", "required": true, "type": "float" }
+            ]),
+        );
+        tbl
+    }
+
+    /// A filter of a column against a value skips the data files whose bounds rule it out, and
+    /// still answers as the same filter written so nothing can prune by it. With `b.parquet` gone
+    /// from disk, a query whose filters keep it off that file answers, and one that needs it
+    /// fails, as the grid's read of a missing file does.
+    #[test]
+    fn a_filter_skips_the_data_files_their_bounds_rule_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = build_ranged_table(dir.path());
+        let tbl = at(&path);
+        let sorted = |sql: &str| {
+            let mut rows = query(&tbl, sql);
+            rows.sort();
+            rows
+        };
+        for (pruned, whole) in [
+            ("id < 100", "abs(id) < 100"),
+            ("id >= 250", "abs(id) >= 250"),
+            ("id = 150", "abs(id) = 150"),
+            ("150 > id", "150 > abs(id)"),
+            ("id <> 5", "abs(id) <> 5"),
+            ("id > 99 AND id < 201", "abs(id) > 99 AND abs(id) < 201"),
+            ("name = 'n150'", "lower(name) = 'n150'"),
+            ("name < 'n100'", "lower(name) < 'n100'"),
+            ("score >= 199.5", "abs(score) >= 199.5"),
+            ("score = 42", "abs(score) = 42"),
+            ("small < 100", "abs(small) < 100"),
+            ("small >= 150", "abs(small) >= 150"),
+            ("ratio >= 199.5", "abs(ratio) >= 199.5"),
+            ("ratio = 42", "abs(ratio) = 42"),
+            ("id = 1000", "abs(id) = 1000"),
+        ] {
+            let got = sorted(&format!("SELECT * FROM t WHERE {pruned}"));
+            let want = sorted(&format!("SELECT * FROM t WHERE {whole}"));
+            assert_eq!(got, want, "{pruned}");
+        }
+
+        fs::remove_file(path.join("data").join("b.parquet")).unwrap();
+        for (sql, n) in [
+            ("SELECT count(*) FROM t WHERE id < 100", "100"),
+            ("SELECT count(*) FROM t WHERE id >= 200", "100"),
+            ("SELECT count(*) FROM t WHERE name > 'n199'", "100"),
+            ("SELECT count(*) FROM t WHERE score <= 99.0", "100"),
+            ("SELECT count(*) FROM t WHERE small < 100", "100"),
+            ("SELECT count(*) FROM t WHERE ratio <= 99.0", "100"),
+            ("SELECT count(*) FROM t WHERE 50 > id AND id >= 10", "40"),
+            ("SELECT count(*) FROM t WHERE id = 1000", "0"),
+        ] {
+            let (_, got) = run(&tbl, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(cells(&got), [[Some(n.to_string())]], "{sql}");
+        }
+        for sql in [
+            "SELECT count(*) FROM t WHERE id >= 150",
+            "SELECT count(*) FROM t WHERE abs(id) < 100",
+            "SELECT count(*) FROM t WHERE id < 100 OR name = 'n150'",
+        ] {
+            let failed = run(&tbl, sql);
+            assert!(
+                matches!(failed, Err(lakeleto::EngineError::Io(_))),
+                "{sql}: {failed:?}"
+            );
+        }
+    }
+
+    /// SQL compares integers exactly, and the statistics compare as doubles: past 2^53 a value
+    /// and a bound that differ can round to the same double. A table of one file of one row, an
+    /// `id` of 2^53 + 1 with bounds to match, answers a comparison with 2^53 as SQL does: its file
+    /// is not skipped because the two round alike.
+    #[test]
+    fn an_integer_past_two_to_the_fifty_third_prunes_nothing_it_should_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = dir.path().join("big");
+        let (data, meta) = (tbl.join("data"), tbl.join("metadata"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&meta).unwrap();
+        let big: i64 = (1 << 53) + 1;
+        let file = data.join("a.parquet");
+        write_parquet(
+            &file,
+            vec![id_field("id", DataType::Int64, false, 1)],
+            vec![Arc::new(Int64Array::from(vec![big])) as ArrayRef],
+        );
+        let bound = vec![(1, big.to_le_bytes().to_vec())];
+        let entry = stats_entry(&file, 1, &[(1, 0)], &[], &bound, &bound);
+        finalize_table(
+            &tbl,
+            &meta,
+            vec![entry],
+            serde_json::json!([{ "id": 1, "name": "id", "required": true, "type": "long" }]),
+        );
+        let tbl = at(&tbl);
+        for filter in [
+            "id > 9007199254740992",
+            "id <> 9007199254740992",
+            "id = 9007199254740993",
+            "id >= 9007199254740993",
+            "id < 9007199254740994",
+        ] {
+            let sql = format!("SELECT count(*) FROM t WHERE {filter}");
+            assert_eq!(query(&tbl, &sql), [[Some("1".to_string())]], "{filter}");
+        }
+    }
+
+    /// Through SQL as in the grid, a table whose partition spec has changed since its files were
+    /// written is not pruned by their partition values: `id = 34` finds its row.
+    #[test]
+    fn partition_values_prune_nothing_once_the_spec_has_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = at(&build_bucketed_table(dir.path(), respecced(), 1));
+        let sql = "SELECT count(*) FROM t WHERE id = 34";
+        assert_eq!(query(&tbl, sql), [[Some("1".to_string())]]);
+    }
+
+    /// A table of two data files of `id` and `score`, a double, whose manifest bounds leave NaN
+    /// out, as Iceberg's do. `a.parquet` holds 1.0, 2.0 and a NaN, and its manifest records no
+    /// NaN count for it, as a writer may leave out. `b.parquet` holds 5.0 and a NaN with its sign
+    /// bit set (what x86 computes for 0.0 / 0.0), and counts it.
+    fn build_nan_table(dir: &Path) -> PathBuf {
+        let tbl = dir.join("nan");
+        let (data, meta) = (tbl.join("data"), tbl.join("metadata"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&meta).unwrap();
+        let negative_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let mut entries = Vec::new();
+        for (name, ids, scores, nans, (lo, hi)) in [
+            (
+                "a",
+                vec![1i64, 2, 3],
+                vec![1.0, 2.0, f64::NAN],
+                vec![],
+                (1.0f64, 2.0f64),
+            ),
+            (
+                "b",
+                vec![4, 5],
+                vec![5.0, negative_nan],
+                vec![(2, 1)],
+                (5.0, 5.0),
+            ),
+        ] {
+            let file = data.join(format!("{name}.parquet"));
+            let (first, last) = (ids[0], ids[ids.len() - 1]);
+            write_parquet(
+                &file,
+                vec![
+                    id_field("id", DataType::Int64, false, 1),
+                    id_field("score", DataType::Float64, false, 2),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+                    Arc::new(Float64Array::from(scores)) as ArrayRef,
+                ],
+            );
+            entries.push(stats_entry(
+                &file,
+                ids.len() as i64,
+                &[(1, 0), (2, 0)],
+                &nans,
+                &[
+                    (1, first.to_le_bytes().to_vec()),
+                    (2, lo.to_le_bytes().to_vec()),
+                ],
+                &[
+                    (1, last.to_le_bytes().to_vec()),
+                    (2, hi.to_le_bytes().to_vec()),
+                ],
+            ));
+        }
+        finalize_table(
+            &tbl,
+            &meta,
+            entries,
+            serde_json::json!([
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "score", "required": true, "type": "double" }
+            ]),
+        );
+        tbl
+    }
+
+    /// In SQL's order of doubles a NaN sorts above every number, and one with its sign bit set
+    /// below every number; a file's bounds leave both out. A comparison a NaN can satisfy keeps
+    /// every file not known to hold none, and each filter answers as the same filter written so
+    /// nothing can prune by it (`OR id < 0`, which no row matches).
+    #[test]
+    fn a_nan_outside_a_files_bounds_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl = at(&build_nan_table(dir.path()));
+        // The grid's filter orders a NaN as SQL does, and its pruning keeps to that too.
+        let grid = LocalReaderEngine::default()
+            .scan(
+                &RequestContext::detached(),
+                &tbl,
+                &filter("score", FilterOp::Lt, "-1e300"),
+            )
+            .unwrap();
+        assert_eq!(grid.matched_rows, 1);
+        for (filter, n) in [
+            ("score > 1e300", "1"),
+            ("score >= 1e300", "1"),
+            ("score < -1e300", "1"),
+            ("score <= -1e300", "1"),
+            ("score <> 2", "4"),
+            ("score = 5", "1"),
+        ] {
+            let count =
+                |filter: &str| query(&tbl, &format!("SELECT count(*) FROM t WHERE {filter}"));
+            let whole = count(&format!("{filter} OR id < 0"));
+            assert_eq!(whole, [[Some(n.to_string())]], "{filter} OR id < 0");
+            assert_eq!(count(filter), whole, "{filter}");
+        }
+    }
 }

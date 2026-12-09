@@ -1,0 +1,38 @@
+{
+  "dataset": {
+    "namespace": "s3://lake",
+    "name": "orders"
+  },
+  "from": "marquez",
+  "known": true,
+  "producers": [
+    {
+      "name": "load_orders",
+      "namespace": "etl",
+      "task": null,
+      "state": "COMPLETED",
+      "at": "2026-12-01T10:00:00Z",
+      "run_id": "870492da-ecfb-4be0-91b9-9a89ddd3db90"
+    }
+  ],
+  "consumers": [
+    {
+      "name": "daily_revenue",
+      "namespace": "bi",
+      "task": null,
+      "state": "FAILED",
+      "at": "2026-12-01T12:00:00Z",
+      "run_id": "870492da-ecfb-4be0-91b9-9a89ddd3db90"
+    },
+    {
+      "name": "check s3://lake/orders",
+      "namespace": "lakeleto",
+      "task": null,
+      "state": "COMPLETED",
+      "at": "2026-12-01T10:05:00Z",
+      "run_id": "870492da-ecfb-4be0-91b9-9a89ddd3db90"
+    }
+  ],
+  "consumers_are": "readers",
+  "notes": []
+}

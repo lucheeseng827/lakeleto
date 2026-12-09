@@ -50,6 +50,10 @@ impl FormatReader for Excel {
         &["xlsx", "xlsm", "xlsb", "xls", "ods"]
     }
 
+    fn built(&self) -> bool {
+        cfg!(feature = "excel")
+    }
+
     /// A workbook in a store is handed over as the object, not its bytes: read whole all the
     /// same, but by its version, so it is parsed once a version as a file is.
     fn streams_objects(&self) -> bool {

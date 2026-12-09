@@ -53,6 +53,17 @@ pub enum Format {
     Excel,
     /// An XML document (`.xml`), its rows an element that repeats — see [`crate::format::xml`].
     Xml,
+    /// An Avro Object Container File (`.avro`), read block by block — see
+    /// [`crate::format::avro`]. Behind the `avro` feature; a build without it says so.
+    Avro,
+    /// MessagePack (`.msgpack`, `.mpk`), read as the JSON it holds — see
+    /// [`crate::format::transcode`]. Behind the `msgpack` feature; a build without it says so.
+    MsgPack,
+    /// CBOR (`.cbor`), read as the JSON it holds. Behind the `cbor` feature.
+    Cbor,
+    /// A YAML document or stream of documents (`.yaml`, `.yml`), read as the JSON it holds.
+    /// Behind the `yaml` feature, which is also what claims the extensions.
+    Yaml,
     /// A database table reached over a connection URI (`sqlite://` / `postgres://` / `mysql://`).
     /// The dialect + table live in the URI (parsed by the `database` engine), so this is just the
     /// "this source is a live DB, not a file" marker.
@@ -84,6 +95,10 @@ impl Format {
             Format::Text => "text",
             Format::Excel => "excel",
             Format::Xml => "xml",
+            Format::Avro => "avro",
+            Format::MsgPack => "msgpack",
+            Format::Cbor => "cbor",
+            Format::Yaml => "yaml",
             Format::Database => "database",
             Format::Unknown => "unknown",
         }
@@ -105,11 +120,24 @@ impl Format {
                 Some(Format::Excel)
             }
             "xml" => Some(Format::Xml),
+            "avro" => Some(Format::Avro),
+            "msgpack" | "messagepack" | "mpk" => Some(Format::MsgPack),
+            "cbor" => Some(Format::Cbor),
+            "yaml" | "yml" => Some(Format::Yaml),
             "database" | "db" | "sqlite" | "postgres" | "postgresql" | "mysql" => {
                 Some(Format::Database)
             }
             _ => None,
         }
+    }
+
+    /// Whether this format is read as JSON — JSON itself, or a format whose values are JSON's
+    /// (MessagePack, CBOR, YAML) — so a records path and flattening mean what they mean for JSON.
+    pub fn reads_as_json(&self) -> bool {
+        matches!(
+            self,
+            Format::Json | Format::MsgPack | Format::Cbor | Format::Yaml
+        )
     }
 
     /// The field delimiter for the delimited-text formats: tab for [`Format::Tsv`], comma
@@ -505,7 +533,7 @@ impl Source {
         let Some(json_path) = json_path else {
             return Ok(self);
         };
-        if !matches!(self.format, Format::Json | Format::Unknown) {
+        if !(self.format.reads_as_json() || self.format == Format::Unknown) {
             return Err(EngineError::UnsupportedFormat {
                 detail: format!(
                     "a JSON path selects records inside a JSON document, but {} is {}",
@@ -648,20 +676,27 @@ pub struct DirEntry {
     pub size: Option<u64>,
 }
 
-/// Drops each `.txt` and `.dat` from a listing that holds another table. A dataset often ships its
-/// notes as `.txt`, and a `.dat` is often not text at all; in a folder holding nothing else, such
-/// a file is the table. Either opens by its path all the same.
+/// Drops each `.txt` and `.dat`, and each YAML file, from a listing that holds another table. A
+/// dataset often ships its notes as `.txt` and its settings as YAML, and a `.dat` is often not
+/// text at all; in a folder holding nothing else, such a file is the table. Each opens by its path
+/// all the same.
 pub(crate) fn hide_notes(entries: &mut Vec<DirEntry>) {
     fn weak(e: &DirEntry) -> bool {
-        if e.kind != "file" || e.format.as_deref() != Some(Format::Text.as_str()) {
+        if e.kind != "file" {
             return false;
         }
-        let name = e.name.to_ascii_lowercase();
-        let name = [".gz", ".zst", ".bz2", ".xz"]
-            .iter()
-            .find_map(|codec| name.strip_suffix(codec))
-            .unwrap_or(&name);
-        name.ends_with(".txt") || name.ends_with(".dat")
+        match e.format.as_deref() {
+            Some(format) if format == Format::Yaml.as_str() => true,
+            Some(format) if format == Format::Text.as_str() => {
+                let name = e.name.to_ascii_lowercase();
+                let name = [".gz", ".zst", ".bz2", ".xz"]
+                    .iter()
+                    .find_map(|codec| name.strip_suffix(codec))
+                    .unwrap_or(&name);
+                name.ends_with(".txt") || name.ends_with(".dat")
+            }
+            _ => false,
+        }
     }
     if entries.iter().any(|e| e.format.is_some() && !weak(e)) {
         entries.retain(|e| !weak(e));
@@ -854,10 +889,18 @@ pub(crate) fn sniff_magic(path: &Path) -> Result<Format> {
     if head.starts_with(b"ARROW1") {
         return Ok(Format::Arrow);
     }
+    if head.starts_with(b"Obj\x01") {
+        return Ok(Format::Avro);
+    }
+    // CBOR's self-describe tag (55799), which a writer may put first to say what follows.
+    if head.starts_with(b"\xd9\xd9\xf7") {
+        return Ok(Format::Cbor);
+    }
     Err(EngineError::UnsupportedFormat {
         detail: format!(
-            "cannot infer the format of {} (unknown extension, and neither a Parquet nor an \
-             Arrow file); pass a .parquet/.csv/.json/.arrow path",
+            "cannot infer the format of {} (unknown extension, and not a Parquet, Arrow, Avro or \
+             self-described CBOR file); pass a .parquet/.csv/.json/.arrow/.avro path, or \
+             `--format`",
             path.display()
         ),
     })
@@ -1091,6 +1134,18 @@ mod tests {
             "object-store is a source capability, not a file format — a client iterating this \
              list to enumerate openable types must not meet it here"
         );
+        // A reader whose feature is off stays in the registry, to name its files and say what
+        // to rebuild with, but this build reads none of them.
+        for (name, built) in [
+            ("excel", cfg!(feature = "excel")),
+            ("xml", cfg!(feature = "xml")),
+            ("avro", cfg!(feature = "avro")),
+            ("msgpack", cfg!(feature = "msgpack")),
+            ("cbor", cfg!(feature = "cbor")),
+            ("yaml", cfg!(feature = "yaml")),
+        ] {
+            assert_eq!(formats.iter().any(|f| f == name), built, "{name}");
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1327,6 +1382,21 @@ mod tests {
         assert_eq!(
             listed(&[("README.txt", text), ("wine.csv", Some(Format::Csv))]),
             ["wine.csv"]
+        );
+        // YAML beside a table is its settings. Where nothing else is a table it is listed, beside
+        // any notes, which count as much as it does.
+        let yaml = Some(Format::Yaml);
+        assert_eq!(
+            listed(&[
+                ("dbt_project.yml", yaml),
+                ("schema.yaml.gz", yaml),
+                ("orders.json", Some(Format::Json)),
+            ]),
+            ["orders.json"]
+        );
+        assert_eq!(
+            listed(&[("rows.yaml", yaml), ("README.txt", text), ("raw", None)]),
+            ["rows.yaml", "README.txt", "raw"]
         );
     }
 }

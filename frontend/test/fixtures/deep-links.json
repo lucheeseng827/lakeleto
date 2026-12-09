@@ -1,0 +1,33 @@
+{
+  "_comment": "The deep-link contract, version 1 (docs/CONFIG.md, Deep links). links: what an emitter writes for each reference on `server`, and what the web app reads back from it; src/link.rs's tests write every one, test/deeplink.test.ts reads every one. refused: references no link may carry. parsed: addresses as the web app reads them, written by hand or by tools that keep to the contract less strictly.",
+  "version": 1,
+  "server": "http://127.0.0.1:7878",
+  "links": [
+    { "name": "an absolute file", "reference": "/srv/tables/orders.parquet", "link": "http://127.0.0.1:7878/?path=/srv/tables/orders.parquet" },
+    { "name": "a relative reference: the server's, from its --root", "reference": "orders.csv", "link": "http://127.0.0.1:7878/?path=orders.csv" },
+    { "name": "a mart's newest version", "reference": "marts/orders@latest", "link": "http://127.0.0.1:7878/?path=marts/orders%40latest" },
+    { "name": "an Iceberg table in a store, at a snapshot", "reference": "s3://lake/warehouse/orders@4821903", "link": "http://127.0.0.1:7878/?path=s3%3A//lake/warehouse/orders%404821903" },
+    { "name": "a catalog's table, as it was at an instant", "reference": "catalog://prod/sales/orders@2026-12-01T00:00:00Z", "link": "http://127.0.0.1:7878/?path=catalog%3A//prod/sales/orders%402026-12-01T00%3A00%3A00Z" },
+    { "name": "a database table: ?table= is part of the URI", "reference": "sqlite:///srv/shop.db?table=orders", "link": "http://127.0.0.1:7878/?path=sqlite%3A///srv/shop.db%3Ftable%3Dorders" },
+    { "name": "a database user with no password", "reference": "postgres://ana@db.example/shop?table=public.orders", "link": "http://127.0.0.1:7878/?path=postgres%3A//ana%40db.example/shop%3Ftable%3Dpublic.orders" },
+    { "name": "characters a query string splits or reads otherwise", "reference": "/srv/odd names/a b+c&d=e%f#g?.csv", "link": "http://127.0.0.1:7878/?path=/srv/odd%20names/a%20b%2Bc%26d%3De%25f%23g%3F.csv" },
+    { "name": "non-ASCII names, as UTF-8", "reference": "/srv/café/naïve.csv", "link": "http://127.0.0.1:7878/?path=/srv/caf%C3%A9/na%C3%AFve.csv" },
+    { "name": "a Windows path", "reference": "C:\\data\\orders.csv", "link": "http://127.0.0.1:7878/?path=C%3A%5Cdata%5Corders.csv" }
+  ],
+  "refused": [
+    { "name": "a password in the URI's userinfo", "reference": "postgres://ana:hunter2@db.example/shop?table=t" },
+    { "name": "a password in the URI's query", "reference": "postgres://db.example/shop?password=hunter2&table=t" },
+    { "name": "no reference at all", "reference": "" }
+  ],
+  "parsed": [
+    { "name": "a bare + is a space, which is why links encode it", "search": "?path=/srv/a+b.csv", "path": "/srv/a b.csv" },
+    { "name": "v=1 is version 1", "search": "?v=1&path=orders.csv", "path": "orders.csv" },
+    { "name": "a later version opens nothing", "search": "?v=2&path=orders.csv", "path": null, "refused": true },
+    { "name": "a version that is no number opens nothing", "search": "?v=latest&path=orders.csv", "path": null, "refused": true },
+    { "name": "a parameter the contract does not name is ignored", "search": "?path=orders.csv&utm_source=pulse", "path": "orders.csv" },
+    { "name": "the first path wins", "search": "?path=a.csv&path=b.csv", "path": "a.csv" },
+    { "name": "an empty path opens nothing", "search": "?path=", "path": null },
+    { "name": "no path opens nothing", "search": "", "path": null },
+    { "name": "the server the app reaches does not change the path", "search": "?api=https%3A%2F%2Flake.example&path=orders.csv", "path": "orders.csv" }
+  ]
+}
