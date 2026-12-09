@@ -302,18 +302,20 @@ fn dagron_is_asked_by_uri_and_its_consumers_are_subscribers() {
         json!({ "id": 7, "uri": uri, "workflow": workflow, "run_id": run, "task_id": "t",
                 "task_name": "load", "source": "task", "at": at })
     };
+    // The registry is read before the events, so a dataset first updated between the two reads
+    // is one the registry does not know yet.
     let (url, rx) = server(vec![
+        Reply::json(
+            200,
+            json!([{ "uri": uri, "updated_at": "2026-12-02T00:00:00Z", "last_run_id": "r2",
+                     "last_task": "load", "updates": 2, "consumers": ["report"] }]),
+        ),
         Reply::json(
             200,
             json!([
                 event("etl", "r2", "2026-12-02T00:00:00Z"),
                 event("etl", "r1", "2026-12-01T00:00:00Z")
             ]),
-        ),
-        Reply::json(
-            200,
-            json!([{ "uri": uri, "updated_at": "2026-12-02T00:00:00Z", "last_run_id": "r2",
-                     "last_task": "load", "updates": 2, "consumers": ["report"] }]),
         ),
     ]);
     let from = format!("dagron:{url}");
@@ -326,11 +328,11 @@ fn dagron_is_asked_by_uri_and_its_consumers_are_subscribers() {
     );
     assert_eq!(code, 0, "{stderr}");
     let requests = seen(&rx, 2);
-    assert_eq!(requests[0].path(), "/api/datasets/events");
-    assert_eq!(requests[0].query("uri").as_deref(), Some(uri.as_str()));
-    assert_eq!(requests[0].query("limit").as_deref(), Some("100"));
-    assert_eq!(requests[1].path(), "/api/datasets");
-    assert_eq!(requests[1].query("limit").as_deref(), Some("500"));
+    assert_eq!(requests[0].path(), "/api/datasets");
+    assert_eq!(requests[0].query("limit").as_deref(), Some("500"));
+    assert_eq!(requests[1].path(), "/api/datasets/events");
+    assert_eq!(requests[1].query("uri").as_deref(), Some(uri.as_str()));
+    assert_eq!(requests[1].query("limit").as_deref(), Some("100"));
     for r in &requests {
         assert_eq!(
             r.header("authorization"),
@@ -408,8 +410,8 @@ fn the_dagron_recipe_produces_the_dataset_lineage_asks_dagron_about() {
     let (code, _, stderr) = run(&["--lineage-from", &from, "lineage", observed], &[]);
     assert_eq!(code, 0, "{stderr}");
     let asked = seen(&rx, 2);
-    assert_eq!(asked[0].path(), "/api/datasets/events");
-    assert_eq!(asked[0].query("uri").as_deref(), Some(produced[0]));
+    assert_eq!(asked[1].path(), "/api/datasets/events");
+    assert_eq!(asked[1].query("uri").as_deref(), Some(produced[0]));
 }
 
 #[test]

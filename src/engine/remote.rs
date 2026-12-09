@@ -570,7 +570,8 @@ impl RemoteEngine {
 /// whole of it. The rows are trimmed to the cap the caller asked for, which a server may have
 /// raised (it serves one row at least).
 struct Incoming {
-    body: std::io::BufReader<reqwest::blocking::Response>,
+    /// The response, until the stream is done with it: let go then, which hangs up.
+    body: Option<std::io::BufReader<reqwest::blocking::Response>>,
     /// The stream's schema, once its first message has said it.
     schema: Option<arrow_schema::SchemaRef>,
     /// The dictionaries the stream has sent, by id, for the batches that use them.
@@ -667,7 +668,10 @@ impl Incoming {
     /// first: a peer that declares a large message and sends nothing costs nothing here.
     fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
         let mut got = Vec::with_capacity(n.min(64 * 1024));
-        if let Err(e) = (&mut self.body).take(n as u64).read_to_end(&mut got) {
+        let Some(body) = self.body.as_mut() else {
+            return Err(self.cut_inside());
+        };
+        if let Err(e) = body.take(n as u64).read_to_end(&mut got) {
             self.ctx.check()?;
             return Err(EngineError::Remote(format!(
                 "reading response from {}: {e}",
@@ -695,8 +699,11 @@ impl Incoming {
     /// Fill `buf` from the body, or as much of it as there is: the bytes read.
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
         let mut read = 0;
+        let Some(body) = self.body.as_mut() else {
+            return Ok(0);
+        };
         while read < buf.len() {
-            match self.body.read(&mut buf[read..]) {
+            match body.read(&mut buf[read..]) {
                 Ok(0) => break,
                 Ok(n) => read += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -804,8 +811,10 @@ impl Iterator for Incoming {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.done || self.rows_left == Some(0) {
-                // Dropping the response here, as at an error, hangs up: a server that streams
-                // stops its query when it sees that.
+                // Letting go of the response hangs up: a server that streams stops its query when
+                // it sees that. So it is let go here, at the last of the rows asked for and at an
+                // error, not when the caller drops the stream.
+                self.body = None;
                 return None;
             }
             match self.decode_next() {
@@ -818,11 +827,15 @@ impl Iterator for Incoming {
                         }
                         None => batch,
                     };
+                    if self.rows_left == Some(0) {
+                        self.body = None;
+                    }
                     return Some(Ok(batch));
                 }
                 Ok(None) => continue,
                 Err(e) => {
                     self.done = true;
+                    self.body = None;
                     return Some(Err(e));
                 }
             }
@@ -959,7 +972,7 @@ impl Engine for RemoteEngine {
         let (url, req) = self.query_request(sql, tables, limit, true)?;
         let resp = self.open(ctx, req, &url)?;
         let mut incoming = Incoming {
-            body: std::io::BufReader::with_capacity(64 * 1024, resp),
+            body: Some(std::io::BufReader::with_capacity(64 * 1024, resp)),
             schema: None,
             dictionaries: std::collections::HashMap::new(),
             url,

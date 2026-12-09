@@ -79,7 +79,8 @@ pub(crate) trait PlannedTable: Send + Sync + 'static {
     fn may_match(&self, compares: &[Compare]) -> Vec<usize>;
 
     /// Read data file `i`'s live rows of `columns`, `batch_size` to a batch, and hand them to
-    /// `each` until it returns `false`. Returns whether it never did.
+    /// `each` until it returns `false`. Returns whether it never did. A batch whose rows are all
+    /// deleted is handed on empty, so that `each` is asked at every batch read.
     fn read_file(
         &self,
         ctx: &RequestContext,
@@ -408,8 +409,10 @@ impl PartitionStream for Files {
 
     /// The partition's files, read on a blocking thread — decoding is CPU work, and a file in an
     /// object store is read by requests the async runtime must not wait on — at most
-    /// [`IN_FLIGHT`] batches ahead. A query that drops its stream closes the channel, the next
-    /// send fails and the read stops there, so no read outlives its query by more than a batch.
+    /// [`IN_FLIGHT`] batches ahead. A query that drops its stream closes the channel, and the read
+    /// stops at the next batch or the next file, whichever comes first — a file whose every row
+    /// is deleted sends nothing, and still asks — so no read outlives its query by more than a
+    /// batch.
     fn execute(&self, task: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut builder = RecordBatchReceiverStreamBuilder::new(self.schema().clone(), IN_FLIGHT);
         let tx = builder.tx();
@@ -421,8 +424,17 @@ impl PartitionStream for Files {
         );
         let batch_size = task.session_config().batch_size();
         builder.spawn_blocking(move || {
-            let mut send = |batch| Ok(tx.blocking_send(Ok(batch)).is_ok());
+            let mut send = |batch: RecordBatch| {
+                // A batch of no rows is not sent: it only asks whether the query still reads.
+                if batch.num_rows() == 0 {
+                    return Ok(!tx.is_closed());
+                }
+                Ok(tx.blocking_send(Ok(batch)).is_ok())
+            };
             for file in files {
+                if tx.is_closed() {
+                    break;
+                }
                 let more = table
                     .read_file(&ctx, file, batch_size, &columns, &mut send)
                     .map_err(|e| DataFusionError::External(Box::new(ReadFailed(e))))?;
@@ -490,5 +502,88 @@ fn again(e: &EngineError) -> EngineError {
         EngineError::Conflict(m) => EngineError::Conflict(m.clone()),
         EngineError::Cancelled(reason) => EngineError::Cancelled(*reason),
         EngineError::Other(m) => EngineError::Other(m.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use arrow_schema::Field;
+
+    use super::*;
+
+    /// A table of many data files whose every row is deleted: reading one hands on no batch. The
+    /// first read waits for `go`.
+    struct AllDeleted {
+        schema: SchemaRef,
+        read: AtomicUsize,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl PlannedTable for AllDeleted {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+        fn files(&self) -> usize {
+            1000
+        }
+        fn prunes(&self, _: &Compare) -> bool {
+            false
+        }
+        fn may_match(&self, _: &[Compare]) -> Vec<usize> {
+            (0..self.files()).collect()
+        }
+        fn read_file(
+            &self,
+            _: &RequestContext,
+            _: usize,
+            _: usize,
+            _: &ScanColumns,
+            _: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+        ) -> Result<bool> {
+            if self.read.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = self.go.lock().unwrap().recv();
+            }
+            Ok(true)
+        }
+    }
+
+    /// A query that drops its stream stops the read at the next file, though no batch was sent
+    /// for a failed send to say so.
+    #[test]
+    fn a_dropped_query_stops_a_read_that_sends_nothing() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _in = runtime.enter();
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let (go, wait) = mpsc::channel();
+        let table = Arc::new(AllDeleted {
+            schema: schema.clone(),
+            read: AtomicUsize::new(0),
+            go: Mutex::new(wait),
+        });
+        let files = Files {
+            table: table.clone(),
+            columns: Arc::new(ScanColumns::of(&schema, None).unwrap()),
+            ctx: RequestContext::detached(),
+            files: (0..1000).collect(),
+        };
+        let stream = files.execute(Arc::new(TaskContext::default()));
+        let since = Instant::now();
+        while table.read.load(Ordering::SeqCst) == 0 {
+            assert!(since.elapsed() < Duration::from_secs(10), "the read starts");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(stream);
+        go.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            table.read.load(Ordering::SeqCst),
+            1,
+            "files read after the query went"
+        );
     }
 }

@@ -393,10 +393,12 @@ reads from another.
 **What `--remote-url` actually does.** The `remote` engine (`--features remote`) is a client for
 this same `/v1/*` contract, pointed at **whatever speaks it** — a `lakeleto serve` you run (a
 workstation, a jump box, a machine that can see a lake your laptop cannot), or a hosted plane
-that serves part of it. It calls `GET /v1/schema`, `GET /v1/profile` (JSON) and
-`GET /v1/preview` + `POST /v1/query` (Arrow). It does **not** call `/v1/rows`: grid windowing
-(filter → sort → page) is unimplemented on a remote engine and answers `501`, so the server
-offers that endpoint but this client does not yet use it.
+that serves part of it. It calls `GET /v1/schema`, `GET /v1/profile` (JSON),
+`GET /v1/preview` + `POST /v1/query` (Arrow, the query streamed a batch at a time), and for the
+grid `GET /v1/rows` (a window: its filters, sort, page and columns), `GET /v1/stats` (a filtered
+column's statistics) and, from a server at protocol 1.9 or later, `GET /v1/files` (a table's
+files, bytes and last change). An export through it is still refused (`501`): it reads the table
+through one such window, and a server returns at most so many rows to one.
 
 A server need not serve all of it, and need not read files: **the server resolves its own
 refs**. With `--remote-url` set, Lakeleto does not resolve the path on your machine — it
@@ -416,7 +418,8 @@ Filter ops: `eq ne lt le gt ge contains notcontains startswith endswith in isnul
 `= != < <= > >= ~ !~ ^ $`); `in` takes a comma-separated list (`status:in:new,open`). With the
 `sql` feature, a sorted or filtered window is **pushed into DataFusion** (`WHERE` / external
 `ORDER BY` / `LIMIT`/`OFFSET` + exact `count(*)`) and is exact over the whole table; an Iceberg or
-Delta table or a Parquet directory is read into memory whole for it first. A database table's
+Delta table or a Parquet directory is read a data file at a time, and a sort or an aggregate
+spills to disk past `--sql-memory`. A database table's
 window is pushed into the database's own SQL. Without `sql`, the local reader sorts/filters with
 Arrow kernels over a bounded working set (`scan_cap`, default 200k rows); the response's
 `bounded` flag then marks a partial view for a very large file.
@@ -525,7 +528,7 @@ read only through `dyn Engine`:
 | Backend | Feature | Reads | SQL | Role |
 |---------|---------|-------|-----|------|
 | `LocalReaderEngine` | *(default)* | Parquet (Snappy, gzip and LZ4 pages, and zstd/Brotli with `compression`), CSV/TSV, JSON, Arrow IPC; text compressed with gzip, and zstd/bzip2/xz with `compression` | — | lean, pure-Rust MVP engine; compiles in seconds |
-| `DataFusionEngine` | `sql` | Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text streamed through the local reader; Iceberg, Delta and Parquet directories through it, in memory | ✅ (read-only) | the SQL power engine |
+| `DataFusionEngine` | `sql` | Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text streamed through the local reader; Iceberg, Delta and Parquet directories through it, a data file at a time | ✅ (read-only) | the SQL power engine |
 | `DatabaseEngine` | `sqlite` / `postgres` / `mysql` | a database's tables (`sqlite://`, `postgres://`, `mysql://`) | ✅ (read-only, the database's own SQL) | live databases; sort, filter and paging pushed into the database |
 | `RemoteEngine` | `remote` | the server's, from `GET /v1/engines` | the server's | the **Lakeleto Cloud** seam |
 | Iceberg reader | `iceberg` | Iceberg | — | self-contained (metadata + Avro manifests → Parquet); merge-on-read **positional + equality deletes** (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), compressed manifests, **schema evolution** (field-id match/cast/null-fill), **statistics/partition pruning** (skip files by manifest bounds) |

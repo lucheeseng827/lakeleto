@@ -24,7 +24,7 @@
 
 use std::io::BufRead;
 
-use super::transcode::{Kind, Pump, Source, Steps, Verdict, Writer};
+use super::transcode::{Kind, Pump, Refusal, Source, Steps, Verdict, Writer};
 
 /// `raw`, CBOR, as JSON text.
 pub(crate) fn text<'a>(
@@ -44,6 +44,8 @@ enum Tag {
     Epoch,
     /// 2 and 3: an unsigned or a negative bignum, its magnitude in a byte string.
     Big { neg: bool },
+    /// Any other: its item is read as it is, but an item must still follow it.
+    Other,
 }
 
 /// Where a string's bytes go.
@@ -154,6 +156,10 @@ impl Steps for Items {
                         chunked,
                     }
                 } else if chunked {
+                    // Each chunk of text is UTF-8 whole: a character is never cut between two.
+                    if matches!(sink, Sink::Text) && w.mid_character() {
+                        return Err(src.refused(at, Refusal::CutCharacter));
+                    }
                     At::Chunk { sink }
                 } else {
                     self.finish(sink, src, w)?;
@@ -251,7 +257,7 @@ impl Items {
                     1 => Some(Tag::Epoch),
                     2 => Some(Tag::Big { neg: false }),
                     3 => Some(Tag::Big { neg: true }),
-                    _ => None,
+                    _ => Some(Tag::Other),
                 }
             }
         }
@@ -445,6 +451,27 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    /// A tag this reader does not know still needs its item, and a chunk of text never ends
+    /// partway through a character.
+    #[test]
+    fn an_unknown_tag_needs_its_item_and_each_chunk_of_text_is_whole() {
+        // 55799, self-described CBOR, then 1.
+        assert_eq!(json(&hex("d9d9f701")).unwrap().trim(), "1");
+        let err = |h: &str| json(&hex(h)).unwrap_err().to_string();
+        assert!(
+            err("d9d9f7").contains("ends after a tag"),
+            "{}",
+            err("d9d9f7")
+        );
+        // An array of indefinite length: tag 99, then its break.
+        let e = err("9fd863ff");
+        assert!(e.contains("a break where a tag's item should be"), "{e}");
+        // `é` (c3 a9) cut between two chunks of a text of indefinite length.
+        let e = err("7f61c361a9ff");
+        assert!(e.contains("partway through a UTF-8 character"), "{e}");
+        assert_eq!(json(&hex("7f62c3a96161ff")).unwrap().trim(), "\"éa\"");
     }
 
     /// RFC 8949's own examples (Appendix A), each as the JSON it reads as.

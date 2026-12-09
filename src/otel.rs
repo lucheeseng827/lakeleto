@@ -127,10 +127,10 @@ impl Endpoint {
         } else {
             format!("{path}{TRACES_PATH}")
         };
-        Ok(Endpoint {
-            url: format!("{scheme}://{authority}{path}"),
-            loopback,
-        })
+        let url = format!("{scheme}://{authority}{path}");
+        // A port past 65535, say, is refused here, not at the first batch sent.
+        reqwest::Url::parse(&url).map_err(|_| "not a valid URL".to_string())?;
+        Ok(Endpoint { url, loopback })
     }
 
     /// The URL spans are posted to.
@@ -285,7 +285,10 @@ impl ActiveSpan {
         self.span.context
     }
 
+    /// Set attribute `key`, once: a key set again takes the later value, as OTLP holds each key
+    /// once.
     fn set(&mut self, key: &'static str, value: AttrValue) {
+        self.span.attributes.retain(|(k, _)| *k != key);
         self.span.attributes.push((key, value));
     }
 
@@ -939,6 +942,7 @@ mod tests {
             ("https://otel.example.com/?token=secret", "no query"),
             ("https://otel.example.com/#secret", "no query"),
             ("https:///v1/traces", "no host"),
+            ("http://localhost:70000", "not a valid URL"),
         ] {
             let refused = Endpoint::parse(given).unwrap_err();
             assert!(refused.contains(why), "{given}: {refused}");

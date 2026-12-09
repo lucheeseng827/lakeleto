@@ -492,6 +492,8 @@ mod tests {
         .await;
         let waited = start.elapsed();
         assert_eq!(refusal(&reply).as_deref(), Some("deadline"), "{reply}");
+        // `serve` has no `--timeout` to point at.
+        assert!(!reply.to_string().contains("--timeout"), "{reply}");
         assert!(
             waited >= Duration::from_secs(1) + GRACE && waited < Duration::from_millis(2_900),
             "answered after {waited:?}"
@@ -500,7 +502,14 @@ mod tests {
         assert_eq!(st.mcp_calls.places.available_permits(), 0);
         let busy = call(&st, None, json!(4), "list".into(), json!({}), QUERY_WAIT).await;
         assert_eq!(refusal(&busy).as_deref(), Some("busy"));
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        // It gives the place back when its thread ends, a second or so on: waited for, within
+        // bounds, rather than looked for once.
+        let since = std::time::Instant::now();
+        while st.mcp_calls.places.available_permits() == 0
+            && since.elapsed() < Duration::from_secs(5)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(st.mcp_calls.places.available_permits(), 1);
     }
 

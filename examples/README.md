@@ -42,3 +42,5 @@ commands: `check --max-age` on the landing data, `create-table --version` to ref
 `produces:` with the URI Lakeleto gives the mart, so `lakeleto lineage <mart>@latest
 --lineage-from dagron:<url>` finds the workflow's runs. `observe` and `lineage` need a build with
 `--features observe,openlineage`, which the release binaries have from 0.7.0; the comments in the file say why each step is as it is.
+`observe` sends with `DONEYET_ADMIN_TOKEN`; the `lineage` lookup asks dagron with
+`LAKELETO_LINEAGE_TOKEN` (when dagron wants one), not with doneyet's token.

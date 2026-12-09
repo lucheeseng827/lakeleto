@@ -1826,6 +1826,34 @@ async fn a_streamed_query_hands_over_each_batch_as_it_arrives() {
     .unwrap();
 }
 
+/// A stream that has given the rows asked for hangs up then, not when it is dropped: the peer
+/// sees the answer go while the caller still holds the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_query_hangs_up_once_it_has_its_rows() {
+    let (addr, tx, _) = streaming_peer().await;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let five = stream_batch(0..5);
+        let parts = stream_parts(std::slice::from_ref(&five));
+        tx.blocking_send(Ok(parts[0].clone())).unwrap();
+        tx.blocking_send(Ok(parts[1].clone())).unwrap();
+
+        let engine = RemoteEngine::new(format!("http://{addr}"), None);
+        let mut stream = streamed(&engine, &bounded(), Some(1)).unwrap();
+        assert_eq!(stream.next().unwrap().unwrap().num_rows(), 1);
+        // Before the stream is asked again: the batch that met the cap let the answer go.
+        let hung_up = runtime.block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tx.closed(),
+        ));
+        assert!(hung_up.is_ok(), "the peer still holds the answer open");
+        assert!(stream.next().is_none());
+        drop(stream);
+    })
+    .await
+    .unwrap();
+}
+
 /// A result of no rows is its schema and nothing else, and ends at its marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_streamed_result_still_carries_its_columns() {
@@ -2250,9 +2278,9 @@ async fn a_server_reading_through_another_streams_what_the_far_one_streams() {
 
         // Twenty streams, more than the 16 either server delivers at once, each dropped after
         // its first batch. A place given back late is waited for; one never given back is not.
-        for i in 0..20 {
+        let admitted = |i: usize| {
             let started = std::time::Instant::now();
-            let mut stream = loop {
+            loop {
                 match client.query_stream(&ctx, sql, &tables, Some(20_000)) {
                     Ok(stream) => break stream,
                     Err(e)
@@ -2263,14 +2291,14 @@ async fn a_server_reading_through_another_streams_what_the_far_one_streams() {
                     }
                     Err(e) => panic!("stream {i}: {e}"),
                 }
-            };
+            }
+        };
+        for i in 0..20 {
+            let mut stream = admitted(i);
             assert!(stream.next().unwrap().unwrap().num_rows() > 0, "stream {i}");
         }
-        let again = whole(
-            client
-                .query_stream(&ctx, sql, &tables, Some(20_000))
-                .unwrap(),
-        );
+        // The last stream's place too may be given back late.
+        let again = whole(admitted(20));
         assert_eq!(again, here);
     })
     .await

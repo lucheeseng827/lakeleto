@@ -297,10 +297,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `lakeleto mcp` and `POST /v1/mcp` already did (protocol `1.12`). Before, a relative path was the
   server's working directory's, so a server started in a folder under its root read
   `sales/orders.parquet` from that folder. A relative path that climbs out of the root is refused
-  as any path outside it is; without `--root`, nothing changes. And `GET /v1/mart` names a mart
-  and its versions relative to the root however the mart was asked for (`.` when the root is the
-  mart), so the web app's **Open in dagpane** file names the mart inside the root, not where the
-  root is on the server, and keeps working when the server is started elsewhere.
+  as any path outside it is; without `--root`, nothing changes.
+  - **Upgrading: a client of a server started below its root** that sent paths relative to where
+    the server was started sends them relative to the root now, or sends them whole. Like `1.5`,
+    this minor changes what a path means rather than adding to `/v1`.
+  - `GET /v1/mart` names a mart and its versions relative to the root however the mart was asked
+    for (`.` when the root is the mart), so the web app's **Open in dagpane** file names the mart
+    inside the root, not where the root is on the server, and keeps working when the server is
+    started elsewhere.
 - **Under `--root`, the paths a server sends back are named from the root.** `GET /v1/list`'s
   `dir`, `parent` and entries, MCP's `list`, `GET /v1/info`'s `path` and `GET /v1/drift`'s
   `dataset` were absolute, so an answer said where the root sits on the server's machine. A

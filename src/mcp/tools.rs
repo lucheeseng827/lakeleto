@@ -30,6 +30,9 @@ pub struct Limits {
     pub max_bytes: usize,
     /// How long a call may run.
     pub timeout: Duration,
+    /// Whether the server was started with a flag that sets `timeout` (`lakeleto mcp --timeout`),
+    /// which a call past it is pointed at; `serve`'s `POST /v1/mcp` has none.
+    pub timeout_is_a_flag: bool,
 }
 
 /// `--max-rows` when it isn't given: the most rows `preview` or `query` returns.
@@ -48,6 +51,7 @@ impl Limits {
             max_rows: DEFAULT_MAX_ROWS,
             max_bytes: DEFAULT_MAX_BYTES,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            timeout_is_a_flag: false,
         }
     }
 }
@@ -252,8 +256,13 @@ impl Tools {
             kind: "deadline",
             message: format!(
                 "the call ran past its {}-second deadline; narrow it (fewer rows, a smaller \
-                 scan, a filter) or restart the server with a larger --timeout",
-                self.limits.timeout.as_secs()
+                 scan, a filter){}",
+                self.limits.timeout.as_secs(),
+                if self.limits.timeout_is_a_flag {
+                    " or restart the server with a larger --timeout"
+                } else {
+                    ""
+                }
             ),
         })
     }

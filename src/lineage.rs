@@ -932,6 +932,7 @@ mod tests {
             ("ftp://lineage.example.com/", "not an http(s) URL"),
             ("lineage.example.com/api", "not an http(s) URL"),
             ("https:///api", "no host"),
+            ("https://lineage.example.com:70000/", "not a valid URL"),
         ] {
             let err = Destination::parse(bad).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");

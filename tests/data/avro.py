@@ -1,8 +1,11 @@
 """Write the Avro files under tests/data/avro/ with fastavro, a writer other than the one Lakeleto
-reads with, so the tests read files as Spark, Kafka Connect and pandas users have them.
+reads with, so the tests read files as Spark, Kafka Connect and pandas users have them. fastavro
+1.14.0 needs Python 3.11 or newer; below 3.14 it takes zstd from the backport, from 3.14 on from
+the standard library, hence the marker.
 
     python3 -m venv /tmp/avro-venv
-    /tmp/avro-venv/bin/pip install fastavro==1.14.0 cramjam==2.15.0 backports.zstd==1.8.1
+    /tmp/avro-venv/bin/pip install fastavro==1.14.0 cramjam==2.15.0 \
+        "backports.zstd==1.8.1; python_version < '3.14'"
     /tmp/avro-venv/bin/python tests/data/avro.py
 
 `types.avro` holds one row per kind of value the tests check, logical types and unions among them.

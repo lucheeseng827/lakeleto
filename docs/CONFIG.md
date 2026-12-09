@@ -704,8 +704,9 @@ lakeleto flight --token "$LAKELETO_TOKEN" \
 - **Statements** (`CommandStatementQuery`).
   - Each is one `SELECT`, `WITH` or `EXPLAIN` (without `ANALYZE`) over the declared tables, run by
     the SQL engine. Anything else is `INVALID_ARGUMENT`.
-  - Only the tables a statement names are registered for it. An Iceberg, Delta or JSON table is
-    loaded whole for each query that reads it, as `lakeleto query` loads it.
+  - Only the tables a statement names are registered for it. An Iceberg or Delta table or a
+    Parquet directory is read a data file at a time, and a JSON table streamed through the local
+    reader, as `lakeleto query` reads them.
   - The query runs when the client asks for its `FlightInfo`, so the schema sent back is the
     result's own, a zero-row result's included.
   - The result waits for the client's `DoGet` under a ticket no client can guess, which one fetch
@@ -1320,7 +1321,9 @@ The HTTP contract is versioned as `major.minor`, today `1.13`. The major is the 
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
-doesn't know.
+doesn't know. Two minors are the exception, each changing what a path means rather than adding
+to it: `1.5`, and `1.12`, from which a relative path under `--root` is the root's on every route
+(and `1.13` names listed files from the root, so that a name read back is that file again).
 
 The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.13`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked

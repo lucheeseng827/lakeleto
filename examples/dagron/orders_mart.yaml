@@ -5,7 +5,7 @@
 #   fresh    `check --max-age`: the landing data changed in the last 26 hours, or the run stops
 #            here (exit 3) instead of rebuilding the mart from yesterday's files.
 #   refresh  `create-table --version`: a new version of the mart, checked against the one before
-#            it (schema, rows dropped, nulls) and promoted to `@latest` only when it passes. A
+#            it (schema, rows dropped) and promoted to `@latest` only when it passes. A
 #            version that fails is kept for a look, `@latest` does not move, and the step exits 3.
 #            A retry would build the same version and fail the same way, hence `max_attempts: 1`.
 #   observe  `observe`: the mart's row count, size and last change, from its metadata (no scan),
@@ -27,7 +27,8 @@
 # another value would record another dataset, and nothing waiting on this one would start.
 #
 # Builds: `check`, `create-table` (with `--sql`), `observe` and `lineage --lineage-from` are all in
-# the release binaries from 0.7.0. A build from source needs `--features sql,observe,openlineage`.
+# the release binaries from 0.7.0. A build from source needs
+# `--features sql,observe,openlineage,parquet-out`.
 # See docs/CONFIG.md, "Pulse observations".
 #
 # Where `lakeleto` comes from: the commands name it bare, so with dagron's local executor it must

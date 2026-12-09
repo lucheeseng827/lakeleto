@@ -20,6 +20,7 @@ fn limits() -> Limits {
         max_rows: 100,
         max_bytes: 32 * 1024,
         timeout: Duration::from_secs(30),
+        timeout_is_a_flag: true,
     }
 }
 
@@ -741,6 +742,8 @@ fn a_call_whose_engine_ignores_its_deadline_is_answered_when_it_passes() {
     let (is_error, out) = outcome(&messages, 1);
     assert!(is_error);
     assert_eq!(out["error"], json!("deadline"));
+    // `lakeleto mcp`'s deadline is a flag, which the answer points at.
+    assert!(out.to_string().contains("--timeout"), "{out}");
     // Answered at the deadline and its grace, not when the sleep would have ended.
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     assert!(elapsed >= Duration::from_millis(50) + GRACE, "{elapsed:?}");

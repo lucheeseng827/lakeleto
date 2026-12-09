@@ -454,9 +454,10 @@ An orchestrator's shell step runs the same command — an Airflow `BashOperator`
 `op` that shells out, a dagron step — and fails the step on a non-zero exit.
 
 **Through a server** (`--remote-url`), the server counts the rows and nulls: its answer is one
-row, which no cap on a result cuts, so the counts are every row's. The server's files are not
-seen from here, so `files` skips and `freshness` is unknown (`--max-age` asks for it); run `check`
-where the table is for those. `--contract` is refused through a server — it streams every row,
+row, which no cap on a result cuts, so the counts are every row's. The table's files come from
+the server's `GET /v1/files` (protocol 1.9 and later), so `files` and `freshness` gate as they do
+here; against an older server, or one that cannot tell a table's files, `files` skips and
+`freshness` is unknown (`--max-age` asks for it). `--contract` is refused through a server — it streams every row,
 and a server answers with only some — and so is a database table, as every remote read of one is.
 
 **A database table** (`sqlite://…?table=orders`, `postgres://…?table=orders`) is counted in its
@@ -626,8 +627,8 @@ lakeleto open logs/2026-07-18.ndjson.gz        # gzip: decompressed as it is rea
 lakeleto head exports/orders.csv.zst -n 20     # zstd, bzip2 and xz too
 lakeleto open features.feather                 # df.to_feather(…) in pandas, df.write_ipc(…) in Polars
 lakeleto schema features.feather               # the exact row count, from the file's footer
-lakeleto open events.avro                      # Avro, as Spark, Kafka Connect and fastavro write it
-lakeleto open export.yaml                      # YAML, MessagePack and CBOR read as the JSON they hold
+lakeleto open events.avro                      # Avro, as Spark, Kafka Connect and fastavro write it (--features avro)
+lakeleto open export.yaml                      # YAML, MessagePack and CBOR read as the JSON they hold (--features yaml, msgpack, cbor)
 ```
 
 - **Compressed text:** `.csv`, `.tsv`, `.json`, `.ndjson` and `.jsonl` with `.gz`, `.zst`, `.bz2`

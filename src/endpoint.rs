@@ -49,6 +49,8 @@ impl Endpoint {
             }
             _ => return Err("not an http(s) URL".to_string()),
         }
+        // A port past 65535, say, is refused here, not at the first send. The URL is not repeated.
+        reqwest::Url::parse(url).map_err(|_| "not a valid URL".to_string())?;
         Ok(Endpoint {
             url: url.to_string(),
             loopback,

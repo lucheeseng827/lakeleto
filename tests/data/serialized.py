@@ -1,6 +1,7 @@
 """Write the files under tests/data/serialized/ with Python's own writers: msgpack, cbor2 and
 ruamel.yaml, none of them the code Lakeleto reads with, so the tests read what those libraries
-write and not what Lakeleto's own tests encode by hand.
+write and not what Lakeleto's own tests encode by hand. The pinned msgpack and cbor2 need Python
+3.10 or newer, so `python3` below must be one.
 
     python3 -m venv /tmp/serialized-venv
     /tmp/serialized-venv/bin/pip install msgpack==1.2.4 cbor2==6.3.0 ruamel.yaml==0.19.1

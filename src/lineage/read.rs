@@ -93,7 +93,8 @@ impl Server {
                     .to_string(),
             );
         }
-        let root = Destination::parse(url.trim_end_matches('/'))?;
+        // A lookup's key is LAKELETO_LINEAGE_TOKEN's, so a key put in the URL is pointed there.
+        let root = Destination::parse_with(url.trim_end_matches('/'), TOKEN_ENV)?;
         Ok(Server { backend, root })
     }
 
@@ -400,13 +401,15 @@ fn marquez_parts(id: &str, expected: usize) -> Option<Vec<&str>> {
 fn dagron(ask: &Ask<'_>, dataset: &Dataset) -> std::result::Result<Neighbours, String> {
     let uri = dagron_uri(dataset)?;
     let no_api = || "HTTP 404: no dataset API there (name dagron's gateway)".to_string();
-    let limit = DAGRON_EVENTS.to_string();
-    let events = ask
-        .get("/api/datasets/events", &[("uri", &uri), ("limit", &limit)])?
-        .ok_or_else(no_api)?;
+    // The registry first: a dataset first updated between the two reads is then one the
+    // registry does not know yet, not one known with no update recorded.
     let limit = DAGRON_REGISTRY.to_string();
     let registry = ask
         .get("/api/datasets", &[("limit", &limit)])?
+        .ok_or_else(no_api)?;
+    let limit = DAGRON_EVENTS.to_string();
+    let events = ask
+        .get("/api/datasets/events", &[("uri", &uri), ("limit", &limit)])?
         .ok_or_else(no_api)?;
     dagron_answer(dataset, &uri, &events, &registry)
 }

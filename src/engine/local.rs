@@ -2040,7 +2040,8 @@ impl PlannedTable for PlannedIceberg {
                 phys += rows as i64;
                 let live = apply_equality_deletes(live, &eq)?;
                 if live.num_rows() == 0 {
-                    return Ok(true);
+                    more = each(RecordBatch::new_empty(columns.schema.clone()))?;
+                    return Ok(more);
                 }
                 let live = match &at {
                     None => crate::iceberg::project_batch(&live, &columns.schema)?,

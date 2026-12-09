@@ -338,13 +338,21 @@ mod imp {
             }
             short("its header")(e)
         };
-        let mut magic = [0u8; 4];
-        if len < 4 || r.exact(&mut magic).is_err() || magic != MAGIC {
-            return Err(invalid(if len == 0 {
+        let not_avro = || {
+            invalid(if len == 0 {
                 "it is empty"
             } else {
                 "it does not start with `Obj` and the byte 1, as an Avro file does"
-            }));
+            })
+        };
+        if len < 4 {
+            return Err(not_avro());
+        }
+        // A read that fails is that failure, not a file that is no Avro.
+        let mut magic = [0u8; 4];
+        r.exact(&mut magic).map_err(short("its magic"))?;
+        if magic != MAGIC {
+            return Err(not_avro());
         }
         let (mut schema, mut codec) = (None, None);
         loop {
@@ -667,14 +675,18 @@ mod imp {
         let len = at.len();
         let (mut start, mut rows) = (header.len, 0u64);
         let mut blocks = Vec::new();
+        // Every block walked counts, one that holds no rows among them: each costs two reads.
+        let mut walked = 0;
         while start < len {
-            if blocks.len() >= MAX_BLOCKS {
+            if walked >= MAX_BLOCKS {
                 return Ok(None);
             }
+            walked += 1;
             // A head is two longs, ten bytes at most each.
             let head = at.read(start..len.min(start + 20))?;
             let mut r = Framed::new(head.as_slice(), start);
             let (count, size) = block_head(&mut r, name)?;
+            rows_fit(header, count, size)?;
             let end = r
                 .pos
                 .checked_add(size + 16)
@@ -710,6 +722,18 @@ mod imp {
         Ok((count, size))
     }
 
+    /// A block not compressed holds a byte a row at least ([`decode`]): one that says it holds
+    /// more rows than bytes is refused as it is walked or passed over, not only when decoded, so
+    /// that no count or place in the file is reckoned by it.
+    fn rows_fit(header: &Header, rows: u64, size: u64) -> Result<()> {
+        if header.compression == Compression::Null && rows > size {
+            return Err(invalid(
+                "a block says it holds more rows than it has bytes for",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn window(
         ctx: &RequestContext,
         input: Input<'_>,
@@ -742,7 +766,8 @@ mod imp {
             None => (header.len..at.len(), 0),
         };
         let size = batch_size_for(opts, Some(limit));
-        let mut reading = Reading::new(&layout, at.stream(span.clone())?, span.start, input);
+        let mut reading =
+            Reading::new(&layout, at.stream(span.clone())?, span.start, input).for_request(ctx);
         let mut row = first_row;
         while row < end {
             ctx.check()?;
@@ -820,6 +845,8 @@ mod imp {
         head: Option<(u64, u64)>,
         /// What this read may yet inflate, under `--max-decompressed`.
         left: u64,
+        /// The request it is read for, checked at each block passed over, when there is one.
+        ctx: Option<&'a RequestContext>,
     }
 
     impl<'a, R: BufRead> Reading<'a, R> {
@@ -830,7 +857,15 @@ mod imp {
                 name: name(input),
                 head: None,
                 left: crate::source::max_decompressed(),
+                ctx: None,
             }
+        }
+
+        /// The same read, stopped at a block passed over once `ctx` is cancelled or past its
+        /// deadline: a file of blocks that hold no rows is read to its end before one is decoded.
+        fn for_request(mut self, ctx: &'a RequestContext) -> Self {
+            self.ctx = Some(ctx);
+            self
         }
 
         /// The next block that holds rows: how many. Blocks that hold none are passed over.
@@ -840,12 +875,16 @@ mod imp {
                     return Ok(None);
                 }
                 let (rows, size) = block_head(&mut self.r, &self.name)?;
+                rows_fit(&self.layout.header, rows, size)?;
                 if rows > 0 {
                     self.head = Some((rows, size));
                     return Ok(Some(rows));
                 }
                 self.r.skip(size).map_err(short("a block"))?;
                 self.sync()?;
+                if let Some(ctx) = self.ctx {
+                    ctx.check()?;
+                }
             }
         }
 
@@ -1058,6 +1097,10 @@ mod imp {
             if range.start > range.end || range.end > self.len() {
                 return Err(invalid("a block lies past its end"));
             }
+            // No bytes asked for are none read: a store refuses a range that holds none.
+            if range.start == range.end {
+                return Ok(Box::new(std::io::empty()));
+            }
             Ok(match self {
                 At::File(file, _) => {
                     let mut file = file;
@@ -1102,6 +1145,13 @@ mod imp {
             for i in 0..10 {
                 let mut byte = [0u8];
                 self.exact(&mut byte)?;
+                // The tenth byte holds the 64th bit and no more.
+                if i == 9 && byte[0] > 1 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "a number in it runs past 64 bits",
+                    ));
+                }
                 n |= u64::from(byte[0] & 0x7f) << (7 * i);
                 if byte[0] & 0x80 == 0 {
                     return Ok((n >> 1) as i64 ^ -((n & 1) as i64));
@@ -1209,6 +1259,7 @@ mod imp {
 
         use super::*;
         use crate::format::testing::MemObject;
+        use crate::CancelToken;
 
         fn fixture(name: &str) -> PathBuf {
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1598,6 +1649,153 @@ mod imp {
             assert_eq!(rows, [5, 6, 7]);
         }
 
+        /// A block that holds no rows is a block walked all the same: past [`MAX_BLOCKS`] of them
+        /// the file is not walked, and its count is not known.
+        #[test]
+        fn blocks_of_no_rows_count_against_the_walk() {
+            let mut blocks: Vec<(i64, &[u8])> = vec![(0, &[]); MAX_BLOCKS];
+            let row = longs(&[5]);
+            blocks.push((1, &row));
+            let bytes = plain(LONGS, &blocks);
+            let count = within(move || row_count(Input::Bytes(&bytes)).unwrap());
+            assert_eq!(count, None);
+        }
+
+        /// A long's tenth byte holds its 64th bit: any more is refused, not dropped.
+        #[test]
+        fn a_long_past_64_bits_is_refused() {
+            let mut ten = vec![0xff; 9];
+            ten.push(0x01);
+            assert!(Framed::new(ten.as_slice(), 0).long().is_ok());
+            let mut over = vec![0xff; 9];
+            over.push(0x02);
+            let err = Framed::new(over.as_slice(), 0).long().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+        }
+
+        /// An object that is only a header reads as no rows in a pass, and one of no bytes is
+        /// empty: neither asks its store for a range that holds no bytes.
+        #[test]
+        fn an_object_of_no_blocks_or_no_bytes_asks_for_no_empty_range() {
+            let header = plain(LONGS, &[]);
+            let object = MemObject::new("s3://b/none.avro", "v1", header);
+            let schema = schema(Input::Object(&object)).unwrap();
+            let mut rows = 0;
+            pass(Input::Object(&object), &opts(), &schema, &mut |b| {
+                rows += b.num_rows();
+                true
+            })
+            .unwrap();
+            assert_eq!(rows, 0);
+            assert!(object
+                .requests()
+                .iter()
+                .all(|r| r.as_ref().is_none_or(|r| r.start < r.end)));
+
+            let empty = MemObject::new("s3://b/empty.avro", "v1", Vec::new());
+            let err = error(schema_of(Input::Object(&empty)));
+            assert!(err.contains("it is empty"), "{err}");
+            assert!(empty.requests().is_empty(), "{:?}", empty.requests());
+        }
+
+        fn schema_of(input: Input<'_>) -> Result<SchemaRef> {
+            schema(input)
+        }
+
+        /// A block that says it holds more rows than bytes is refused as the file is walked, so
+        /// no count is reckoned by it.
+        #[test]
+        fn a_count_past_a_blocks_bytes_is_refused_when_walked() {
+            let bytes = plain(LONGS, &[(5, &longs(&[1]))]);
+            let err = error(row_count(Input::Bytes(&bytes)));
+            assert!(err.contains("more rows than it has bytes for"), "{err}");
+        }
+
+        /// An object whose reader cancels `token` once it has handed over a block's worth.
+        #[derive(Debug)]
+        struct Cancelling {
+            object: MemObject,
+            token: CancelToken,
+        }
+
+        impl RemoteObject for Cancelling {
+            fn uri(&self) -> &str {
+                self.object.uri()
+            }
+            fn identity(&self) -> &str {
+                self.object.identity()
+            }
+            fn size(&self) -> u64 {
+                self.object.size()
+            }
+            fn version(&self) -> &str {
+                self.object.version()
+            }
+            fn open(&self, range: Option<Range<u64>>) -> Result<Box<dyn BufRead + Send + '_>> {
+                struct Reader<'a> {
+                    inner: Box<dyn BufRead + Send + 'a>,
+                    token: &'a CancelToken,
+                    taken: u64,
+                }
+                impl Read for Reader<'_> {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        let n = self.inner.read(buf)?;
+                        self.consume_count(n);
+                        Ok(n)
+                    }
+                }
+                impl Reader<'_> {
+                    fn consume_count(&mut self, n: usize) {
+                        self.taken += n as u64;
+                        if self.taken > 64 * 1024 {
+                            self.token.cancel();
+                        }
+                    }
+                }
+                impl BufRead for Reader<'_> {
+                    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                        self.inner.fill_buf()
+                    }
+                    fn consume(&mut self, n: usize) {
+                        self.inner.consume(n);
+                        self.consume_count(n);
+                    }
+                }
+                Ok(Box::new(Reader {
+                    inner: self.object.open(range)?,
+                    token: &self.token,
+                    taken: 0,
+                }))
+            }
+        }
+
+        /// Blocks of no rows passed over to reach a window are each a point the read stops at
+        /// when it is cancelled, not only the blocks that hold rows.
+        #[test]
+        fn a_read_passing_over_blocks_of_no_rows_stops_when_cancelled() {
+            let empty = vec![0u8; 64 * 1024];
+            let mut blocks: Vec<(i64, &[u8])> = vec![(0, &empty); 80];
+            let row = longs(&[5]);
+            blocks.push((1, &row));
+            let bytes = plain(LONGS, &blocks);
+            assert!(
+                bytes.len() as u64 > SMALL_OBJECT,
+                "not walked, so read front to back"
+            );
+            let token = CancelToken::new();
+            let object = Cancelling {
+                object: MemObject::new("s3://b/empty.avro", "v1", bytes),
+                token: token.clone(),
+            };
+            let ctx = RequestContext::detached().with_cancel(token);
+            let got = AVRO.window(&ctx, Input::Object(&object), &opts(), 0, 1);
+            assert!(
+                matches!(got, Err(EngineError::Cancelled(_))),
+                "{:?}",
+                got.map(|(_, b)| ids(&b))
+            );
+        }
+
         /// A block that says it holds more rows than are in it is the file's failure.
         #[test]
         fn a_block_short_of_its_rows_is_refused() {
@@ -1790,11 +1988,19 @@ mod imp {
             let bytes = plain(LONGS, &[(-1, &longs(&[1]))]);
             assert!(error(row_count(Input::Bytes(&bytes))).contains("fewer than nothing"));
             let one = longs(&[1]);
-            let bytes = plain(
-                LONGS,
-                &[(i64::MAX, &one), (i64::MAX, &one), (i64::MAX, &one)],
+            let blocks = [(i64::MAX, &one[..]), (i64::MAX, &one), (i64::MAX, &one)];
+            // Not compressed, a block holds a byte a row at least, so such counts are refused one
+            // at a time; compressed, they are counted until they overflow.
+            let err = error(row_count(Input::Bytes(&plain(LONGS, &blocks))));
+            assert!(err.contains("more rows than it has bytes for"), "{err}");
+            let deflated = file(
+                &[
+                    ("avro.schema", LONGS.as_bytes()),
+                    ("avro.codec", b"deflate"),
+                ],
+                &blocks,
             );
-            let err = error(row_count(Input::Bytes(&bytes)));
+            let err = error(row_count(Input::Bytes(&deflated)));
             assert!(err.contains("more rows than can be counted"), "{err}");
         }
 

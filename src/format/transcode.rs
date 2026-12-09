@@ -476,9 +476,26 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// The bytes buffered next, a read the system interrupted tried again, as `Read` asks: an
+    /// error kept by the transcoder is the stream's last word, and an interruption is not one.
+    /// Any other error is returned as it is, never taken for the end of the input.
+    fn fill(&mut self) -> std::io::Result<&[u8]> {
+        loop {
+            match self.raw.fill_buf() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok([]) => return Ok(&[]),
+                // Buffered: asked again (the borrow cannot leave the loop), it is handed back
+                // without another read.
+                Ok(_) => break,
+            }
+        }
+        self.raw.fill_buf()
+    }
+
     /// The next byte, or `None` at the end of the input.
     pub(crate) fn byte(&mut self) -> std::io::Result<Option<u8>> {
-        let buf = self.raw.fill_buf()?;
+        let buf = self.fill()?;
         let Some(&b) = buf.first() else {
             return Ok(None);
         };
@@ -492,7 +509,7 @@ impl<'a> Source<'a> {
         let mut out = [0u8; N];
         let mut have = 0;
         while have < N {
-            let buf = self.raw.fill_buf()?;
+            let buf = self.fill()?;
             if buf.is_empty() {
                 return Err(self.invalid_at(self.pos, &format!("the input ends inside {what}")));
             }
@@ -508,7 +525,7 @@ impl<'a> Source<'a> {
     /// Up to `max` of the next bytes, not yet consumed ([`Source::advance`] does): empty at the
     /// end of the input.
     pub(crate) fn peek(&mut self, max: u64) -> std::io::Result<&[u8]> {
-        let buf = self.raw.fill_buf()?;
+        let buf = self.fill()?;
         let n = buf.len().min(usize::try_from(max).unwrap_or(usize::MAX));
         Ok(&buf[..n])
     }
@@ -667,6 +684,12 @@ impl Writer {
     pub(crate) fn open_string(&mut self) {
         self.before();
         self.out.push(b'"');
+    }
+
+    /// Whether the text written last stopped partway through a UTF-8 character.
+    #[cfg_attr(not(feature = "cbor"), allow(dead_code))]
+    pub(crate) fn mid_character(&self) -> bool {
+        !self.carry.is_empty()
     }
 
     /// Close the string open.
@@ -920,6 +943,72 @@ mod tests {
     use super::*;
     #[cfg(feature = "msgpack")]
     use serde_json::{json, Value};
+
+    /// A read the system interrupted is tried again, as `Read` asks, not kept as the stream's end.
+    #[cfg(feature = "msgpack")]
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Once(bool, &'static [u8]);
+        impl Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.fill_buf()?.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.1[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl BufRead for Once {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(self.1)
+            }
+            fn consume(&mut self, n: usize) {
+                self.1 = &self.1[n..];
+            }
+        }
+        let verdict = Verdict::default();
+        // {"a": 1}
+        let mut text = Kind::MsgPack.text(Box::new(Once(false, b"\x81\xa1a\x01")), &verdict);
+        let got = (0..2).find_map(|_| text.fill_buf().ok().map(<[u8]>::to_vec));
+        let got: Value = serde_json::from_slice(&got.expect("the text, once tried again")).unwrap();
+        assert_eq!(got, json!({"a": 1}));
+    }
+
+    /// A read that fails is the stream's failure, kept, not taken for its end: only an
+    /// interruption is tried again.
+    #[cfg(feature = "msgpack")]
+    #[test]
+    fn a_read_that_fails_is_not_the_end_of_the_input() {
+        struct Fails(&'static [u8], bool);
+        impl Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.fill_buf()?.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl BufRead for Fails {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                // The bytes, then one failure, then nothing, as a connection reset may leave it.
+                if self.0.is_empty() && !std::mem::replace(&mut self.1, true) {
+                    return Err(std::io::ErrorKind::ConnectionReset.into());
+                }
+                Ok(self.0)
+            }
+            fn consume(&mut self, n: usize) {
+                self.0 = &self.0[n..];
+            }
+        }
+        let verdict = Verdict::default();
+        // 1, then the failure where a next value would start.
+        let mut text = Kind::MsgPack.text(Box::new(Fails(b"\x01", false)), &verdict);
+        let mut out = Vec::new();
+        let read = text.read_to_end(&mut out);
+        assert!(read.is_err(), "read as {:?}", String::from_utf8_lossy(&out));
+    }
 
     #[test]
     fn text_is_escaped_as_json_escapes_it() {

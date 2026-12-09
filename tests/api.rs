@@ -658,6 +658,7 @@ async fn json_from(router: axum::Router, uri: &str) -> (StatusCode, serde_json::
 /// Under `--root`, a listing and `info` name every path from the root, as a client names it back,
 /// however the folder was asked for: relative, absolute, or through a link to the root. Nothing
 /// they answer says where on the machine the root is, and a listing of the root has no parent.
+#[cfg(unix)]
 #[tokio::test]
 async fn under_a_root_listings_and_info_name_paths_from_the_root() {
     let dir = tempfile::tempdir().unwrap();

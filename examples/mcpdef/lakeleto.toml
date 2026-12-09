@@ -2,8 +2,9 @@
 # and MCPdef to Lakeleto, with the token Lakeleto was started with. The agents
 # never hold it.
 #
-#   LAKELETO_TOKEN=... lakeleto serve --root /data --token "$LAKELETO_TOKEN"
-#   LAKELETO_TOKEN=... mcpdef run --http --config lakeleto.toml
+#   export LAKELETO_TOKEN=...      # both read it: serve's --token falls back to it
+#   lakeleto serve --root /data
+#   mcpdef run --http --config lakeleto.toml
 #
 # Written against MCPdef's configuration reference (docs/CONFIG.md in MCPdef),
 # but not yet run through `mcpdef validate` or against a live MCPdef: check it

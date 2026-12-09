@@ -1731,6 +1731,7 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 max_rows: *max_rows,
                 max_bytes: *max_bytes,
                 timeout: std::time::Duration::from_secs(*timeout),
+                timeout_is_a_flag: true,
             };
             let tools = crate::mcp::Tools::new(EngineRegistry::local(), canon_root(root)?, limits);
             crate::mcp::serve_stdio(tools)?;
@@ -1807,9 +1808,15 @@ fn check_output(cmd: &Cmd, output: Output, out: bool, stdout_is_terminal: bool) 
             output.name()
         ));
     }
-    if name == "lineage" && !matches!(output, Output::Table | Output::Json) {
+    // Each answers in a report of two forms; `observe` is refused before it posts anything.
+    if matches!(name, "lineage" | "observe") && !matches!(output, Output::Table | Output::Json) {
+        let what = if name == "lineage" {
+            "what a server knows"
+        } else {
+            "what it posted"
+        };
         return refuse(format!(
-            "`lineage` prints what a server knows: `-o table` or `json`, not `{}`",
+            "`{name}` prints {what}: `-o table` or `json`, not `{}`",
             output.name()
         ));
     }
@@ -3399,9 +3406,13 @@ mod tests {
         assert_eq!(parse_memory_limit("Unlimited"), Ok(MemoryLimit::Unlimited));
         assert!(parse_memory_limit("0").is_err());
         assert!(parse_memory_limit("lots").is_err());
-        let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
-        assert_eq!(cli.sql_memory, None);
-        assert_eq!(cli.spill_dir, None);
+        // Unset only where the shell running the test leaves both unset.
+        let set = |name| std::env::var_os(name).is_some();
+        if !set("LAKELETO_SQL_MEMORY") && !set("LAKELETO_SPILL_DIR") {
+            let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
+            assert_eq!(cli.sql_memory, None);
+            assert_eq!(cli.spill_dir, None);
+        }
     }
 
     /// The default memory is the machine's, unlimited takes the limit away, and a spill directory
@@ -3409,11 +3420,14 @@ mod tests {
     #[cfg(feature = "sql")]
     #[test]
     fn sql_memory_follows_its_flags() {
-        let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
-        assert_eq!(
-            cli.sql_memory().unwrap(),
-            crate::engine::sql::SqlMemory::default()
-        );
+        let set = |name| std::env::var_os(name).is_some();
+        if !set("LAKELETO_SQL_MEMORY") && !set("LAKELETO_SPILL_DIR") {
+            let cli = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
+            assert_eq!(
+                cli.sql_memory().unwrap(),
+                crate::engine::sql::SqlMemory::default()
+            );
+        }
         let cli =
             Cli::try_parse_from(["lakeleto", "--sql-memory", "unlimited", "engines"]).unwrap();
         assert_eq!(cli.sql_memory().unwrap().limit, None);
