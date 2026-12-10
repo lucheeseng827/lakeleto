@@ -95,8 +95,9 @@ fn hex_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
         _ => None,
     };
     let mut out = [0u8; N];
-    for (i, pair) in digits.chunks_exact(2).enumerate() {
-        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (i, &[high, low]) in pairs.iter().enumerate() {
+        out[i] = digit(high)? << 4 | digit(low)?;
     }
     Some(out)
 }
