@@ -2392,10 +2392,11 @@ impl PlannedTable for PlannedDataset {
 }
 
 /// The equality deletes of `plan` that apply to data file `entry`: those with a strictly higher
-/// sequence number (so rows re-inserted after a delete survive), and a partition that matches the
-/// file's (so a delete written for one partition does not reach into another). The second half is
-/// [`crate::iceberg::EqualityDelete::applies_to_partition`], which only skips a delete when the two
-/// partitions are provably different.
+/// sequence number (so rows re-inserted after a delete survive), written under an unpartitioned
+/// spec or under the file's own spec and partition (so a delete written for one partition, or
+/// under another spec, does not reach into this file). The second half is
+/// [`crate::iceberg::EqualityDelete::applies_to`], which only skips a delete when it provably does
+/// not apply.
 #[cfg(feature = "iceberg")]
 fn applicable_equality_deletes<'a>(
     plan: &'a crate::iceberg::TablePlan,
@@ -2403,21 +2404,7 @@ fn applicable_equality_deletes<'a>(
 ) -> Vec<&'a crate::iceberg::EqualityDelete> {
     plan.equality_deletes
         .iter()
-        .filter(|d| {
-            if d.seq <= entry.seq {
-                return false;
-            }
-            // A partition tuple records no spec id, so two of them are only comparable when the
-            // table has exactly one partition spec. Under spec evolution, same-arity tuples may be
-            // over different source columns, and "provably different" would then skip a delete that
-            // should apply — resurfacing deleted rows, which is the one direction this reader
-            // refuses. An evolved table therefore applies the delete, erring the same way
-            // `applies_to_partition` already does when it cannot prove a difference.
-            if !plan.single_partition_spec {
-                return true;
-            }
-            d.applies_to_partition(&entry.partition)
-        })
+        .filter(|d| d.seq > entry.seq && d.applies_to(entry, plan.single_partition_spec))
         .collect()
 }
 

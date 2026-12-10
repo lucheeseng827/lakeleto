@@ -3,7 +3,8 @@
 //! Each is turned into JSON text as it is read, one JSON value per top-level item, and the text is
 //! read by the JSON reader ([`super::json`]). So every layout JSON has, the records path, inference,
 //! widening and SQL's passes apply to these formats too, and a file reads the same rows the same
-//! data written as JSON would.
+//! data written as JSON would, but for a map with two keys of one column name: JSON's reader keeps
+//! one, and these refuse it.
 //!
 //! The text is never written down. A file or an object is wrapped as an object whose bytes are the
 //! text ([`Transcoded`]), which the JSON reader reads as it reads any object:
@@ -21,13 +22,19 @@
 //!
 //! - bytes that are not the format;
 //! - a value it has no JSON for;
+//! - two keys of one map that are the same column name, such as `1` and `"1"`, which a JSON
+//!   reader would read as one;
 //! - nesting deeper than [`MAX_DEPTH`];
+//! - more than [`MAX_KEYS`] keys in the maps open at once;
 //! - text past `--max-decompressed`.
 //!
 //! An error reading the bytes underneath (a dropped connection, a decompression limit) is not the
 //! transcoder's verdict, and passes through as it was.
 
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::collections::HashSet;
 use std::fs::File;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::ops::Range;
 use std::sync::Mutex;
@@ -44,6 +51,14 @@ use crate::source::{Codec, Format};
 /// refuses past 128 levels, in words about JSON; this says the same in the file's own terms, with
 /// room for the levels a records path adds.
 pub(crate) const MAX_DEPTH: usize = 120;
+
+/// The most keys the maps open at once may hold between them. The writer keeps a fingerprint of
+/// each, to find two that are the same column name, and so does the YAML parser, to find a key
+/// written twice: this bounds both, whatever a header claims or a file holds.
+pub(crate) const MAX_KEYS: usize = 100_000;
+
+/// How much of a key a refusal names it by: its first bytes, as JSON text.
+const NAMED: usize = 100;
 
 /// A format read as JSON text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,8 +398,7 @@ pub(crate) enum Fault {
     /// The bytes are not the format, or hold a value with no JSON: `EngineError::Query`, as
     /// invalid JSON is.
     Invalid(String),
-    /// The text outgrew a limit: `EngineError::TooLarge`.
-    #[cfg_attr(not(feature = "yaml"), allow(dead_code))] // only YAML's text outgrows its input
+    /// The text outgrew a limit, or a map is wider than [`MAX_KEYS`]: `EngineError::TooLarge`.
     TooLarge(String),
 }
 
@@ -473,6 +487,11 @@ impl<'a> Source<'a> {
                 self.invalid_at(at, "a break outside a container of indefinite length")
             }
             Refusal::HalfEntry => self.invalid_at(at, "a map ends between a key and its value"),
+            Refusal::Repeated(name) => self.unreadable_at(at, &repeated(&name)),
+            Refusal::Wide => self.verdict.fail(Fault::TooLarge(format!(
+                "{} (at byte {at})",
+                wide(self.kind.name())
+            ))),
         }
     }
 
@@ -537,8 +556,21 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Two keys of one map that are the same column name, `name`, in words.
+pub(crate) fn repeated(name: &str) -> String {
+    format!("a map has two keys that are the same column name, `{name}`")
+}
+
+/// The maps open holding more than [`MAX_KEYS`] keys, in words: `kind` is the format's name.
+pub(crate) fn wide(kind: &str) -> String {
+    format!(
+        "this {kind} has more than {MAX_KEYS} keys in a map and the maps around it, the most \
+         Lakeleto reads at once"
+    )
+}
+
 /// What the writer will not write, which the transcoder reports where it read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// A map key that is an array (`map: false`) or a map.
     Key { map: bool },
@@ -554,6 +586,10 @@ pub(crate) enum Refusal {
     /// A map of indefinite length breaks after a key.
     #[cfg_attr(not(feature = "cbor"), allow(dead_code))]
     HalfEntry,
+    /// A key that is the same column name as one before it in its map: its start, as JSON text.
+    Repeated(String),
+    /// More than [`MAX_KEYS`] keys in the maps open.
+    Wide,
 }
 
 /// One container being written: how many items it has left, and whether the next is a key.
@@ -566,6 +602,76 @@ struct Frame {
     key: bool,
     /// Whether nothing has been written in it yet.
     first: bool,
+    /// In a map, a fingerprint of each key written, as the JSON text it is.
+    keys: HashSet<u128, BuildHasherDefault<Folded>>,
+}
+
+/// A fingerprint as the set's hash: it is one already, keyed afresh for each read, so it is
+/// folded to 64 bits rather than hashed again.
+#[derive(Debug, Default)]
+struct Folded(u64);
+
+impl Hasher for Folded {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = self.0.rotate_left(5) ^ u64::from_le_bytes(word);
+        }
+    }
+
+    fn write_u128(&mut self, n: u128) {
+        self.0 = n as u64 ^ (n >> 64) as u64;
+    }
+}
+
+/// A map key being written: a fingerprint of its JSON text so far, and the start of that text to
+/// name it by.
+#[derive(Debug)]
+struct KeyText {
+    hashes: (DefaultHasher, DefaultHasher),
+    start: Vec<u8>,
+    /// Whether there is more of it than `start`.
+    cut: bool,
+}
+
+impl KeyText {
+    fn fingerprint(&self) -> u128 {
+        fingerprint(&self.hashes)
+    }
+
+    /// The key, as far as `start` holds it whole, and `…` if there is more.
+    fn name(&self) -> String {
+        named(&self.start, self.cut)
+    }
+}
+
+/// `start`, as far as it is whole UTF-8, and `…` if it was `cut` or is not whole.
+fn named(start: &[u8], cut: bool) -> String {
+    let whole = match std::str::from_utf8(start) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&start[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    if cut || whole.len() < start.len() {
+        format!("{whole}…")
+    } else {
+        whole.to_string()
+    }
+}
+
+/// A key's text, [`Writer::key_text`], as a refusal names it: its first [`NAMED`] bytes.
+#[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+pub(crate) fn column(text: &[u8]) -> String {
+    named(&text[..text.len().min(NAMED)], text.len() > NAMED)
+}
+
+/// A key's fingerprint, from the two hashes of its text.
+fn fingerprint(hashes: &(DefaultHasher, DefaultHasher)) -> u128 {
+    u128::from(hashes.0.finish()) << 64 | u128::from(hashes.1.finish())
 }
 
 /// JSON text written a value at a time, the punctuation between values kept by a stack of the
@@ -575,6 +681,11 @@ struct Frame {
 /// A map key that is not text is written as text: a number, `true`, `false` or `null` as its JSON
 /// spelling in quotes, as Python's `json` writes one. One that is an array or a map has no such
 /// spelling and is refused.
+///
+/// Each key's text is fingerprinted as it is written, however its bytes arrive, and a key that is
+/// the same text as one before it in its map, or one past [`MAX_KEYS`] in the maps open, is
+/// refused. That refusal comes once the key is whole, from [`Writer::refused`], for the
+/// transcoder to report where it read the key.
 #[derive(Debug, Default)]
 #[cfg_attr(not(any(feature = "msgpack", feature = "cbor")), allow(dead_code))]
 pub(crate) struct Writer {
@@ -582,6 +693,17 @@ pub(crate) struct Writer {
     stack: Vec<Frame>,
     /// UTF-8 bytes of a string that a chunk ended partway through a character of.
     carry: Vec<u8>,
+    /// The key being written.
+    key: Option<KeyText>,
+    /// The keys the maps open hold between them.
+    held: usize,
+    /// What writing a key found wrong.
+    refusal: Option<Refusal>,
+    /// Whether a map's next key is due: a map opened, or an entry ended, since this was last
+    /// cleared. [`Pump`] notes where in the input the key begins.
+    key_due: bool,
+    /// The keys the fingerprints are taken under, chosen afresh for each read.
+    seeds: (RandomState, RandomState),
 }
 
 #[cfg_attr(not(any(feature = "msgpack", feature = "cbor")), allow(dead_code))]
@@ -594,6 +716,97 @@ impl Writer {
     /// Whether no container is open: the next item is a top-level one.
     pub(crate) fn at_top(&self) -> bool {
         self.stack.is_empty()
+    }
+
+    /// What writing the last key found wrong, once: a key that repeats one before it in its map,
+    /// or one too many in the maps open.
+    pub(crate) fn refused(&mut self) -> Option<Refusal> {
+        self.refusal.take()
+    }
+
+    /// How many containers are open: the depth the next one would be opened at.
+    #[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+    pub(crate) fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// The JSON text `put` writes as a map key: the column it names, as this writer names it.
+    /// Two keys are the same column exactly when these are the same.
+    #[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+    pub(crate) fn key_text(put: impl FnOnce(&mut Writer)) -> Vec<u8> {
+        let mut w = Writer::default();
+        if w.open(true, None).is_err() {
+            return Vec::new();
+        }
+        put(&mut w);
+        // `{"`, the key's text, `"`.
+        let text = w
+            .out
+            .get(2..w.out.len().saturating_sub(1))
+            .unwrap_or_default();
+        text.to_vec()
+    }
+
+    /// The fingerprint of a key whose text, [`Writer::key_text`], is `text`: the same as this
+    /// writer takes of it, so two are the same exactly when the texts are.
+    #[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+    pub(crate) fn mark(&self, text: &[u8]) -> u128 {
+        let mut hashes = (self.seeds.0.build_hasher(), self.seeds.1.build_hasher());
+        hashes.0.write(text);
+        hashes.1.write(text);
+        fingerprint(&hashes)
+    }
+
+    /// Whether the map open has a key of the fingerprint `mark`, [`Writer::mark`].
+    #[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+    pub(crate) fn holds(&self, mark: u128) -> bool {
+        self.stack
+            .last()
+            .is_some_and(|frame| frame.map && frame.keys.contains(&mark))
+    }
+
+    /// A key begins: fingerprint its text from here.
+    fn start_key(&mut self) {
+        self.key = Some(KeyText {
+            hashes: (self.seeds.0.build_hasher(), self.seeds.1.build_hasher()),
+            start: Vec::new(),
+            cut: false,
+        });
+    }
+
+    /// The text written from `from` on is more of the key being written, if one is.
+    fn absorb(&mut self, from: usize) {
+        if let Some(key) = &mut self.key {
+            let text = &self.out[from..];
+            key.hashes.0.write(text);
+            key.hashes.1.write(text);
+            let room = NAMED.saturating_sub(key.start.len()).min(text.len());
+            key.start.extend_from_slice(&text[..room]);
+            key.cut |= room < text.len();
+        }
+    }
+
+    /// The key being written is whole: refused if its map has it already, or if the maps open
+    /// hold too many.
+    fn end_key(&mut self) {
+        let (Some(key), Some(frame)) = (self.key.take(), self.stack.last_mut()) else {
+            return;
+        };
+        if !frame.keys.insert(key.fingerprint()) {
+            self.refusal.get_or_insert(Refusal::Repeated(key.name()));
+            return;
+        }
+        self.held += 1;
+        if self.held > MAX_KEYS {
+            self.refusal.get_or_insert(Refusal::Wide);
+        }
+    }
+
+    /// Close the frame on top: its keys are let go.
+    fn pop(&mut self) {
+        if let Some(frame) = self.stack.pop() {
+            self.held -= frame.keys.len();
+        }
     }
 
     /// The punctuation before an item.
@@ -617,20 +830,23 @@ impl Writer {
             };
             if frame.map && frame.key {
                 frame.key = false;
+                self.end_key();
                 return;
             }
             frame.key = frame.map;
-            match &mut frame.left {
+            let more = match &mut frame.left {
                 Some(left) => {
                     *left -= 1;
-                    if *left > 0 {
-                        return;
-                    }
+                    *left > 0
                 }
-                None => return,
+                None => true,
+            };
+            if more {
+                self.key_due |= frame.map;
+                return;
             }
             let close = if frame.map { b'}' } else { b']' };
-            self.stack.pop();
+            self.pop();
             self.out.push(close);
         }
     }
@@ -641,9 +857,12 @@ impl Writer {
         self.before();
         if key {
             self.out.push(b'"');
+            self.start_key();
         }
+        let from = self.out.len();
         self.out.extend_from_slice(text);
         if key {
+            self.absorb(from);
             self.out.push(b'"');
         }
         self.after();
@@ -682,6 +901,9 @@ impl Writer {
 
     /// Open a string, of text or of bytes.
     pub(crate) fn open_string(&mut self) {
+        if self.at_key() {
+            self.start_key();
+        }
         self.before();
         self.out.push(b'"');
     }
@@ -706,13 +928,33 @@ impl Writer {
     /// A whole string, of text already known to be valid.
     pub(crate) fn string(&mut self, s: &str) {
         self.open_string();
+        let from = self.out.len();
         escape(&mut self.out, s);
+        self.absorb(from);
+        self.out.push(b'"');
+        self.after();
+    }
+
+    /// A whole string whose text is JSON's already, escaped: a key [`Writer::key_text`] gave.
+    #[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+    pub(crate) fn escaped(&mut self, text: &[u8]) {
+        self.open_string();
+        let from = self.out.len();
+        self.out.extend_from_slice(text);
+        self.absorb(from);
         self.out.push(b'"');
         self.after();
     }
 
     /// The next bytes of a text string: UTF-8, whose characters may straddle chunks.
     pub(crate) fn utf8(&mut self, chunk: &[u8]) -> std::result::Result<(), Refusal> {
+        let from = self.out.len();
+        let wrote = self.escape_utf8(chunk);
+        self.absorb(from);
+        wrote
+    }
+
+    fn escape_utf8(&mut self, chunk: &[u8]) -> std::result::Result<(), Refusal> {
         let mut data = chunk;
         if !self.carry.is_empty() {
             let width = match self.carry[0] {
@@ -750,11 +992,13 @@ impl Writer {
     /// The next bytes of a byte string, written as lower-case hex.
     pub(crate) fn hex(&mut self, chunk: &[u8]) {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let from = self.out.len();
         self.out.reserve(chunk.len() * 2);
         for &b in chunk {
             self.out.push(DIGITS[usize::from(b >> 4)]);
             self.out.push(DIGITS[usize::from(b & 0x0f)]);
         }
+        self.absorb(from);
     }
 
     /// Open an array or a map of `len` items (entries, for a map), or of as many as come before
@@ -778,7 +1022,9 @@ impl Writer {
             left: len,
             key: map,
             first: true,
+            keys: HashSet::default(),
         });
+        self.key_due |= map;
         Ok(())
     }
 
@@ -792,7 +1038,7 @@ impl Writer {
         if map && !key {
             return Err(Refusal::HalfEntry);
         }
-        self.stack.pop();
+        self.pop();
         self.out.push(if map { b'}' } else { b']' });
         self.after();
         Ok(())
@@ -871,6 +1117,8 @@ pub(crate) struct Pump<'a, S> {
     steps: S,
     /// Where in `w.out` reading has reached.
     pos: usize,
+    /// Where in the input the map key being read begins, a tag before it included.
+    key_at: u64,
     done: bool,
     /// An error a step ended with, returned again rather than read past.
     failed: Option<std::io::ErrorKind>,
@@ -884,6 +1132,7 @@ impl<'a, S: Steps> Pump<'a, S> {
             w: Writer::default(),
             steps,
             pos: 0,
+            key_at: 0,
             done: false,
             failed: None,
         }
@@ -901,8 +1150,20 @@ impl<'a, S: Steps> Pump<'a, S> {
             self.pos = 0;
         }
         while !self.done && self.w.out.len() - self.pos < Self::AHEAD {
-            match self.steps.step(&mut self.src, &mut self.w) {
-                Ok(more) => self.done = !more,
+            let stepped = self
+                .steps
+                .step(&mut self.src, &mut self.w)
+                .and_then(|more| match self.w.refused() {
+                    Some(refusal) => Err(self.src.refused(self.key_at, refusal)),
+                    None => Ok(more),
+                });
+            match stepped {
+                Ok(more) => {
+                    if std::mem::take(&mut self.w.key_due) {
+                        self.key_at = self.src.pos;
+                    }
+                    self.done = !more;
+                }
                 Err(e) => {
                     self.failed = Some(e.kind());
                     self.w.out.clear();

@@ -12,8 +12,9 @@
 //! - any other extension as `{"type": <its type>, "data": "<hex>"}`.
 //!
 //! A map key that is not a string is written as its JSON text, quoted: an integer key `1` is the
-//! column `"1"`. A key that is an array, a map or an extension other than a timestamp has no
-//! column name and is refused.
+//! column `"1"`. A map with two keys of one column name, a key written twice or `1` and `"1"`, is
+//! refused, naming it. A key that is an array, a map or an extension other than a timestamp has
+//! no column name and is refused.
 //!
 //! It is read a step at a time, nothing held but the containers open around the next value. A
 //! length is never allocated for: a string is copied as its bytes arrive, so a header that claims
@@ -359,6 +360,84 @@ mod tests {
         );
         let err = json(&[0x81, 0x90, 0x01]).unwrap_err().to_string();
         assert!(err.contains("a map key is an array"), "{err}");
+    }
+
+    /// A MessagePack map of these `str8` keys, each holding 0.
+    fn map_of(keys: impl ExactSizeIterator<Item = String>) -> Vec<u8> {
+        let mut bytes = vec![0xdf];
+        bytes.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+        for key in keys {
+            bytes.extend_from_slice(&[0xd9, key.len() as u8]);
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(0x00);
+        }
+        bytes
+    }
+
+    #[test]
+    fn keys_that_are_the_same_column_are_refused_naming_it() {
+        // {1: "a", "1": "b"}
+        let err = json(&[0x82, 0x01, 0xa1, b'a', 0xa1, b'1', 0xa1, b'b']).unwrap_err();
+        assert!(matches!(err, EngineError::Query(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "query error: cannot read this MessagePack as rows: a map has two keys that are the \
+             same column name, `1` (at byte 4)"
+        );
+        // {true: 1, "true": 2} and {nil: 1, "null": 2}: the second at byte 2 each time.
+        for bytes in [
+            [&[0x82, 0xc3, 0x01, 0xa4][..], b"true", &[0x02]].concat(),
+            [&[0x82, 0xc0, 0x01, 0xa4][..], b"null", &[0x02]].concat(),
+        ] {
+            let err = json(&bytes).unwrap_err().to_string();
+            assert!(err.contains("same column name"), "{err}");
+            assert!(err.ends_with("(at byte 3)"), "{err}");
+        }
+        // A long key, once whole and once a byte at a time, is named by its start.
+        let key = format!("é😀{}", "k".repeat(200));
+        let bytes = map_of([key.clone(), key.clone()].into_iter());
+        let verdict = Verdict::default();
+        let trickle = std::io::BufReader::with_capacity(1, &bytes[..]);
+        let read = text(Box::new(trickle), &verdict).read_to_string(&mut String::new());
+        let err = verdict.or(read.unwrap_err().into()).to_string();
+        let start: String = key.chars().take(96).collect(); // its first 100 bytes
+        assert!(err.contains(&format!("`{start}…`")), "{err}");
+        assert!(
+            err.ends_with(&format!("(at byte {})", 5 + 2 + key.len() + 1)),
+            "{err}"
+        );
+        // The same key in maps side by side, or one inside the other, is no repeat.
+        // [{"a": 1}, {"a": {"a": 1}}]
+        let apart = [
+            0x92, 0x81, 0xa1, b'a', 0x01, 0x81, 0xa1, b'a', 0x81, 0xa1, b'a', 0x01,
+        ];
+        assert_eq!(json(&apart).unwrap(), "[{\"a\":1},{\"a\":{\"a\":1}}]\n");
+    }
+
+    #[test]
+    fn the_maps_open_hold_at_most_so_many_keys() {
+        let keys = |n: usize, prefix: char| (0..n).map(move |i| format!("{prefix}{i}"));
+        let most = map_of(keys(100_000, 'k'));
+        assert!(json(&most).is_ok());
+        let wide = map_of(keys(100_001, 'k'));
+        let err = json(&wide).unwrap_err();
+        assert!(matches!(err, EngineError::TooLarge(_)), "{err:?}");
+        let last = 5 + 100_000 * 2 + keys(100_000, 'k').map(|k| k.len() + 1).sum::<usize>();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "too large: this MessagePack has more than 100000 keys in a map and the maps \
+                 around it, the most Lakeleto reads at once (at byte {last})"
+            )
+        );
+        // Two maps of 60,000 keys side by side are read; one inside the other is not.
+        let half = map_of(keys(60_000, 'k'));
+        let side_by_side = [&[0x92][..], &half, &half].concat();
+        assert!(json(&side_by_side).is_ok());
+        let mut nested = map_of(keys(60_000, 'o'));
+        nested.pop();
+        nested.extend_from_slice(&half);
+        assert!(matches!(json(&nested), Err(EngineError::TooLarge(_))));
     }
 
     #[test]

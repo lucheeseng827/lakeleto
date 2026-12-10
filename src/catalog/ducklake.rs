@@ -1284,6 +1284,7 @@ mod imp {
                     ..Default::default()
                 },
                 partition: Vec::new(),
+                spec_id: None,
                 contents: None,
             })
             .collect();
@@ -1306,6 +1307,7 @@ mod imp {
                         ..Default::default()
                     },
                     partition: Vec::new(),
+                    spec_id: None,
                     contents: Some(bytes),
                 });
             }

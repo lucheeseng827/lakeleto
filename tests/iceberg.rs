@@ -783,6 +783,239 @@ fn applies_equality_deletes_respecting_sequence_numbers() {
     );
 }
 
+/// A manifest list whose entries name the partition spec their manifest was written under, as
+/// every writer's do.
+const MANIFEST_LIST_SPEC_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","fields":[
+  {"name":"manifest_path","type":"string"},{"name":"content","type":"int"},
+  {"name":"partition_spec_id","type":"int"}]}"#;
+
+/// A manifest schema with entry sequence numbers, `equality_ids`, and a `partition` struct of the
+/// string fields `part` names: one manifest's spec (none for a spec with no fields).
+fn manifest_spec_schema(part: &[&str]) -> String {
+    let fields: Vec<String> = part
+        .iter()
+        .map(|name| format!(r#"{{"name":"{name}","type":"string"}}"#))
+        .collect();
+    format!(
+        r#"{{"type":"record","name":"manifest_entry","fields":[
+  {{"name":"status","type":"int"}},
+  {{"name":"sequence_number","type":["null","long"]}},
+  {{"name":"data_file","type":{{"type":"record","name":"dfs","fields":[
+    {{"name":"content","type":"int"}},
+    {{"name":"file_path","type":"string"}},
+    {{"name":"file_format","type":"string"}},
+    {{"name":"equality_ids","type":["null",{{"type":"array","items":"int"}}]}},
+    {{"name":"partition","type":{{"type":"record","name":"ps","fields":[{}]}}}}]}}}}]}}"#,
+        fields.join(",")
+    )
+}
+
+/// A table whose partitioning changed twice, with an equality delete under each of its three
+/// specs: spec 0 is identity on `region`, spec 1 identity on `country`, and spec 2 has no fields.
+/// Every data file is at sequence 1 and every delete at 2, so sequence numbers decide nothing.
+///
+/// - `a.parquet`, spec 0, region EU: ids 1, 2, 3.
+/// - `b.parquet`, spec 1, country FR: ids 2 and 4.
+/// - Under spec 1, country FR, id 2 is deleted: from `b` only. A delete written under one spec
+///   reaches that spec's files, never another's, whatever its values.
+/// - Under spec 0, region US, id 1 is deleted: from no file, `a` being EU.
+/// - Under spec 2, id 3 is deleted: from every file. A delete under a spec with no fields is the
+///   whole table's. With `voided`, spec 2 instead has one field, `void` on `region` (how a v1
+///   table drops a field), which partitions nothing just the same.
+///
+/// So the table's live ids are 1, 2 and 4.
+fn build_respecced_delete_table(dir: &Path, voided: bool) -> PathBuf {
+    let tbl = dir.join("tbl");
+    let meta = tbl.join("metadata");
+    let data = tbl.join("data");
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let ids = |name: &str, ids: Vec<i64>| -> PathBuf {
+        let path = data.join(name);
+        write_parquet(
+            &path,
+            vec![id_field("id", DataType::Int64, false, 1)],
+            vec![Arc::new(Int64Array::from(ids)) as ArrayRef],
+        );
+        path
+    };
+    let entry = |path: &Path, content: i32, seq: i64, part: &[(&str, &str)]| {
+        let equality_ids = if content == 2 {
+            Value::Union(1, Box::new(Value::Array(vec![Value::Int(1)])))
+        } else {
+            Value::Union(0, Box::new(Value::Null))
+        };
+        let partition = part
+            .iter()
+            .map(|(name, value)| (name.to_string(), Value::String(value.to_string())))
+            .collect();
+        Value::Record(vec![
+            ("status".into(), Value::Int(1)),
+            (
+                "sequence_number".into(),
+                Value::Union(1, Box::new(Value::Long(seq))),
+            ),
+            (
+                "data_file".into(),
+                Value::Record(vec![
+                    ("content".into(), Value::Int(content)),
+                    (
+                        "file_path".into(),
+                        Value::String(path.display().to_string()),
+                    ),
+                    ("file_format".into(), Value::String("PARQUET".into())),
+                    ("equality_ids".into(), equality_ids),
+                    ("partition".into(), Value::Record(partition)),
+                ]),
+            ),
+        ])
+    };
+    // (manifest, its content, its spec, the file it names, that file's content, its partition)
+    let manifests = [
+        (
+            "data-0",
+            0,
+            0,
+            ids("a.parquet", vec![1, 2, 3]),
+            0,
+            vec![("region", "EU")],
+        ),
+        (
+            "data-1",
+            0,
+            1,
+            ids("b.parquet", vec![2, 4]),
+            0,
+            vec![("country", "FR")],
+        ),
+        (
+            "del-1",
+            1,
+            1,
+            ids("del-fr.parquet", vec![2]),
+            2,
+            vec![("country", "FR")],
+        ),
+        (
+            "del-0",
+            1,
+            0,
+            ids("del-us.parquet", vec![1]),
+            2,
+            vec![("region", "US")],
+        ),
+        (
+            "del-2",
+            1,
+            2,
+            ids("del-all.parquet", vec![3]),
+            2,
+            if voided {
+                vec![("region_void", "EU")]
+            } else {
+                vec![]
+            },
+        ),
+    ];
+    let mut list = Vec::new();
+    for (name, content, spec, file, file_content, part) in &manifests {
+        let manifest = meta.join(format!("{name}.avro"));
+        let seq = if *content == 0 { 1 } else { 2 };
+        let fields: Vec<&str> = part.iter().map(|(field, _)| *field).collect();
+        write_avro(
+            &manifest,
+            &manifest_spec_schema(&fields),
+            vec![entry(file, *file_content, seq, part)],
+        );
+        list.push(Value::Record(vec![
+            (
+                "manifest_path".into(),
+                Value::String(manifest.display().to_string()),
+            ),
+            ("content".into(), Value::Int(*content)),
+            ("partition_spec_id".into(), Value::Int(*spec)),
+        ]));
+    }
+    let snap = meta.join("snap-1.avro");
+    write_avro(&snap, MANIFEST_LIST_SPEC_SCHEMA, list);
+    let metadata = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000000",
+        "location": tbl.display().to_string(),
+        "current-snapshot-id": 1,
+        "current-schema-id": 0,
+        "schemas": [ { "schema-id": 0, "type": "struct", "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": false, "type": "string"},
+            {"id": 3, "name": "country", "required": false, "type": "string"}
+        ] } ],
+        "default-spec-id": 2,
+        "partition-specs": [
+            { "spec-id": 0, "fields": [
+                {"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}
+            ] },
+            { "spec-id": 1, "fields": [
+                {"source-id": 3, "field-id": 1001, "name": "country", "transform": "identity"}
+            ] },
+            { "spec-id": 2, "fields": if voided {
+                serde_json::json!([
+                    {"source-id": 2, "field-id": 1002, "name": "region_void", "transform": "void"}
+                ])
+            } else {
+                serde_json::json!([])
+            } }
+        ],
+        "snapshots": [ { "snapshot-id": 1, "manifest-list": snap.display().to_string() } ]
+    });
+    fs::write(
+        meta.join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(meta.join("version-hint.text"), "1").unwrap();
+    tbl
+}
+
+/// Iceberg applies an equality delete to a data file only when the delete's spec has no fields,
+/// or the two share a spec and a partition. Before the plan carried each manifest's spec, a table
+/// whose partitioning had changed applied every delete to every older file, and live rows went
+/// missing: here ids 1 and 2 of `a.parquet`.
+#[test]
+fn an_equality_delete_reaches_only_the_files_of_its_own_spec() {
+    for voided in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::detect(build_respecced_delete_table(dir.path(), voided)).unwrap();
+        respecced_deletes_leave(&source, &[1, 2, 4]);
+    }
+}
+
+fn respecced_deletes_leave(source: &Source, live: &[i64]) {
+    let engine = LocalReaderEngine::default();
+    let ctx = RequestContext::detached();
+
+    let preview = engine.preview(&ctx, source, 10).unwrap();
+    let ids: Vec<i64> = preview
+        .batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, live);
+
+    // A scan reads the same rows by the same rule.
+    let res = engine
+        .scan(&ctx, source, &filter("id", FilterOp::Ge, "0"))
+        .unwrap();
+    assert_eq!(res.matched_rows, live.len());
+}
+
 #[test]
 fn unifies_evolved_schemas_by_field_id() {
     let dir = tempfile::tempdir().unwrap();

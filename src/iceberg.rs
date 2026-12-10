@@ -111,6 +111,9 @@ pub struct DataFileEntry {
     /// Partition tuple (one slot per partition-spec field, in order; `None` where the value is
     /// null or an unhandled type). Used for transform-partition pruning.
     pub partition: Vec<Option<PartVal>>,
+    /// The partition spec `partition` was written under: its manifest's, as the manifest list
+    /// names it. `None` where the list names none, or one the metadata does not declare.
+    pub spec_id: Option<i32>,
     /// The file's bytes, when the plan holds them rather than a location: rows a catalog keeps in
     /// its own database (DuckLake's inlined rows), written out as Parquet. `path` then only names
     /// them in messages.
@@ -149,9 +152,11 @@ pub struct EqualityDelete {
     pub keys: HashSet<String>,
     pub seq: i64,
     /// The delete file's own partition tuple, in the same shape as [`DataFileEntry::partition`].
-    /// Empty when the delete was written under an unpartitioned spec, in which case it applies
-    /// table-wide. See [`EqualityDelete::applies_to_partition`].
+    /// Empty when the delete was written under an unpartitioned spec (no fields, or only `void`
+    /// ones), in which case it applies table-wide. See [`EqualityDelete::applies_to`].
     pub partition: Vec<Option<PartVal>>,
+    /// The partition spec the delete was written under, as for [`DataFileEntry::spec_id`].
+    pub spec_id: Option<i32>,
 }
 
 /// An equality-delete file located during the manifest walk, before its keys are read.
@@ -164,9 +169,30 @@ struct EqDeleteSpec {
     field_ids: Vec<i32>,
     seq: i64,
     partition: Vec<Option<PartVal>>,
+    spec_id: Option<i32>,
 }
 
 impl EqualityDelete {
+    /// Does this delete reach data file `file`, sequence numbers aside (the caller's)? Iceberg
+    /// applies an equality delete to a data file when the delete's spec is unpartitioned, or the
+    /// two were written under the same spec and share a partition. A delete under one spec never
+    /// reaches another spec's files, whatever its values.
+    ///
+    /// Where either spec is not known, a tuple is only comparable when the table has one spec
+    /// (`single_spec`, [`TablePlan::single_partition_spec`]); otherwise the delete is kept, as it
+    /// is wherever this reader cannot prove it does not apply.
+    pub fn applies_to(&self, file: &DataFileEntry, single_spec: bool) -> bool {
+        if self.partition.is_empty() {
+            return true; // unpartitioned delete spec — applies table-wide
+        }
+        match (self.spec_id, file.spec_id) {
+            (Some(delete), Some(data)) => {
+                delete == data && self.applies_to_partition(&file.partition)
+            }
+            _ => !single_spec || self.applies_to_partition(&file.partition),
+        }
+    }
+
     /// The spec's partition-scope condition, which the sequence-number check alone does not cover.
     ///
     /// Iceberg v2 scan planning applies a delete file to a data file only when **both** hold: the
@@ -177,8 +203,7 @@ impl EqualityDelete {
     /// presented as exact.
     ///
     /// **Precondition: both tuples come from the same partition spec.** Nothing in a tuple records
-    /// which spec produced it, so the caller establishes that — see `TablePlan::single_partition_spec`
-    /// and the filter in `engine/local.rs`. Comparing tuples across specs is not merely imprecise:
+    /// which spec produced it, so the caller establishes that — see [`Self::applies_to`]. Comparing tuples across specs is not merely imprecise:
     /// two same-arity tuples can be over different source columns, so "provably different" would be
     /// a false conclusion in the unsafe direction.
     ///
@@ -248,9 +273,10 @@ pub struct TablePlan {
     pub skipped_non_parquet: usize,
     /// Can a partition tuple in this table be attributed to a single partition spec?
     ///
-    /// True when the metadata declares at most one spec. Partition tuples here carry no spec id, so
-    /// comparing two of them is only sound when there is only one spec they could belong to; see
-    /// [`EqualityDelete::applies_to_partition`] and its caller in `engine/local.rs`. `false` is the
+    /// True when the metadata declares at most one spec. A partition tuple carries no spec id of
+    /// its own, so where its file's spec is not known ([`DataFileEntry::spec_id`]), comparing two
+    /// is only sound when there is only one spec they could belong to; see
+    /// [`EqualityDelete::applies_to`], and the partition pruning in [`keep_mask`]. `false` is the
     /// conservative value and therefore the right `Default`: it makes the reader apply deletes it
     /// cannot scope rather than skip them.
     pub single_partition_spec: bool,
@@ -647,8 +673,9 @@ fn describe_from(
                 ))
             })?;
         let list = files.resolve(manifest_list)?;
-        for (manifest_path, content, _) in read_manifest_list(&files.read(&list)?, &list)? {
-            let manifest = files.resolve(&manifest_path)?;
+        for listed in read_manifest_list(&files.read(&list)?, &list)? {
+            let content = listed.content;
+            let manifest = files.resolve(&listed.path)?;
             for e in read_manifest_entries(&files.read(&manifest)?, &manifest)? {
                 if e.status == 2 {
                     continue; // DELETED entry: not in this snapshot
@@ -867,10 +894,10 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
 
     // First pass over the manifest-list: split data manifests (content 0) from delete
     // manifests (content 1), carrying each entry's sequence number (inherited from the
-    // manifest-list entry when the manifest-entry leaves it null).
-    #[allow(clippy::type_complexity)]
-    let mut data_files: Vec<(PathBuf, Option<u64>, i64, FileStats, Vec<Option<PartVal>>)> =
-        Vec::new();
+    // manifest-list entry when the manifest-entry leaves it null) and its manifest's partition
+    // spec (when the metadata declares it).
+    let specs = partition_specs(&meta);
+    let mut data_files: Vec<DataFileEntry> = Vec::new();
     let mut pos_delete_files: Vec<PathBuf> = Vec::new();
     let mut eq_delete_specs: Vec<EqDeleteSpec> = Vec::new();
     let mut skipped_non_parquet = 0usize;
@@ -882,8 +909,10 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
     let mut skipped_delete_formats: BTreeSet<String> = BTreeSet::new();
     let mut skipped_delete_files = 0usize;
     let list = files.resolve(manifest_list)?;
-    for (manifest_path, content, manifest_seq) in read_manifest_list(&files.read(&list)?, &list)? {
-        let manifest = files.resolve(&manifest_path)?;
+    for listed in read_manifest_list(&files.read(&list)?, &list)? {
+        let (content, manifest_seq) = (listed.content, listed.seq);
+        let spec_id = listed.spec_id.filter(|id| specs.contains_key(id));
+        let manifest = files.resolve(&listed.path)?;
         for mut e in read_manifest_entries(&files.read(&manifest)?, &manifest)? {
             if e.status == 2 {
                 continue; // DELETED manifest entry — not part of this snapshot
@@ -901,19 +930,28 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
             }
             let seq = e.sequence_number.unwrap_or(manifest_seq);
             match (content, e.content) {
-                (0, 0) => data_files.push((
-                    files.resolve(&e.file_path)?,
-                    e.file_size,
+                (0, 0) => data_files.push(DataFileEntry {
+                    path: files.resolve(&e.file_path)?,
+                    size: e.file_size,
+                    deletes: BTreeSet::new(),
                     seq,
-                    std::mem::take(&mut e.stats),
-                    std::mem::take(&mut e.partition),
-                )),
+                    stats: std::mem::take(&mut e.stats),
+                    partition: std::mem::take(&mut e.partition),
+                    spec_id,
+                    contents: None,
+                }),
                 (1, 1) => pos_delete_files.push(files.resolve(&e.file_path)?),
                 (1, 2) => eq_delete_specs.push(EqDeleteSpec {
                     path: files.resolve(&e.file_path)?,
                     field_ids: std::mem::take(&mut e.equality_ids),
                     seq,
-                    partition: std::mem::take(&mut e.partition),
+                    // A spec that partitions nothing (no fields, or only `void` ones) makes the
+                    // delete the whole table's, however many slots its tuple has.
+                    partition: match spec_id.and_then(|id| specs.get(&id)) {
+                        Some(false) => Vec::new(),
+                        _ => std::mem::take(&mut e.partition),
+                    },
+                    spec_id,
                 }),
                 _ => {}
             }
@@ -946,24 +984,15 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
             keys,
             seq: spec.seq,
             partition: spec.partition,
+            spec_id: spec.spec_id,
         });
     }
 
-    let data_files: Vec<DataFileEntry> = data_files
-        .into_iter()
-        .map(|(path, size, seq, stats, partition)| {
-            let deletes = deletes.get(&path).cloned().unwrap_or_default();
-            DataFileEntry {
-                path,
-                size,
-                deletes,
-                seq,
-                stats,
-                partition,
-                contents: None,
-            }
-        })
-        .collect();
+    for file in &mut data_files {
+        if let Some(positions) = deletes.get(&file.path) {
+            file.deletes = positions.clone();
+        }
+    }
     if skipped_non_parquet > 0 {
         eprintln!(
             "lakeleto: WARNING {skipped_non_parquet} non-Parquet data file(s) in {} were skipped \
@@ -1041,6 +1070,27 @@ fn has_single_partition_spec(meta: &serde_json::Value) -> bool {
         Some(specs) => specs.len() <= 1,
         None => true,
     }
+}
+
+/// The partition specs the metadata declares (`partition-specs`), each id with whether it
+/// partitions anything: a spec with no fields, or with only `void` ones (how a v1 table drops a
+/// field), partitions nothing, and Iceberg applies its deletes table-wide. A spec without a
+/// `fields` list is left out, as not known.
+fn partition_specs(meta: &serde_json::Value) -> HashMap<i32, bool> {
+    let Some(specs) = meta.get("partition-specs").and_then(|v| v.as_array()) else {
+        return HashMap::new();
+    };
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let id = i32::try_from(spec.get("spec-id")?.as_i64()?).ok()?;
+            let fields = spec.get("fields")?.as_array()?;
+            let partitions = fields
+                .iter()
+                .any(|f| f.get("transform").and_then(|t| t.as_str()) != Some("void"));
+            Some((id, partitions))
+        })
+        .collect()
 }
 
 /// Parse the default partition spec (v2 `partition-specs` + `default-spec-id`, else v1
@@ -1653,9 +1703,20 @@ fn metadata_version(name: &str) -> Option<u64> {
     lead.parse().ok()
 }
 
-/// Manifest-list entries → `(manifest_path, content, sequence_number)` (content: 0 = data,
-/// 1 = deletes; v1 = 0). The sequence number is inherited by manifest entries that leave theirs null.
-fn read_manifest_list(bytes: &[u8], path: &Path) -> Result<Vec<(String, i64, i64)>> {
+/// One manifest-list entry: a manifest and what its entries inherit from it.
+struct ListedManifest {
+    path: String,
+    /// 0 = data, 1 = deletes (v1 lists, which have no `content`: 0).
+    content: i64,
+    /// Inherited by manifest entries that leave theirs null.
+    seq: i64,
+    /// The partition spec the manifest's entries were written under (`partition_spec_id`, which
+    /// writers always record).
+    spec_id: Option<i32>,
+}
+
+/// A manifest list's entries.
+fn read_manifest_list(bytes: &[u8], path: &Path) -> Result<Vec<ListedManifest>> {
     let reader = Reader::new(bytes).map_err(|e| {
         EngineError::Other(format!("iceberg: manifest-list {}: {e}", path.display()))
     })?;
@@ -1667,7 +1728,15 @@ fn read_manifest_list(bytes: &[u8], path: &Path) -> Result<Vec<(String, i64, i64
             let seq = field(&record, "sequence_number")
                 .and_then(as_i64)
                 .unwrap_or(0);
-            out.push((mp.to_string(), content, seq));
+            let spec_id = field(&record, "partition_spec_id")
+                .and_then(as_i64)
+                .and_then(|id| i32::try_from(id).ok());
+            out.push(ListedManifest {
+                path: mp.to_string(),
+                content,
+                seq,
+                spec_id,
+            });
         }
     }
     Ok(out)
@@ -2655,6 +2724,7 @@ mod tests {
             keys: HashSet::new(),
             seq: 10,
             partition,
+            spec_id: None,
         }
     }
 
@@ -2714,6 +2784,80 @@ mod tests {
             d.applies_to_partition(&[None, Some(PartVal::Int(1))]),
             "arity mismatch keeps it"
         );
+    }
+
+    /// A data file in `spec` with `partition`, for [`EqualityDelete::applies_to`].
+    fn file_in(spec: Option<i32>, partition: Vec<Option<PartVal>>) -> DataFileEntry {
+        DataFileEntry {
+            path: PathBuf::from("f.parquet"),
+            size: None,
+            deletes: BTreeSet::new(),
+            seq: 1,
+            stats: FileStats::default(),
+            partition,
+            spec_id: spec,
+            contents: None,
+        }
+    }
+
+    /// With both specs known, a partitioned delete reaches only files of its own spec, and of
+    /// those only its partition's: equal values under another spec are no match. With either
+    /// unknown, it is the rule before specs were carried: tuples compared only when the table has
+    /// one spec, the delete kept otherwise.
+    #[test]
+    fn an_equality_delete_is_scoped_by_its_spec() {
+        let fr = || vec![Some(PartVal::Str("FR".into()))];
+        let de = || vec![Some(PartVal::Str("DE".into()))];
+        let d = EqualityDelete {
+            spec_id: Some(1),
+            ..eq_delete(fr())
+        };
+        assert!(d.applies_to(&file_in(Some(1), fr()), false));
+        assert!(!d.applies_to(&file_in(Some(1), de()), false));
+        assert!(!d.applies_to(&file_in(Some(0), fr()), false));
+        assert!(!d.applies_to(&file_in(Some(0), vec![]), false));
+
+        assert!(d.applies_to(&file_in(None, de()), false));
+        assert!(!d.applies_to(&file_in(None, de()), true));
+        let unknown = eq_delete(fr());
+        assert!(unknown.applies_to(&file_in(Some(0), de()), false));
+        assert!(!unknown.applies_to(&file_in(Some(0), de()), true));
+        assert!(unknown.applies_to(&file_in(Some(0), fr()), true));
+
+        // An unpartitioned delete is the table's, whatever spec either was written under.
+        let global = EqualityDelete {
+            spec_id: Some(2),
+            ..eq_delete(vec![])
+        };
+        assert!(global.applies_to(&file_in(Some(0), fr()), false));
+        assert!(global.applies_to(&file_in(None, de()), true));
+    }
+
+    /// A spec partitions something when one of its fields is not `void`; one without a `fields`
+    /// list is not known.
+    #[test]
+    fn partition_specs_say_which_partition_anything() {
+        let meta = serde_json::json!({ "partition-specs": [
+            { "spec-id": 0, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "r", "transform": "identity"}
+            ] },
+            { "spec-id": 1, "fields": [] },
+            { "spec-id": 2, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "r", "transform": "void"}
+            ] },
+            { "spec-id": 3, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "r", "transform": "void"},
+                {"source-id": 2, "field-id": 1001, "name": "d", "transform": "day"}
+            ] },
+            { "spec-id": 4 }
+        ] });
+        let specs = partition_specs(&meta);
+        assert_eq!(specs.get(&0), Some(&true));
+        assert_eq!(specs.get(&1), Some(&false));
+        assert_eq!(specs.get(&2), Some(&false));
+        assert_eq!(specs.get(&3), Some(&true));
+        assert_eq!(specs.get(&4), None);
+        assert!(partition_specs(&serde_json::json!({})).is_empty());
     }
 
     /// Same-version metadata files must resolve identically on every run and every filesystem.

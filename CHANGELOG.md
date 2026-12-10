@@ -105,7 +105,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **YAML, MessagePack and CBOR files open as the JSON they hold.** With the `yaml`, `msgpack` and
   `cbor` features, a `.yaml` or `.yml`, `.msgpack` or `.mpk`, or `.cbor` file is turned into JSON
   text as it is read, and the JSON reader reads it. A CBOR file is also known by its self-describe
-  tag, whatever its name. So each reads to the rows the same data written as JSON does:
+  tag, whatever its name. So each reads to the rows the same data written as JSON does, but for a
+  map with two keys of one column name (below):
   - a records member is found, or named with `--json-path`;
   - a stream of values (YAML documents, MessagePack values, a CBOR sequence) is a row each;
   - nested maps are structs;
@@ -118,14 +119,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a CBOR bignum is its number, and any other CBOR tag is the item it tags;
   - NaN and the infinities are null;
   - a map key that is a number, a boolean or null is its text, and a key that is a list or a
-    map is refused.
+    map is refused;
+  - two keys of one map that are the same column name, a key written twice or `1` and `"1"`,
+    are refused, naming it, where JSON's reader would keep only one of them.
 
   YAML is read as YAML 1.2's core schema:
   - `yes`, `no` and Norway's `NO` are text, and so are dates;
   - a number written with a leading zero (`017`) or an underscore (`1_000`) is text, as an id or
     a postcode is;
   - a tag such as CloudFormation's `!Ref` is dropped, and `!!timestamp` is refused;
-  - anchors, aliases and merge keys (`<<`) are expanded;
+  - anchors, aliases and merge keys (`<<`) are expanded: a map's own keys, then what it merges
+    that it has no key for, the first map merged having a key over a later one; a merge key
+    holds a map, a list of maps or `null`, and a quoted `"<<"` is a key like any other;
   - a key written twice in one map is refused.
 
   Limits:
@@ -134,6 +139,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on a thread of its own and streams: turning a 200,000-row document into text held under
     1 MiB.
   - In all three formats, values nested deeper than 120 levels are refused.
+  - In all three, the maps open at once hold at most 100,000 keys between them; past that a file
+    is refused as too large. This bounds what the YAML parser keeps of a map's own keys to find
+    one written twice: a map of 400,000 keys is refused holding under 24 MiB.
+  - What a YAML map merges (`<<`) is held until its own keys are in, at most 100,000 keys and
+    16 MiB across the maps open; past that a file is refused as too large. A 40,000-key map
+    merged inline is held in 12 MiB where the parser's own merging took 94 MiB, merging an
+    anchored one four times takes what merging it once does, and a merge in each row streams.
+    The parser's own limit of 10,000 merge keys a stream no longer applies; its limit of 50,000
+    aliases a document does, so `<<: *defaults` in each row reads up to 50,000 rows a document.
 
   `.yaml` and `.yml` are claimed only by a build with `yaml`, as most such files are
   configuration. Even then, a YAML file is listed only in a folder that holds no other table, and
@@ -359,6 +373,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the current spec's, though a file written earlier holds its own spec's. It could skip a file
   that held matching rows, and answer with none. Partition values now skip files only in a table
   that has had one spec; column statistics still skip them as before.
+- **An Iceberg equality delete no longer removes rows from files of another partition spec.** In a
+  table whose partition spec had changed, every equality delete was applied to every older data
+  file, since the reader could not tell which spec a file's partition values were under: a key
+  deleted in one partition also went missing from the files of an earlier spec, and the read was
+  still given as exact. Each manifest's spec is now taken from the manifest list, and a delete
+  applies as Iceberg applies it: to the files of its own spec and partition, or to every file
+  when its spec partitions nothing (no fields, or only `void` ones).
 - **An Iceberg filter of `<` or `<=` on a float no longer skips a file holding a NaN.** A NaN with
   its sign bit set, which is what x86 computes for `0.0 / 0.0`, sorts below every number. A file's
   bounds leave NaN out, so `score < -1e300` could skip the file that held it and find no row.

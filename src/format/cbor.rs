@@ -16,8 +16,10 @@
 //! self-describe tag (55799), a date string (0), a URI (32) and any Lakeleto does not know — is
 //! read as the item it tags.
 //!
-//! A map key that is not text is written as its JSON text, quoted, as MessagePack's is. A key
-//! that is an array, a map or a simple value has no column name and is refused.
+//! A map key that is not text is written as its JSON text, quoted, as MessagePack's is. A map with
+//! two keys of one column name, a key written twice or `1` and `"1"` (or `h'00ff'` and `"00ff"`),
+//! is refused, naming it. A key that is an array, a map or a simple value has no column name and
+//! is refused.
 //!
 //! It is read a step at a time, nothing held but the containers open around the next item. A
 //! length is never allocated for: a string is copied as its bytes arrive.
@@ -622,6 +624,46 @@ mod tests {
         // A tag on an item it does not fit is read as the item.
         assert_eq!(json(&hex("c16161")).unwrap(), "\"a\"\n");
         assert_eq!(json(&hex("c2820102")).unwrap(), "[1,2]\n");
+    }
+
+    #[test]
+    fn keys_that_are_the_same_column_are_refused_naming_it() {
+        let cases = [
+            // {1: "a", "1": "b"}
+            ("a201616161316162", "`1` (at byte 4)"),
+            // {"ab": 1, (_ "a" "b"): 2}: a key in chunks is the key it spells.
+            ("a2626162017f61616162ff02", "`ab` (at byte 5)"),
+            // {1: 0, 2(h'01'): 1}: a bignum is its number, from its tag on.
+            ("a20100c2410101", "`1` (at byte 3)"),
+            // {h'00ff': 1, "00ff": 2}: bytes are their hex.
+            ("a24200ff01643030666602", "`00ff` (at byte 5)"),
+            // {_ "a": 1, "a": 2}
+            ("bf616101616102ff", "`a` (at byte 4)"),
+        ];
+        for (input, want) in cases {
+            let err = json(&hex(input)).unwrap_err();
+            assert!(matches!(err, EngineError::Query(_)), "{input}: {err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "query error: cannot read this CBOR as rows: a map has two keys that are the \
+                     same column name, {want}"
+                ),
+                "{input}"
+            );
+        }
+        // Maps of indefinite length side by side let go of their keys as each ends:
+        // [_ {_ 60,000 keys}, {_ 60,000 keys}]
+        let mut half = vec![0xbf];
+        for i in 0..60_000 {
+            let key = format!("k{i}");
+            half.push(0x60 | key.len() as u8);
+            half.extend_from_slice(key.as_bytes());
+            half.push(0x00);
+        }
+        half.push(0xff);
+        let side_by_side = [&[0x9f][..], &half, &half, &[0xff]].concat();
+        assert!(json(&side_by_side).is_ok());
     }
 
     #[test]
