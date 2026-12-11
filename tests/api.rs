@@ -2758,6 +2758,8 @@ struct RecordingStore {
     // `TempDir` at once and delete the directory out from under `LocalStore`.
     _dir: tempfile::TempDir,
     result_writes: std::sync::atomic::AtomicUsize,
+    /// Times a result was read back, as rows or as bytes.
+    result_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingStore {
@@ -2767,10 +2769,14 @@ impl RecordingStore {
             inner: LocalStore::at(dir.path()).unwrap(),
             _dir: dir,
             result_writes: std::sync::atomic::AtomicUsize::new(0),
+            result_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     fn result_writes(&self) -> usize {
         self.result_writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn result_reads(&self) -> usize {
+        self.result_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -2816,6 +2822,8 @@ impl WorkspaceStore for RecordingStore {
         offset: usize,
         limit: usize,
     ) -> lakeleto::error::Result<lakeleto::engine::RowBatch> {
+        self.result_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.run_result(id, run_id, offset, limit)
     }
     fn put_result_bytes(
@@ -2829,6 +2837,8 @@ impl WorkspaceStore for RecordingStore {
         self.inner.put_result_bytes(id, run_id, parquet)
     }
     fn run_result_bytes(&self, id: &str, run_id: &str) -> lakeleto::error::Result<Vec<u8>> {
+        self.result_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.run_result_bytes(id, run_id)
     }
     fn has_result(&self, id: &str, run_id: &str) -> lakeleto::error::Result<bool> {
@@ -2902,6 +2912,60 @@ async fn an_uncached_run_never_hands_result_rows_to_the_store() {
         1,
         "opting in is what writes, and only once"
     );
+}
+
+/// `HEAD …/runs/{run_id}/result` is how `RemoteStore::has_result` asks whether a run has a result:
+/// it is answered from the store's `has_result`, and the result is not read to answer it.
+#[tokio::test]
+async fn the_head_of_a_result_is_answered_without_reading_it() {
+    let store = std::sync::Arc::new(RecordingStore::new());
+    let dyn_store: std::sync::Arc<dyn WorkspaceStore> = store.clone();
+    let router = || {
+        let read: Arc<dyn Engine> = Arc::new(LocalReaderEngine::default());
+        lakeleto::api::router(
+            EngineRegistry::new(read),
+            10_000,
+            None,
+            None,
+            true,
+            dyn_store.clone(),
+        )
+    };
+    let (_, ws) = send(
+        router(),
+        "POST",
+        "/v1/workspaces",
+        Some(serde_json::json!({ "name": "head" })),
+    )
+    .await;
+    let id = ws["id"].as_str().unwrap().to_string();
+    let (st, run) = send(
+        router(),
+        "POST",
+        &format!("/v1/workspaces/{id}/runs"),
+        Some(serde_json::json!({ "path": CSV, "preview": 3, "cache": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{run}");
+    let run_id = run["run"]["id"].as_str().unwrap().to_string();
+    let result = |run: &str| format!("/v1/workspaces/{id}/runs/{run}/result");
+
+    let (st, _) = send(router(), "HEAD", &result(&run_id), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        store.result_reads(),
+        0,
+        "answered without reading the result"
+    );
+    let (st, _) = send(router(), "HEAD", &result("run-none"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "no result is a 404, as the GET");
+    assert_eq!(store.result_reads(), 0);
+    // A run id that would leave the results directory is refused by the store's id check.
+    let (st, _) = send(router(), "HEAD", &result("..%2Fx"), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "an id with a path in it");
+    let (st, _) = send(router(), "GET", &result(&run_id), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(store.result_reads(), 1, "the GET reads it");
 }
 
 #[tokio::test]

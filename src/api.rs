@@ -30,7 +30,7 @@
 //! | GET/POST | `/v1/workspaces/{id}/history` | run history (newest first) / sync-append a record |
 //! | POST | `/v1/workspaces/{id}/runs` | run SQL/scan (root-confined), record it, cache on `cache:true` |
 //! | GET  | `/v1/workspaces/{id}/runs/{run_id}` | a window over a cached run result |
-//! | PUT/GET | `/v1/workspaces/{id}/runs/{run_id}/result` | raw Parquet result bytes (sync up/down) |
+//! | PUT/GET/HEAD | `/v1/workspaces/{id}/runs/{run_id}/result` | raw Parquet result bytes (sync up/down); `HEAD` says whether there is one without reading it |
 //! | GET  | `/v1/workspaces/{id}/export` | download a portable [`WorkspaceBundle`] |
 //! | POST | `/v1/workspaces/import` | import a bundle (always mints a fresh id) |
 //! | POST | `/v1/tables` | `{name, sql?, file?, tables[]}` → write the result as a NEW table (needs `--write-dir`) |
@@ -292,6 +292,7 @@ const ENDPOINTS: &[&str] = &[
     "POST /v1/workspaces/{id}/runs",
     "GET /v1/workspaces/{id}/runs/{run_id}?offset=&limit=",
     "PUT|GET /v1/workspaces/{id}/runs/{run_id}/result",
+    "HEAD /v1/workspaces/{id}/runs/{run_id}/result",
     "POST /v1/tables",
     "POST /v1/workspaces/{id}/runs/{run_id}/table",
 ];
@@ -892,6 +893,7 @@ fn routes(state: AppState) -> Router {
             "/v1/workspaces/{id}/runs/{run_id}/result",
             put(ws_put_result)
                 .get(ws_result_raw)
+                .head(ws_result_head)
                 .layer(DefaultBodyLimit::max(MAX_RESULT_UPLOAD_BYTES)),
         )
         // New tables: the one way to create a table, 403 unless the server has a `--write-dir`.
@@ -3376,6 +3378,25 @@ async fn ws_result_raw(
         bytes,
     )
         .into_response())
+}
+
+/// `HEAD /v1/workspaces/:id/runs/:run_id/result` — whether the run has a cached result, as
+/// `RemoteStore::has_result` asks: answered from the store's `has_result`, so the result is not
+/// read for it. `404`, as the download, when there is none. Only the status and `Content-Type`
+/// are sent: no `Content-Length`, as the store is not asked the result's size.
+async fn ws_result_head(
+    State(st): State<AppState>,
+    UrlPath((id, run_id)): UrlPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let store = st.store.clone();
+    let (id2, run2) = (id.clone(), run_id.clone());
+    if !blocking(move || store.has_result(&id2, &run2)).await? {
+        return Err(ApiError(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no cached result for run {run_id} in workspace {id}"),
+        ))));
+    }
+    Ok([(header::CONTENT_TYPE, "application/vnd.apache.parquet")].into_response())
 }
 
 /// `GET /v1/workspaces/:id/runs/:run_id?offset=&limit=` — a window of a cached run result.

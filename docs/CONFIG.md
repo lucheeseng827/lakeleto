@@ -1494,7 +1494,7 @@ Persisted through a `WorkspaceStore` (local JSON + Parquet result cache by defau
 | `GET` / `POST` | `/v1/workspaces/{id}/history` | Run history (newest first) / sync-append a record. |
 | `POST` | `/v1/workspaces/{id}/runs` | Run SQL/scan (root-confined), record it + cache the result (row cap 100,000). |
 | `GET` | `/v1/workspaces/{id}/runs/{run_id}?offset=&limit=` | A window over a cached run result. |
-| `PUT` / `GET` | `/v1/workspaces/{id}/runs/{run_id}/result` | Raw Parquet result bytes (sync up/down; upload cap 128 MiB). |
+| `PUT` / `GET` / `HEAD` | `/v1/workspaces/{id}/runs/{run_id}/result` | Raw Parquet result bytes (sync up/down; upload cap 128 MiB). `HEAD` says whether there is one without reading it. |
 | `GET` | `/v1/workspaces/{id}/export` | Download a portable workspace bundle. |
 | `POST` | `/v1/workspaces/import` | Import a bundle (mints a fresh id). |
 | `GET` / `HEAD` | `/v1/workspaces/{id}/queries/{query_id}/export?fmt=csv\|tsv\|json\|ndjson\|parquet` | A [saved query's result](#a-saved-querys-export), run now, as a download — the URL a dashboard reads it at. |
