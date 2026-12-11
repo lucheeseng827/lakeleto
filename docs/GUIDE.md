@@ -865,6 +865,10 @@ Hover a bar or a point for its row's values.
 - **Kept with the query.** The chart belongs to the tab, and **Save query** keeps it, so the
   query reopens as its chart. If the query's columns change so the chart no longer fits, the
   first chart that fits is drawn, with a note that says so.
+- **A colour of its own.** The **colour** select picks one of eight palette colours, blue (the
+  accent) by default. Each has a light and a dark shade, so the chart reads in either theme, and
+  the colour is kept with the chart when the query is saved. **Open in dagpane** does not carry
+  it: dagpane draws the pane in its own colours.
 - **Drawn by the app.** No chart library and nothing fetched: the chart is SVG, in the page's
   colours.
 

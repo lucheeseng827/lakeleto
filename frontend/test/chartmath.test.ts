@@ -8,8 +8,8 @@ process.env.TZ = "Asia/Kolkata";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  asChart, chartFits, DAY, defaultChart, evenBins, kindsFor, nextChart, roundBins, ticks, valueOf,
-  type ChartSpec,
+  asChart, chartFits, DAY, defaultChart, evenBins, kindsFor, LABEL_MAX, legendOf, nextChart, roundBins, seriesOf,
+  SLOTS, ticks, valueOf, type ChartSpec,
 } from "../src/chartmath.ts";
 
 const col = (name: string, data_type: string) => ({ name, data_type, nullable: true });
@@ -157,4 +157,46 @@ test("stored settings are read back only when this app can draw them", () => {
   assert.equal(asChart({ kind: "bar", x: "city", y: 7 }), undefined);
   assert.equal(asChart(null), undefined);
   assert.equal(asChart("bar"), undefined);
+});
+
+test("a chart's colour is a palette slot, and its legend name is text", () => {
+  const ok: ChartSpec = { kind: "bar", x: "city", y: "orders", color: "s3", label: "Orders" };
+  assert.deepEqual(asChart(ok), ok);
+  const base = { kind: "line", x: "day", y: "orders" };
+  // Whatever isn't a slot is dropped, and the chart draws in the accent: a colour goes into the SVG.
+  for (const color of ["#ff0000", "s9", "s0", "red", "var(--accent)", "url(#x)", 3, null]) {
+    assert.deepEqual(asChart({ ...base, color }), base, `colour ${String(color)}`);
+  }
+  // Slot 1 is the accent, so it is kept as no colour, and a chart saved with it reads as one without.
+  assert.deepEqual(asChart({ ...base, color: "s1" }), base);
+  assert.deepEqual(asChart({ ...base, label: "  Orders a day  " }), { ...base, label: "Orders a day" });
+  assert.deepEqual(asChart({ ...base, label: "   " }), base, "a blank name is no name");
+  assert.deepEqual(asChart({ ...base, label: 42 }), base);
+  assert.equal(asChart({ ...base, label: "x".repeat(500) })!.label!.length, LABEL_MAX);
+  assert.equal(SLOTS.length, 8);
+  assert.deepEqual(SLOTS.map((s) => s.slot), ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]);
+});
+
+test("a colour stays through a change of kind or column, and slot 1 is no colour", () => {
+  const cols = [col("day", "Date32"), col("orders", "Int64"), col("revenue", "Float64")];
+  const spec: ChartSpec = { kind: "line", x: "day", y: "orders", color: "s5", label: "Orders" };
+  assert.deepEqual(nextChart(spec, { kind: "bar" }, cols, null), { ...spec, kind: "bar" });
+  assert.deepEqual(nextChart(spec, { y: "revenue" }, cols, null), { ...spec, y: "revenue" });
+  const hist = nextChart(spec, { kind: "histogram" }, cols, null);
+  assert.equal(hist.color, "s5");
+  assert.equal(hist.y, undefined);
+  assert.deepEqual(nextChart(spec, { color: "s1" }, cols, null), { kind: "line", x: "day", y: "orders", label: "Orders" });
+  assert.equal(nextChart({ kind: "line", x: "day", y: "orders" }, { color: "s2" }, cols, null).color, "s2");
+});
+
+test("a chart is a list of series, and only more than one has a legend", () => {
+  const plain = seriesOf({ kind: "bar", x: "city", y: "orders" });
+  assert.deepEqual(plain, [{ kind: "bar", x: "city", y: "orders", color: "var(--accent)", label: "orders" }],
+    "with no colour it draws in the accent, named by its y column, as every chart did");
+  assert.deepEqual(seriesOf({ kind: "histogram", x: "amount", color: "s8" }),
+    [{ kind: "histogram", x: "amount", color: "var(--series-8)", label: "amount" }]);
+  assert.equal(seriesOf({ kind: "line", x: "day", y: "orders", label: "Orders a day" })[0].label, "Orders a day");
+  assert.deepEqual(legendOf(plain), [], "one series is named by its axes");
+  const two = [...plain, { kind: "line" as const, x: "city", y: "returns", color: "var(--series-2)", label: "returns" }];
+  assert.deepEqual(legendOf(two), [{ color: "var(--accent)", label: "orders" }, { color: "var(--series-2)", label: "returns" }]);
 });

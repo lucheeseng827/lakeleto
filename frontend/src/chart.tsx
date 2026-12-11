@@ -2,16 +2,19 @@
 // drawn as a bar, line, scatter or histogram, by hand in SVG on viz.tsx's primitives: no chart
 // library, as the app is embedded in the binary. Not a dashboard: no layout, inputs or sharing —
 // those are dagpane's. The chart's settings live with its tab and its saved query.
+// A chart is drawn from a list of series, each in a colour of the palette (ADR-0004, step 1).
+// The list is the chart's own answer for now; saved queries laid over it come next.
 import type { ReactNode } from "react";
 import type { Bin, Column, Row } from "./api";
 import {
   across, chartFits, continuous, DAY, defaultChart, evenBins, kindsFor, labelOf, nextChart, niceStep,
-  numberLabel, roundBins, scaleOf, ticks, valueOf, type ChartKind, type ChartSpec, type ResultMode,
+  legendOf, numberLabel, roundBins, scaleOf, seriesOf, slotColor, SLOTS, ticks, valueOf, type ChartKind,
+  type ChartSpec, type ResultMode, type Slot,
 } from "./chartmath";
 import { Banner, Button, Select } from "./components";
 import { HistogramDetail } from "./viz";
 
-export type { ChartKind, ChartSpec, ResultMode, SavedViz } from "./chartmath";
+export type { ChartKind, ChartSpec, ResultMode, SavedViz, Slot } from "./chartmath";
 
 interface Point { x: number; y: number; label: string; ylabel: string; }
 
@@ -22,13 +25,16 @@ const PW = W - L - R, PH = H - T - B;
 export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns: Column[]; rows: Row[]; note?: string }) {
   const xCol = columns.find((c) => c.name === spec.x)!;
   const sx = scaleOf(xCol.data_type);
+  const series = seriesOf(spec);
+  const { color } = series[0];
+  const legend = <Legend entries={legendOf(series)} />;
   if (spec.kind === "histogram") {
     const values = rows.map((r) => valueOf(r[spec.x], sx)).filter((v): v is number => v !== null);
     const label = labelOf(sx);
     const bins: Bin[] = sx === "number" ? roundBins(values) : evenBins(values, (e, step) => label(e, step));
     return (
       <figure style={{ margin: 0 }}>
-        {bins.length ? <HistogramDetail bins={bins} total={values.length} width={W} height={H} />
+        {bins.length ? <HistogramDetail bins={bins} total={values.length} width={W} height={H} color={color} />
           : <div style={caption}>No value of {spec.x} to draw.</div>}
         <Caption drawn={values.length} left={rows.length - values.length} what={spec.x} note={note} />
       </figure>
@@ -78,6 +84,7 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
 
   return (
     <figure style={{ margin: 0 }}>
+      {legend}
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: W, display: "block", fontFamily: "var(--font-mono)", fontSize: 10 }}
         role="img" aria-label={`${spec.kind} chart of ${spec.y} by ${spec.x}, ${points.length} points`}>
         {yat.map((t) => (
@@ -89,16 +96,16 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
         {spec.kind === "bar" && points.map((p, i) => {
           const y0 = yAt(0), y1 = yAt(p.y);
           return (
-            <rect key={i} x={L + band * i + band * 0.1} width={Math.max(1, band * 0.8)} y={Math.min(y0, y1)} height={Math.max(1, Math.abs(y1 - y0))} fill="var(--accent)">
+            <rect key={i} x={L + band * i + band * 0.1} width={Math.max(1, band * 0.8)} y={Math.min(y0, y1)} height={Math.max(1, Math.abs(y1 - y0))} fill={color}>
               <title>{tip(p)}</title>
             </rect>
           );
         })}
         {spec.kind === "line" && (
-          <path d={points.map((p, i) => `${i ? "L" : "M"}${xAt(p, i).toFixed(1)},${yAt(p.y).toFixed(1)}`).join(" ")} fill="none" stroke="var(--accent)" strokeWidth={2} />
+          <path d={points.map((p, i) => `${i ? "L" : "M"}${xAt(p, i).toFixed(1)},${yAt(p.y).toFixed(1)}`).join(" ")} fill="none" stroke={color} strokeWidth={2} />
         )}
         {(spec.kind === "scatter" || (spec.kind === "line" && points.length <= 300)) && points.map((p, i) => (
-          <circle key={i} cx={xAt(p, i)} cy={yAt(p.y)} r={spec.kind === "scatter" ? 3.5 : 2.5} fill="var(--accent)" opacity={spec.kind === "scatter" ? 0.7 : 1}>
+          <circle key={i} cx={xAt(p, i)} cy={yAt(p.y)} r={spec.kind === "scatter" ? 3.5 : 2.5} fill={color} opacity={spec.kind === "scatter" ? 0.7 : 1}>
             <title>{tip(p)}</title>
           </circle>
         ))}
@@ -125,6 +132,23 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
 }
 
 const caption = { color: "var(--muted)", fontSize: "var(--text-12)", marginTop: 6 } as const;
+
+const swatch = (color: string) => (
+  <span aria-hidden="true" style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: color, flex: "none" }} />
+);
+
+/** A swatch and a name for each series, above the plot, when there is more than one. The names are
+ *  in the text colour: the swatch carries the series' colour. */
+function Legend({ entries }: { entries: { color: string; label: string }[] }) {
+  if (!entries.length) return null;
+  return (
+    <div role="list" aria-label="series" style={{ display: "flex", flexWrap: "wrap", gap: "4px 14px", margin: "0 0 6px", fontSize: "var(--text-12)", color: "var(--fg)" }}>
+      {entries.map((e, i) => (
+        <span key={i} role="listitem" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>{swatch(e.color)}{e.label}</span>
+      ))}
+    </div>
+  );
+}
 
 /** What the chart is of: how many rows it draws, any left out, and how much of the answer it is. */
 function Caption({ drawn, left, what, note }: { drawn: number; left: number; what: string; note?: string }) {
@@ -185,6 +209,9 @@ export function ResultPane({ columns, rows, mode, chart, onMode, onChart, table,
               <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>y</span>
               <Select value={spec.y ?? ""} onChange={(v) => set({ y: v })} title="the number up y" options={numbers.map((c) => c.name)} />
             </>)}
+            <span style={{ color: "var(--muted)", fontSize: "var(--text-12)", display: "inline-flex", alignItems: "center", gap: 6 }}>colour {swatch(slotColor(spec.color))}</span>
+            <Select value={spec.color ?? "s1"} onChange={(v) => set({ color: v as Slot })} title="the chart's colour"
+              options={SLOTS.map((s) => ({ value: s.slot, label: s.name }))} />
           </div>
           {chartFits(spec, columns)
             ? <Chart spec={spec} columns={columns} rows={rows} note={note} />

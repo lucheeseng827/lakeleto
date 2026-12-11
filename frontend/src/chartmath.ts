@@ -6,8 +6,36 @@
 import type { Bin, Column } from "./api";
 
 export type ChartKind = "bar" | "line" | "scatter" | "histogram";
-/** A chart's settings, kept with its tab and its saved query: its kind and the columns it draws. */
-export interface ChartSpec { kind: ChartKind; x: string; y?: string; }
+/** A colour of the chart palette: slot 1 to 8, `--series-1` to `--series-8` in styles.css, each
+ *  defined for the light and the dark theme so a chart reads in both. Slot 1 is the accent. Only
+ *  a slot is kept, never a colour the user typed: what is kept goes into the SVG. */
+export type Slot = "s1" | "s2" | "s3" | "s4" | "s5" | "s6" | "s7" | "s8";
+/** The palette in order, with the name each slot is picked by. The order is the one that keeps
+ *  neighbouring colours apart for the common colour-vision deficiencies, in both themes. */
+export const SLOTS: readonly { slot: Slot; name: string }[] = [
+  { slot: "s1", name: "Blue" }, { slot: "s2", name: "Orange" }, { slot: "s3", name: "Aqua" }, { slot: "s4", name: "Yellow" },
+  { slot: "s5", name: "Pink" }, { slot: "s6", name: "Green" }, { slot: "s7", name: "Violet" }, { slot: "s8", name: "Red" },
+];
+/** A chart's settings, kept with its tab and its saved query: its kind, the columns it draws, and
+ *  the colour and legend name of its series. With no colour it is drawn in the accent, as every
+ *  chart was before there was a palette. */
+export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; }
+/** The longest legend name kept. */
+export const LABEL_MAX = 80;
+/** One set of marks on a chart, in one colour, named in the legend. A chart draws a list of them
+ *  (ADR-0004); today the list is the chart's own answer, one series. */
+export interface Series { kind: ChartKind; x: string; y?: string; color: string; label: string; }
+/** The CSS colour a slot draws in; no slot draws in the accent. */
+export const slotColor = (slot?: Slot) => (slot ? `var(--series-${slot.slice(1)})` : "var(--accent)");
+/** The series `spec` draws. */
+export function seriesOf(spec: ChartSpec): Series[] {
+  return [{ kind: spec.kind, x: spec.x, ...(spec.y !== undefined ? { y: spec.y } : {}), color: slotColor(spec.color), label: spec.label ?? spec.y ?? spec.x }];
+}
+/** What the legend shows: a swatch and a name for each series when there is more than one. One
+ *  series is named by its axes, so it has no legend. */
+export function legendOf(series: Series[]): { color: string; label: string }[] {
+  return series.length > 1 ? series.map(({ color, label }) => ({ color, label })) : [];
+}
 /** Whether a result shows as its table or its chart. */
 export type ResultMode = "table" | "chart";
 /** What a saved query keeps of how its result shows (`SavedQuery.viz`, opaque to the server). */
@@ -183,13 +211,20 @@ const KIND_NAMES: readonly ChartKind[] = ["bar", "line", "scatter", "histogram"]
 
 /** A chart's settings read back from storage — a tab's view or a saved query's `viz`, which the
  *  server keeps without reading and which an older or newer app may have written — or `undefined`
- *  when they are not settings this app can draw. */
+ *  when they are not settings this app can draw. A colour that isn't a palette slot, and a legend
+ *  name that isn't text, are dropped and the rest is kept: the chart draws in the accent, named by
+ *  its axes. Slot 1 is the accent, so it is kept as no colour. */
 export function asChart(c: unknown): ChartSpec | undefined {
   if (!c || typeof c !== "object") return undefined;
   const o = c as Record<string, unknown>;
   if (!KIND_NAMES.includes(o.kind as ChartKind) || typeof o.x !== "string") return undefined;
   if (o.y !== undefined && typeof o.y !== "string") return undefined;
-  return { kind: o.kind as ChartKind, x: o.x, ...(typeof o.y === "string" ? { y: o.y } : {}) };
+  const color = SLOTS.find((s) => s.slot === o.color && s.slot !== "s1")?.slot;
+  const label = typeof o.label === "string" ? o.label.trim().slice(0, LABEL_MAX) : "";
+  return {
+    kind: o.kind as ChartKind, x: o.x, ...(typeof o.y === "string" ? { y: o.y } : {}),
+    ...(color ? { color } : {}), ...(label ? { label } : {}),
+  };
 }
 
 /** The kinds `columns` can draw: a histogram needs a number, date or time; the others a number up y. */
@@ -199,14 +234,16 @@ export function kindsFor(columns: Column[]): ChartKind[] {
   return KIND_NAMES.filter((k) => (k === "histogram" ? spans : numbers));
 }
 
-/** `spec` changed by `p` (a kind, an x or a y picked above the chart), made to fit `columns`.
- *  A histogram draws one column, a number, date or time: x if it is one, else the number that was
- *  up y. Leaving a histogram goes back to the result's first chart's columns (`fallback`). The
- *  others draw a number up y against x: x is kept, and y is the first other number if it isn't one. */
+/** `spec` changed by `p` (a kind, an x, a y or a colour picked above the chart), made to fit
+ *  `columns`. A histogram draws one column, a number, date or time: x if it is one, else the number
+ *  that was up y. Leaving a histogram goes back to the result's first chart's columns (`fallback`).
+ *  The others draw a number up y against x: x is kept, and y is the first other number if it isn't
+ *  one. The colour and the legend name stay through any change; slot 1, the accent, is no colour. */
 export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Column[], fallback: ChartSpec | null): ChartSpec {
   const numbers = columns.filter((c) => scaleOf(c.data_type) === "number");
   const spans = columns.filter((c) => continuous(scaleOf(c.data_type)));
   const next: ChartSpec = { ...spec, ...p };
+  if (!next.color || next.color === "s1") delete next.color;
   if (next.kind === "histogram") {
     if (!spans.some((c) => c.name === next.x)) next.x = (spans.find((c) => c.name === spec.y) ?? spans[0] ?? { name: next.x }).name;
     delete next.y;

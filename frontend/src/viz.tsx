@@ -84,7 +84,7 @@ const caption: CSSProperties = { color: "var(--muted)", fontSize: "var(--text-12
 
 /** A histogram drawn large: bars with their count's axis, the range's ends and middle under them,
  *  and every bin's range and count on hover. */
-export function HistogramDetail({ bins, total, width = 560, height = 170 }: { bins: Bin[]; total: number; width?: number; height?: number }) {
+export function HistogramDetail({ bins, total, width = 560, height = 170, color = "var(--accent)" }: { bins: Bin[]; total: number; width?: number; height?: number; color?: string }) {
   const left = 52, bottom = 22, top = 8;
   const plotW = width - left - 8, plotH = height - bottom - top;
   const w = plotW / bins.length;
@@ -101,7 +101,7 @@ export function HistogramDetail({ bins, total, width = 560, height = 170 }: { bi
         <text x={left - 6} y={top + 8} textAnchor="end" fill="var(--muted)">{fmt(max)}</text>
         <text x={left - 6} y={top + plotH} textAnchor="end" fill="var(--muted)">0</text>
         {bins.map((b, i) => (
-          <rect key={i} x={left + i * w} y={top + plotH - hs[i]} width={Math.max(1, w - (w > 4 ? 2 : 0))} height={hs[i]} fill="var(--accent)">
+          <rect key={i} x={left + i * w} y={top + plotH - hs[i]} width={Math.max(1, w - (w > 4 ? 2 : 0))} height={hs[i]} fill={color}>
             <title>{`${binLabel(b)}: ${fmt(b.count)} (${share(b.count, total)})`}</title>
           </rect>
         ))}

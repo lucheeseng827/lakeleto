@@ -43,6 +43,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     contract here, of AdventureWorks' tables, is 192 KB and 11,521 values.
 
 ### Added
+- **A chart has a colour.** A **colour** select beside a chart's columns picks one of eight
+  palette colours: blue, the accent, by default, and orange, aqua, yellow, pink, green, violet
+  and red. Each colour has its own shade for the light and the dark theme, and the order keeps
+  neighbouring colours apart for the common colour-vision deficiencies.
+  - It is kept with the tab and in a saved query's `viz` as a palette slot (`"color": "s2"`),
+    never a colour value, and the server still keeps `viz` without reading it. A colour this app
+    does not know reads as none, and the chart draws in the accent.
+  - A chart with no colour draws exactly as before.
+  - This is the first step of saved queries overlaid on one chart. The chart is now drawn from a
+    list of series, with a legend when it has more than one; for now it has one.
 - **`lakeleto observe` sends a table to a Pulse monitor** (feature `observe`, in the release
   binaries): `lakeleto observe <table> --monitor <slug>` posts the table's row count, size and
   last change to doneyet's Pulse, the step a pipeline runs after it writes the table.
