@@ -116,7 +116,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     random bits), and a cancellation sent in it stops that session's call, answered `cancelled` at
     once, as request ids repeat across clients. Only a session the server named is taken (the
     last 1,024, a day each since last used, and any with a call still open); any other is a
-    `404`, so the client begins again;
+    `404`, so the client begins again. A call is taken in a session only while the session is
+    kept, so every call taken in one can be cancelled;
   - revisions `2025-03-26` to `2025-11-25`;
   - a request from a web page is answered only from the server's own origin and, on a loopback
     bind, only by a loopback name, against a page that rebinds its name to `127.0.0.1`.

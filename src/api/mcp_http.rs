@@ -13,7 +13,9 @@
 //! taken: any other is answered `404`, as the transport answers a session the server does not
 //! know, so its client begins a new one, and no client can pick a name another might also pick.
 //! The server keeps the last [`SESSIONS_KEPT`] it named, for a day each since its last use, and
-//! any with a call still open, so that call can be cancelled.
+//! any with a call still open, so that call can be cancelled. A call is taken in a session only
+//! while the session is kept, so every call taken in one can be cancelled: one whose session is
+//! forgotten as it arrives is answered `404`, and not run.
 //! Requests with no session are taken, as before. A cancelled call is answered at once with a
 //! `cancelled` refusal, since the transport answers every request, and its engine is told to
 //! stop. A call also stops at its deadline, or when its client hangs up.
@@ -151,18 +153,20 @@ impl Calls {
     }
 
     /// Take the call `key` in `session` as one its client may cancel, until the returned entry is
-    /// dropped: `cancel` is set and the receiver woken when it is. `None` while a call of that
-    /// `id` is still open in the session, as `lakeleto mcp` refuses one.
-    fn open(
-        self: &Arc<Self>,
-        session: String,
-        key: String,
-        cancel: CancelToken,
-    ) -> Option<(Entry, oneshot::Receiver<()>)> {
+    /// dropped: `cancel` is set and the receiver woken when it is. Not taken while a call of that
+    /// `id` is still open in the session, as `lakeleto mcp` refuses one, nor once the session is
+    /// forgotten, which can happen after its request was let in.
+    fn open(self: &Arc<Self>, session: String, key: String, cancel: CancelToken) -> Opened {
+        // `sessions` is held until the call is taken, as `begin` holds it while it reads the calls
+        // open: a session is never forgotten between being found here and its call being taken.
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !sessions.contains_key(&session) {
+            return Opened::Forgotten;
+        }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (session, key);
         if open.contains_key(&key) {
-            return None;
+            return Opened::Running;
         }
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
         let (cancelled, woken) = oneshot::channel();
@@ -179,7 +183,7 @@ impl Calls {
             key,
             seq,
         };
-        Some((entry, woken))
+        Opened::Taken(entry, woken)
     }
 
     /// `notifications/cancelled` for the call `key` names in `session`. Its entry goes now, so
@@ -212,6 +216,16 @@ impl Drop for Entry {
             open.remove(&self.key);
         }
     }
+}
+
+/// What [`Calls::open`] made of a call.
+enum Opened {
+    /// Taken: its client may cancel it until the entry is dropped.
+    Taken(Entry, oneshot::Receiver<()>),
+    /// Not taken: a call of its `id` is still open in its session.
+    Running,
+    /// Not taken: its session was forgotten after its request was let in.
+    Forgotten,
 }
 
 /// The tools `POST /v1/mcp` answers with: those of `lakeleto mcp` with its default limits,
@@ -272,11 +286,7 @@ pub(super) async fn answer(
         );
     };
     if session.as_deref().is_some_and(|id| !st.mcp_calls.known(id)) {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "this server has no such session (it names its own, and forgets one a day unused or \
-             when it restarts): send `initialize` again, with no `Mcp-Session-Id`",
-        );
+        return forgotten();
     }
     match read(&st.mcp, text, HTTP_PROTOCOL_VERSIONS) {
         Message::Nothing => StatusCode::ACCEPTED.into_response(),
@@ -297,9 +307,22 @@ pub(super) async fn answer(
             response
         }
         Message::Call { id, name, args } => {
-            Json(call(&st, session, id, name, args, QUERY_WAIT).await).into_response()
+            match call(&st, session, id, name, args, QUERY_WAIT).await {
+                Some(reply) => Json(reply).into_response(),
+                None => forgotten(),
+            }
         }
     }
+}
+
+/// `404` for a request sent in a session this server doesn't keep, which is how the transport
+/// tells its client to begin another.
+fn forgotten() -> Response {
+    refuse(
+        StatusCode::NOT_FOUND,
+        "this server has no such session (it names its own, and forgets one a day unused or when \
+         it restarts): send `initialize` again, with no `Mcp-Session-Id`",
+    )
 }
 
 /// `reply` as the transport sends it: `200`, or `400` for a message that couldn't be read as a
@@ -331,7 +354,8 @@ fn session(headers: &HeaderMap) -> Result<Option<String>, ()> {
 /// Run tool call `name` off the request threads, within the call's deadline, and return its
 /// response. A `query` waits up to `query_wait` for one of the server's query places. A call
 /// sent in `session` is answered `cancelled` as soon as its client cancels it, from the moment
-/// it has a place.
+/// it has a place. `None`, and the call not run, if `session` is forgotten before then: a call
+/// no cancel could reach is not taken.
 async fn call(
     st: &AppState,
     session: Option<String>,
@@ -339,16 +363,17 @@ async fn call(
     name: String,
     args: Value,
     query_wait: std::time::Duration,
-) -> Value {
+) -> Option<Value> {
     let tools = st.mcp.clone();
     let Some(place) = st.mcp_calls.place() else {
-        return success(id, tools.busy(CALLS_AT_ONCE));
+        return Some(success(id, tools.busy(CALLS_AT_ONCE)));
     };
     let cancel = CancelToken::new();
     let (_entry, woken) = match session {
         Some(session) => match st.mcp_calls.open(session, id.to_string(), cancel.clone()) {
-            Some((entry, woken)) => (Some(entry), Some(woken)),
-            None => return still_running(id),
+            Opened::Taken(entry, woken) => (Some(entry), Some(woken)),
+            Opened::Running => return Some(still_running(id)),
+            Opened::Forgotten => return None,
         },
         None => (None, None),
     };
@@ -367,9 +392,9 @@ async fn call(
         tokio::select! {
             admitted = admit_within(&st.queries, query_wait) => match admitted {
                 Some(place) => Some(place),
-                None => return success(id, tools.queries_busy(QUERIES_AT_ONCE, query_wait)),
+                None => return Some(success(id, tools.queries_busy(QUERIES_AT_ONCE, query_wait))),
             },
-            () = &mut cancelled => return success(id, tools.cancelled()),
+            () = &mut cancelled => return Some(success(id, tools.cancelled())),
         }
     } else {
         None
@@ -400,7 +425,7 @@ async fn call(
         // Cancelled: its engine was told to stop, and keeps its place until it returns.
         () = &mut cancelled => tools.cancelled(),
     };
-    success(id, result)
+    Some(success(id, result))
 }
 
 /// Cancels its token when dropped.
@@ -520,7 +545,9 @@ mod tests {
     async fn a_call_with_no_place_is_busy() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 0, 1, Duration::from_secs(5));
-        let reply = call(&st, None, json!(1), "list".into(), json!({}), QUERY_WAIT).await;
+        let reply = call(&st, None, json!(1), "list".into(), json!({}), QUERY_WAIT)
+            .await
+            .unwrap();
         assert_eq!(reply["id"], json!(1));
         assert_eq!(refusal(&reply).as_deref(), Some("busy"), "{reply}");
     }
@@ -537,7 +564,8 @@ mod tests {
             json!({ "sql": "SELECT 1" }),
             Duration::from_millis(50),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refusal(&reply).as_deref(), Some("busy"), "{reply}");
         assert!(reply.to_string().contains("queries"), "{reply}");
         assert_eq!(st.mcp_calls.places.available_permits(), 1);
@@ -557,7 +585,8 @@ mod tests {
             json!({ "ms": 3_000 }),
             QUERY_WAIT,
         )
-        .await;
+        .await
+        .unwrap();
         let waited = start.elapsed();
         assert_eq!(refusal(&reply).as_deref(), Some("deadline"), "{reply}");
         // `serve` has no `--timeout` to point at.
@@ -568,7 +597,9 @@ mod tests {
         );
         // Its thread still runs, and still holds the place.
         assert_eq!(st.mcp_calls.places.available_permits(), 0);
-        let busy = call(&st, None, json!(4), "list".into(), json!({}), QUERY_WAIT).await;
+        let busy = call(&st, None, json!(4), "list".into(), json!({}), QUERY_WAIT)
+            .await
+            .unwrap();
         assert_eq!(refusal(&busy).as_deref(), Some("busy"));
         // It gives the place back when its thread ends, a second or so on: waited for, within
         // bounds, rather than looked for once.
@@ -591,7 +622,9 @@ mod tests {
             let st = st.clone();
             tokio::spawn(async move {
                 let args = json!({ "ms": 20_000, "watch": true });
-                call(&st, None, json!(5), "test_sleep".into(), args, QUERY_WAIT).await
+                call(&st, None, json!(5), "test_sleep".into(), args, QUERY_WAIT)
+                    .await
+                    .unwrap()
             })
         };
         let start = Instant::now();
@@ -853,7 +886,9 @@ mod tests {
             tokio::spawn(async move {
                 let sql = json!({ "sql": "SELECT 1" });
                 let wait = Duration::from_secs(20);
-                call(&st, Some(s), json!(3), "query".into(), sql, wait).await
+                call(&st, Some(s), json!(3), "query".into(), sql, wait)
+                    .await
+                    .unwrap()
             })
         };
         until_free(&st, 0, Duration::from_secs(5)).await;
@@ -871,20 +906,26 @@ mod tests {
     #[test]
     fn a_cancelled_calls_end_leaves_a_new_call_of_its_id() {
         let calls = Arc::new(Calls::new(2));
-        let (old, mut old_woken) = calls
-            .open("s".into(), "4".into(), CancelToken::new())
-            .unwrap();
-        assert!(calls
-            .open("s".into(), "4".into(), CancelToken::new())
-            .is_none());
-        calls.cancel("s", "4");
+        let s = calls.begin().unwrap().to_str().unwrap().to_string();
+        let Opened::Taken(old, mut old_woken) =
+            calls.open(s.clone(), "4".into(), CancelToken::new())
+        else {
+            panic!("a call");
+        };
+        assert!(matches!(
+            calls.open(s.clone(), "4".into(), CancelToken::new()),
+            Opened::Running
+        ));
+        calls.cancel(&s, "4");
         assert!(old_woken.try_recv().is_ok());
         let new_cancel = CancelToken::new();
-        let (_new, mut new_woken) = calls
-            .open("s".into(), "4".into(), new_cancel.clone())
-            .unwrap();
+        let Opened::Taken(_new, mut new_woken) =
+            calls.open(s.clone(), "4".into(), new_cancel.clone())
+        else {
+            panic!("a call");
+        };
         drop(old);
-        calls.cancel("s", "4");
+        calls.cancel(&s, "4");
         assert!(
             new_woken.try_recv().is_ok(),
             "the new call's entry went with the old call"
@@ -995,9 +1036,10 @@ mod tests {
         let id = |named: HeaderValue| named.to_str().unwrap().to_string();
         let busy = id(calls.begin().unwrap());
         let cancel = CancelToken::new();
-        let (entry, mut woken) = calls
-            .open(busy.clone(), "7".into(), cancel.clone())
-            .expect("a call");
+        let Opened::Taken(entry, mut woken) = calls.open(busy.clone(), "7".into(), cancel.clone())
+        else {
+            panic!("a call");
+        };
         std::thread::sleep(Duration::from_millis(2));
         for _ in 0..SESSIONS_KEPT {
             calls.begin().unwrap();
@@ -1012,5 +1054,50 @@ mod tests {
             SESSIONS_KEPT,
             "no more than the limit"
         );
+    }
+
+    #[test]
+    fn a_call_is_not_taken_in_a_session_forgotten_after_its_request_was_let_in() {
+        let calls = Arc::new(Calls::new(1));
+        let id = |named: HeaderValue| named.to_str().unwrap().to_string();
+        let session = id(calls.begin().unwrap());
+        assert!(calls.known(&session), "its request is let in");
+        std::thread::sleep(Duration::from_millis(2));
+        // Before its call is taken, other clients begin enough sessions to forget it.
+        for _ in 0..SESSIONS_KEPT {
+            calls.begin().unwrap();
+        }
+        assert!(!calls.sessions.lock().unwrap().contains_key(&session));
+        assert!(
+            matches!(
+                calls.open(session, "1".into(), CancelToken::new()),
+                Opened::Forgotten
+            ),
+            "a call no cancel could reach is not taken"
+        );
+        assert!(calls.open.lock().unwrap().is_empty());
+    }
+
+    /// Such a call is not run, and gives its place back: its request is answered as one sent in
+    /// a forgotten session is.
+    #[tokio::test]
+    async fn a_call_in_a_forgotten_session_is_not_run_and_gives_its_place_back() {
+        let home = tempfile::tempdir().unwrap();
+        let st = state(home.path(), 1, 1, Duration::from_secs(5));
+        let gone = "0".repeat(32);
+        let args = json!({ "ms": 5_000 });
+        let reply = call(
+            &st,
+            Some(gone),
+            json!(1),
+            "test_sleep".into(),
+            args,
+            QUERY_WAIT,
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(1), reply)
+            .await
+            .expect("answered at once");
+        assert!(reply.is_none(), "{reply:?}");
+        assert_eq!(free(&st), 1);
     }
 }

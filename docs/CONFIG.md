@@ -263,9 +263,11 @@ since the transport answers every request.
   server named is taken: any other `Mcp-Session-Id` is a `404` with a JSON-RPC error, as the
   transport answers a session the server does not know, and the client sends `initialize` again.
   The server keeps the last 1,024 sessions it named, each for a day since its last use, and
-  any with a call still open, so that call can be cancelled; none across a restart. An id that
-  is not 1 to 128 visible ASCII characters is a `400`, and requests with no session are taken. A
-  call also stops at its deadline, or when its client closes the connection.
+  any with a call still open, so that call can be cancelled; none across a restart. A call is
+  taken in a session only while the server keeps it: one whose session is forgotten as it
+  arrives is a `404` too, and is not run, so every call taken in a session can be cancelled. An
+  id that is not 1 to 128 visible ASCII characters is a `400`, and requests with no session are
+  taken. A call also stops at its deadline, or when its client closes the connection.
 - **From a web page.** A request with an `Origin` header is answered only when the origin is the
   server's own, as `Host` names it, and, on a loopback bind, only by a loopback name
   (`localhost`, `127.0.0.1`, `[::1]`). Otherwise it is a `403`. This is the transport's guard
