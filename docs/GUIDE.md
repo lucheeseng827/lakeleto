@@ -1396,7 +1396,8 @@ lakeleto serve \
   object-store URIs). A relative path is taken from it, wherever the server was
   started. Canonicalized at startup.
 - `--token <tok>` — require `Authorization: Bearer <tok>` on every `/v1/*` call
-  (or `?token=` on a loopback bind). `/healthz` and the SPA stay open so the page
+  (or `?token=` on a loopback bind, for a link made by hand; the page never uses it).
+  `/healthz` and the SPA stay open so the page
   loads.
 
 Open the page and it asks for the token: the **Connect to a server** dialog opens when the server
@@ -1405,11 +1406,12 @@ asks the server's `/v1/engines` and nothing else, and shows what it says of itse
 engine, formats, whether it runs SQL, how many rows it answers with); **Connect** then opens its
 workspaces. The token goes only to the server it was typed for, in the `Authorization` header, and
 is kept out of the page's address; this tab keeps it, so a reload stays signed in. A link of the
-form `http://host:8080/#token=<tok>` signs in the same way, for sharing. One exception: **Download
-view** follows a plain link, so that a large export streams, and the link carries the token in its
-own address. The server takes a token there only on a loopback bind, so on any other address
-Download view is refused (`401`), and the browser shows the refusal at an address holding the
-token. There, fetch `/v1/export` with the header instead:
+form `http://host:8080/#token=<tok>` signs in the same way, for sharing, and is the form
+`lakeleto serve` prints and `lakeleto open` launches: a browser never sends a fragment, and the
+page takes it out of its address. **Download view** sends the token in the header too: with a
+token it fetches the export and hands it over once whole, so a very large export is held in the
+tab's memory first; with no token it follows a plain link, which streams. For an export larger
+than a tab should hold, fetch `/v1/export` with the header:
 `curl -H "Authorization: Bearer <tok>" "http://host:8080/v1/export?path=…&fmt=csv"`.
 
 The dialog also connects to another server, or to this one below a path, but a Lakeleto server

@@ -582,6 +582,9 @@ struct Incoming {
     left: usize,
     /// Rows the caller may still be given; `None` for all the server sends.
     rows_left: Option<usize>,
+    /// Rows handed over so far, counted so a caller adding them up never wraps round: a batch
+    /// that would take the count past `usize::MAX` ends the answer in an error.
+    rows: usize,
     /// The answer ended, at its marker or in an error: nothing more is read.
     done: bool,
 }
@@ -827,6 +830,12 @@ impl Iterator for Incoming {
                         }
                         None => batch,
                     };
+                    let Some(rows) = self.rows.checked_add(batch.num_rows()) else {
+                        self.done = true;
+                        self.body = None;
+                        return Some(Err(self.malformed(crate::render::UNCOUNTABLE)));
+                    };
+                    self.rows = rows;
                     if self.rows_left == Some(0) {
                         self.body = None;
                     }
@@ -979,6 +988,7 @@ impl Engine for RemoteEngine {
             ctx: ctx.clone(),
             left: self.max_response_bytes,
             rows_left: cap,
+            rows: 0,
             done: false,
         };
         let schema = incoming.schema()?;

@@ -9,7 +9,7 @@
 //
 // connectLakeleto({base, token}) probes GET /v1/engines and returns whichever is live.
 // Point the UI at a real server by opening it with ?api=http://127.0.0.1:8080&token=<TOKEN>.
-import { roundBins } from "./chartmath";
+import { roundBins } from "./chartmath.ts";
 
 // Thrown by LakeletoHttpClient when the server actually answered (with a non-2xx
 // status) — as opposed to a network-level failure (no `status`), which is the
@@ -267,10 +267,14 @@ export interface Backend {
   rows(o: { path: string; offset?: number; limit?: number; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): Promise<RowsResp>;
   stats(o: { path: string; filters?: Filters; flatten?: boolean; jsonPath?: string | null }): Promise<Profile>;
   query(o: { sql: string; file?: string | null; tables?: QueryTable[]; limit?: number }): Promise<QueryResp>;
+  /** The export's address, which carries no token: navigated to only when the server needs none
+   *  (`exportVia` in endpoint.ts). `null` where there is no server to ask. */
   exportUrl(o: { path: string; fmt?: string; sort?: Sort | null; filters?: Filters; cols?: string[] | null; flatten?: boolean; jsonPath?: string | null }): string | null;
-  /** Download an export with the bearer token in a header, never in the URL. Lakeleto Cloud
-   *  honours no query-string token, so this is how the app exports from a plane. */
+  /** Download an export with the bearer token in a header, never in the URL: how the app exports
+   *  from a server that needs a token, and from a plane, which honours none in an address. */
   download?(o: Parameters<Backend["exportUrl"]>[0]): Promise<void>;
+  /** The bearer token this backend sends, if any. */
+  readonly token?: string;
   // workspace data plane
   wsList(): Promise<WsMeta[]>;
   wsCreate(name: string): Promise<Workspace>;
@@ -319,7 +323,7 @@ export const isDatabaseUri = (p: string): boolean =>
 export const displayPath = (p: string): string =>
   (p || "").replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
 
-export { isJsonSource, readsAsJson } from "./formats";
+export { isJsonSource, readsAsJson } from "./formats.ts";
 
 /** A records path as the server reads one: a JSON Pointer as it is, a member name as its pointer
  *  (`groups` → `/groups`, `~` and `/` escaped per RFC 6901), and `""` — the whole document — as it
@@ -487,9 +491,7 @@ export class LakeletoHttpClient implements Backend {
     return p;
   }
   exportUrl(o: Parameters<Backend["exportUrl"]>[0]) {
-    const p = this.exportParams(o);
-    if (this.token) p.set("token", this.token);
-    return this.base + "/v1/export?" + p;
+    return this.base + "/v1/export?" + this.exportParams(o);
   }
   async download(o: Parameters<Backend["exportUrl"]>[0]) {
     const r = await fetch(this.base + "/v1/export?" + this.exportParams(o), { headers: this.headers() });

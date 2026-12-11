@@ -435,11 +435,11 @@ Errors return `{ "error": ... }` with a mapped status (`400` bad request/format,
 found, `501` when a needed feature — e.g. `sql` — wasn't compiled in).
 
 **Bearer auth (before you expose it).** `--token <TOKEN>` (or `LAKELETO_TOKEN`) gates every
-`/v1/*` route behind `Authorization: Bearer <TOKEN>` (or a `?token=` query param, for browser
-downloads/deep-links); `/healthz` and the SPA stay open so the page can load. The token is
-constant-time compared. `lakeleto open`/`lakeleto serve` print/launch the URL with the token attached,
-and the SPA sends it on every request. Binding to a non-loopback address without a token
-prints a warning.
+`/v1/*` route behind `Authorization: Bearer <TOKEN>` (or a `?token=` query param on a loopback
+bind, for a link made by hand); `/healthz` and the SPA stay open so the page can load. The token is
+constant-time compared. `lakeleto open`/`lakeleto serve` print/launch the URL with the token in its
+`#fragment`, which a browser never sends, and the SPA sends it in the header on every request,
+downloads included. Binding to a non-loopback address without a token prints a warning.
 
 > **Prefer the header.** The `?token=` query param is a convenience for the loopback browser
 > flow — but a token in a URL can leak through browser history, shell history, and proxy/access

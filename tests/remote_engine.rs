@@ -1548,6 +1548,90 @@ async fn a_window_whose_counts_are_wrong_or_unreadable_is_an_error() {
     }
 }
 
+/// Zero-column batches, whose row counts no buffer bounds, that add up past `usize::MAX` to
+/// `3` more than it: four of a quarter of the range each, the last three rows longer.
+fn rows_that_wrap() -> Vec<RecordBatch> {
+    let empty = Arc::new(Schema::empty());
+    let quarter = 1usize << (usize::BITS - 2);
+    [quarter, quarter, quarter, quarter + 3]
+        .into_iter()
+        .map(|rows| {
+            let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows));
+            RecordBatch::try_new_with_options(empty.clone(), vec![], &options).unwrap()
+        })
+        .collect()
+}
+
+/// A window whose batches' row counts add up past the largest count is refused, not counted
+/// round to a small number its header can then match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_whose_rows_add_up_past_any_count_is_refused() {
+    let body: Vec<u8> = stream_parts(&rows_that_wrap()).concat();
+    let app = axum::Router::new().route(
+        "/v1/rows",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/vnd.apache.arrow.stream",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-offset"),
+                            "0",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-num-rows"),
+                            "3",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-matched-rows"),
+                            "3",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-total-known"),
+                            "true",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-scanned-rows"),
+                            "3",
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-lakeleto-bounded"),
+                            "false",
+                        ),
+                    ],
+                    body,
+                )
+            }
+        }),
+    );
+    let addr = serve_app(app).await;
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let source = Source::unresolved("sales.parquet", None).unwrap();
+        let err = remote
+            .scan(
+                &RequestContext::detached(),
+                &source,
+                &ScanSpec {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("rows past any count");
+        assert!(
+            err.to_string().contains("more rows than can be counted"),
+            "{err}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// A server reading through another serves the grid's windows, the far server's own, and
 /// refuses an export, which reads a whole table through one window larger than a server serves,
 /// rather than export the first ten thousand rows as the whole table.
@@ -2304,4 +2388,45 @@ async fn a_server_reading_through_another_streams_what_the_far_one_streams() {
     .await
     .unwrap();
     drop_blocking(remote).await;
+}
+
+/// A streamed answer whose batches add up past the largest count ends in an error at the batch
+/// that would pass it, so a caller adding up what it was given never wraps round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_answer_whose_rows_add_up_past_any_count_ends_in_an_error() {
+    let (addr, tx, _) = streaming_peer().await;
+    for part in stream_parts(&rows_that_wrap()) {
+        tx.send(Ok(part)).await.unwrap();
+    }
+    drop(tx);
+    tokio::task::spawn_blocking(move || {
+        let remote = RemoteEngine::new(format!("http://{addr}"), None);
+        let mut given = 0usize;
+        let mut ended = None;
+        for batch in streamed(&remote, &bounded(), None).unwrap() {
+            match batch {
+                Ok(batch) => {
+                    given = given
+                        .checked_add(batch.num_rows())
+                        .expect("the rows handed over add up past any count");
+                }
+                Err(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = ended.expect("the answer ends in an error");
+        assert!(
+            err.to_string().contains("more rows than can be counted"),
+            "{err}"
+        );
+        assert_eq!(
+            given,
+            3 << (usize::BITS - 2),
+            "the first three were handed over"
+        );
+    })
+    .await
+    .unwrap();
 }

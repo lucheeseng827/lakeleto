@@ -187,6 +187,11 @@ pub fn url(port: u16) -> String {
 /// server is on loopback with no token, exactly like `lakeleto open`.
 pub fn serve_at(port: u16, root: Option<PathBuf>) -> crate::Result<()> {
     let addr = format!("127.0.0.1:{port}");
+    // As `serve`'s default: its queries share what one would have, each with a pool of its own.
+    #[cfg(feature = "sql")]
+    crate::engine::sql::set_sql_memory(crate::engine::sql::SqlMemory::shared_by(
+        crate::api::QUERIES_AT_ONCE,
+    ));
     crate::api::serve(
         &addr,
         crate::EngineRegistry::local(),

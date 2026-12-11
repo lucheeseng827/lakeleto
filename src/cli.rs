@@ -123,7 +123,8 @@ pub struct Cli {
     /// aggregate spills to disk (`--spill-dir`) and goes on; a join, which cannot, stops the query
     /// with an error naming this. A size as for `--max-decompressed`, or `unlimited` for no limit
     /// (nothing then spills). Defaults to half the machine's memory, or of its container's limit
-    /// in one. Env: LAKELETO_SQL_MEMORY. In builds with the `sql` feature.
+    /// in one; for `serve` and `open`, which run up to 4 queries at once, a quarter of that each.
+    /// Env: LAKELETO_SQL_MEMORY. In builds with the `sql` feature.
     #[arg(
         long,
         global = true,
@@ -178,7 +179,14 @@ impl Cli {
     /// here if the directory is not one, rather than at a query's first spill.
     #[cfg(feature = "sql")]
     pub fn sql_memory(&self) -> Result<crate::engine::sql::SqlMemory> {
-        let mut memory = crate::engine::sql::SqlMemory::default();
+        // A server runs several queries at once, each with a pool of its own: by default they
+        // share what one command's query would have.
+        let queries = match &self.cmd {
+            #[cfg(feature = "serve")]
+            Cmd::Serve { .. } | Cmd::Open { .. } => crate::api::QUERIES_AT_ONCE,
+            _ => 1,
+        };
+        let mut memory = crate::engine::sql::SqlMemory::shared_by(queries);
         match self.sql_memory {
             None => {}
             Some(MemoryLimit::Unlimited) => memory.limit = None,
@@ -3454,6 +3462,29 @@ mod tests {
         ])
         .unwrap();
         assert!(cli.sql_memory().is_err());
+    }
+
+    /// A server runs up to [`crate::api::QUERIES_AT_ONCE`] queries at once, each with a pool of
+    /// its own, so by default they share what one command's query has; `--sql-memory` is each
+    /// query's, as it says.
+    #[cfg(all(feature = "sql", feature = "serve"))]
+    #[test]
+    fn a_servers_queries_share_the_default_sql_memory() {
+        use crate::engine::sql::{default_limit, machine_memory};
+        if std::env::var_os("LAKELETO_SQL_MEMORY").is_none() {
+            let shared = Some(default_limit(machine_memory(), crate::api::QUERIES_AT_ONCE));
+            for args in [&["lakeleto", "serve"][..], &["lakeleto", "open", "x.csv"]] {
+                let cli = Cli::try_parse_from(args).unwrap();
+                assert_eq!(cli.sql_memory().unwrap().limit, shared, "{args:?}");
+            }
+            let one = Cli::try_parse_from(["lakeleto", "engines"]).unwrap();
+            assert_eq!(
+                one.sql_memory().unwrap().limit,
+                Some(default_limit(machine_memory(), 1))
+            );
+        }
+        let cli = Cli::try_parse_from(["lakeleto", "--sql-memory", "64M", "serve"]).unwrap();
+        assert_eq!(cli.sql_memory().unwrap().limit, Some(64 << 20));
     }
 
     /// `--max-decompressed` takes bytes, or a size in powers of 1024 however its unit is written.

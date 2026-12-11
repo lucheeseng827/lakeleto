@@ -174,15 +174,15 @@ impl Drop for Open {
 impl Flight {
     /// The service over `tables`, read with `engines`, within `limits`; with `token`, every call
     /// must carry it. A table's name must be an SQL identifier, and is kept as the engine
-    /// registers it, lowercase; two that come out the same are refused. An empty token is refused
-    /// too: a server that was meant to need one does not start open.
+    /// registers it, lowercase; two that come out the same are refused. An empty or blank token is
+    /// refused too: a server that was meant to need one does not start open.
     pub fn new(
         engines: EngineRegistry,
         tables: Vec<NamedSource>,
         limits: Limits,
         token: Option<String>,
     ) -> crate::error::Result<Flight> {
-        if token.as_deref() == Some("") {
+        if token.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Err(EngineError::Other(
                 "the token is empty (--token or LAKELETO_TOKEN): give it a value, or leave both \
                  out to serve without one"

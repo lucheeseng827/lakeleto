@@ -50,10 +50,11 @@ lakeleto open data/events.parquet    # start server + launch a browser tab deep-
   (constant-time compared); `/healthz` and the SPA stay open so the page can load. This is
   a single shared secret, **not** per-user identity or RBAC — treat it as a boundary
   control, not a full authz plane, and always pair a network-exposed bind with a token.
-- **`?token=` leaks — prefer the header.** The `?token=` query form (for browser
-  downloads / deep-links) is honoured **only on a loopback bind**; over the network the
-  `Authorization` header is required, because a token in a URL leaks through browser
-  history, shell history, and proxy/access logs.
+- **`?token=` leaks — prefer the header.** The `?token=` query form (for a link made by
+  hand; the web app sends the header, and is opened with the token in its `#fragment`) is
+  honoured **only on a loopback bind**; over the network the `Authorization` header is
+  required, because a token in a URL leaks through browser history, shell history, and
+  proxy/access logs.
 - **Filesystem confinement.** By default `serve` will read any path the process can
   (the "point at any file" behaviour). `--root <dir>` confines all `/v1/*` file access to
   one directory: paths outside it — and *all* object-store URIs and `catalog://` references —

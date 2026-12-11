@@ -13,6 +13,17 @@ export type Endpoint =
   | { ok: true; base: string; origin: string; sameOrigin: boolean; warning?: string }
   | { ok: false; error: string };
 
+/** How the grid's export reaches the browser. `"link"` is navigated to, and streams to disk as
+ *  the server writes it; `"fetch"` is fetched with the token in the Authorization header and
+ *  handed over as a file once whole; `"here"` is written by the page from the rows it has (the
+ *  sample data). A token never goes in a link's address, where the browser's history and any
+ *  proxy's log keep it, so an export from a server that needs one is fetched, and from a plane,
+ *  which takes no token in an address, always. */
+export function exportVia(o: { live: boolean; plane: boolean; token: boolean }): "link" | "fetch" | "here" {
+  if (!o.live) return "here";
+  return o.plane || o.token ? "fetch" : "link";
+}
+
 /** A host that is this machine: `localhost` (and below it), `127.0.0.0/8`, `[::1]`. */
 export function isLoopback(hostname: string): boolean {
   const h = hostname.toLowerCase();

@@ -439,6 +439,66 @@ async fn auth_gates_v1_when_token_set() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A blank token is no token anyone was meant to have: `serve` and `open` refuse to start with
+/// one, as `flight` does, wherever it came from, rather than serving to anyone who sends
+/// `Authorization: Bearer ` with nothing after it.
+#[test]
+fn a_blank_token_is_refused_before_the_server_starts() {
+    let run = |args: &[&str], env: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lakeleto"));
+        cmd.args(args).env_remove("LAKELETO_TOKEN");
+        if let Some(value) = env {
+            cmd.env("LAKELETO_TOKEN", value);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "{args:?} started");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // The address is one no server could take, so the only way to reach it is to start.
+    let serve = ["serve", "--addr", "not-an-address"];
+    for blank in ["", "   "] {
+        let err = run(&[&serve[..], &["--token", blank]].concat(), None);
+        assert!(
+            err.contains("the token is empty"),
+            "--token {blank:?}: {err}"
+        );
+        let err = run(&serve, Some(blank));
+        assert!(err.contains("the token is empty"), "env {blank:?}: {err}");
+    }
+    let err = run(
+        &["open", CSV, "--addr", "not-an-address", "--token", " "],
+        None,
+    );
+    assert!(err.contains("the token is empty"), "open: {err}");
+}
+
+/// A router given an empty token is one nobody can use, not one anybody can.
+#[tokio::test]
+async fn an_empty_token_matches_no_request() {
+    let uri = format!("/v1/schema?path={CSV}");
+    for credential in [Some("Bearer "), Some("Bearer"), None] {
+        let mut req = Request::builder().uri(&uri);
+        if let Some(value) = credential {
+            req = req.header("authorization", value);
+        }
+        let r = app_auth("")
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{credential:?}");
+    }
+    let r = app_auth("")
+        .oneshot(
+            Request::builder()
+                .uri(format!("{uri}&token="))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn query_token_rejected_on_non_loopback_bind() {
     let uri = format!("/v1/schema?path={CSV}");

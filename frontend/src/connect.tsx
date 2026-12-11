@@ -109,8 +109,7 @@ export function ConnectDialog({ current, seed, onConnected, onClose }: {
           <TextInput value={token} onChange={typeToken} disabled={!endpoint.ok} placeholder="none"
             inputProps={{ id: "lk-connect-token", type: "password", autoComplete: "off" }} />
           <div style={hint}>
-            Sent only to this server, in the Authorization header (and, for a file download from a
-            Lakeleto server that is not a plane, in the download's address). Change the server and it is cleared.
+            Sent only to this server, in the Authorization header, never in an address. Change the server and it is cleared.
             {endpoint.ok && endpoint.sameOrigin
               ? " Kept in this tab, so a reload stays connected."
               : " Not kept: another server's token lives for this page only."}

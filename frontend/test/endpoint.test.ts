@@ -1,8 +1,8 @@
 // The connect dialog's rules (src/endpoint.ts), under Node's own test runner: `npm test`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Engines } from "../src/api.ts";
-import { engineRows, isLoopback, looksLikeLakeleto, parseEndpoint, probeFailure, tokenStays } from "../src/endpoint.ts";
+import { LakeletoHttpClient, type Engines } from "../src/api.ts";
+import { engineRows, exportVia, isLoopback, looksLikeLakeleto, parseEndpoint, probeFailure, tokenStays } from "../src/endpoint.ts";
 
 const HTTP_PAGE = { origin: "http://127.0.0.1:8080", protocol: "http:" };
 const HTTPS_PAGE = { origin: "https://lake.example.com", protocol: "https:" };
@@ -156,4 +156,53 @@ test("a failed check says why in words", () => {
   assert.match(probeFailure(new TypeError("Failed to fetch"), own), /this page's server/);
   assert.match(probeFailure(new SyntaxError("Unexpected token <"), own), /not as a Lakeleto server/);
   assert.match(probeFailure(Object.assign(new Error("t"), { name: "TimeoutError" }), own), /in time/);
+});
+
+test("an export is fetched with its token in a header, never sent in a link's address", () => {
+  // No token to carry: the plain link, which streams.
+  assert.equal(exportVia({ live: true, plane: false, token: false }), "link");
+  // A token goes only in a header, on any server, so the export is fetched.
+  assert.equal(exportVia({ live: true, plane: false, token: true }), "fetch");
+  // A plane takes no token in an address, with or without one here.
+  assert.equal(exportVia({ live: true, plane: true, token: true }), "fetch");
+  assert.equal(exportVia({ live: true, plane: true, token: false }), "fetch");
+  // The sample data is written by the page.
+  assert.equal(exportVia({ live: false, plane: false, token: true }), "here");
+});
+
+test("the client's export address holds no token, and its download sends it in a header", async () => {
+  const token = "t0k-distinctive-9f3";
+  const client = new LakeletoHttpClient({ base: "http://127.0.0.1:8080/", token });
+  const url = client.exportUrl({ path: "t.csv", fmt: "csv" })!;
+  assert.ok(url.startsWith("http://127.0.0.1:8080/v1/export?"), url);
+  assert.ok(!url.includes(token), url);
+
+  // The browser's fetch, object URLs and link, stood in for, so no server or page is needed.
+  const g = globalThis as Record<string, unknown>;
+  const saved = { fetch: g.fetch, document: g.document, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  const asked: { url: string; headers: Record<string, string> }[] = [];
+  const clicked: { href: string; download: string }[] = [];
+  g.fetch = async (u: string, init: { headers: Record<string, string> }) => {
+    asked.push({ url: u, headers: init.headers });
+    return new Response("a\n1\n", { headers: { "content-disposition": 'attachment; filename="t.csv"' } });
+  };
+  g.document = {
+    createElement: () => {
+      const a = { href: "", download: "", click() { clicked.push({ href: a.href, download: a.download }); }, remove() {} };
+      return a;
+    },
+    body: { appendChild() {} },
+  };
+  URL.createObjectURL = () => "blob:export";
+  URL.revokeObjectURL = () => {};
+  try {
+    await client.download!({ path: "t.csv", fmt: "csv" });
+  } finally {
+    g.fetch = saved.fetch; g.document = saved.document;
+    URL.createObjectURL = saved.create; URL.revokeObjectURL = saved.revoke;
+  }
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].url, url);
+  assert.equal(asked[0].headers.Authorization, `Bearer ${token}`);
+  assert.deepEqual(clicked, [{ href: "blob:export", download: "t.csv" }]);
 });

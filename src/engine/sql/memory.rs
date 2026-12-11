@@ -29,6 +29,21 @@ use crate::error::{EngineError, Result};
 /// The limit when the machine's memory cannot be read: what a laptop can give one query.
 pub const FALLBACK_LIMIT: usize = 4 * 1024 * 1024 * 1024;
 
+/// The least one query is given by default, however small the machine and however many queries
+/// share it: below about this a query cannot hold the batch it spills from, and fails rather than
+/// spilling.
+pub const LEAST_LIMIT: usize = 16 * 1024 * 1024;
+
+/// What one query may hold by default when `queries` may run at once: half of `machine` (the
+/// machine's memory, or its cgroup's limit; [`FALLBACK_LIMIT`] where it cannot be read) split
+/// between them, and at least [`LEAST_LIMIT`]. Half, not all: the other half is for what the pool
+/// does not count (see the module) and for the process itself. Split, because each query has a
+/// pool of its own: a server that ran four queries with half the machine each could hold twice it.
+pub fn default_limit(machine: Option<usize>, queries: usize) -> usize {
+    let half = machine.map_or(FALLBACK_LIMIT, |bytes| bytes / 2);
+    (half / queries.max(1)).max(LEAST_LIMIT)
+}
+
 /// The least of the limit each partition of a query is given: a few decoded batches.
 const PARTITION_SHARE: usize = 16 * 1024 * 1024;
 
@@ -49,14 +64,9 @@ pub struct SqlMemory {
 }
 
 impl Default for SqlMemory {
-    /// Half the machine's memory (its cgroup limit in a container), or [`FALLBACK_LIMIT`] where it
-    /// cannot be read; spills in the system's temporary directory.
+    /// What one query at a time may hold: [`SqlMemory::shared_by`] one.
     fn default() -> Self {
-        SqlMemory {
-            limit: Some(machine_memory().map_or(FALLBACK_LIMIT, |bytes| bytes / 2)),
-            spill_dir: None,
-            spill_limit: None,
-        }
+        SqlMemory::shared_by(1)
     }
 }
 
@@ -79,6 +89,17 @@ pub fn sql_memory() -> SqlMemory {
 }
 
 impl SqlMemory {
+    /// The default for a process that runs `queries` at once: [`default_limit`] of this machine's
+    /// memory (its cgroup limit in a container) each, spilling in the system's temporary
+    /// directory.
+    pub fn shared_by(queries: usize) -> SqlMemory {
+        SqlMemory {
+            limit: Some(default_limit(machine_memory(), queries)),
+            spill_dir: None,
+            spill_limit: None,
+        }
+    }
+
     /// `config`, run on no more partitions than the limit gives a working share each, and its
     /// sort's merge reservation no more than its share of the limit.
     ///
@@ -326,6 +347,20 @@ fn meminfo_total(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Half the machine, split between the queries that may run at once, and never less than a
+    /// query needs to spill.
+    #[test]
+    fn the_default_is_half_the_machine_split_between_its_queries() {
+        const GIB: usize = 1 << 30;
+        assert_eq!(default_limit(Some(16 * GIB), 1), 8 * GIB);
+        assert_eq!(default_limit(Some(16 * GIB), 4), 2 * GIB);
+        assert_eq!(default_limit(None, 1), FALLBACK_LIMIT);
+        assert_eq!(default_limit(None, 4), FALLBACK_LIMIT / 4);
+        assert_eq!(default_limit(Some(64 << 20), 4), LEAST_LIMIT);
+        assert_eq!(default_limit(Some(16 * GIB), 0), 8 * GIB, "none is one");
+        assert_eq!(SqlMemory::default(), SqlMemory::shared_by(1));
+    }
 
     #[test]
     fn meminfo_total_reads_kib() {

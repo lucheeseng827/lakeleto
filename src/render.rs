@@ -735,6 +735,11 @@ pub fn from_arrow_ipc(bytes: &[u8]) -> Result<RowBatch> {
         for b in reader {
             batches.push(b.map_err(EngineError::arrow)?);
         }
+        if rows_in(&batches).is_none() {
+            return Err(EngineError::Arrow(format!(
+                "malformed Arrow IPC stream: {UNCOUNTABLE}"
+            )));
+        }
         Ok(RowBatch { schema, batches })
     }));
 
@@ -748,6 +753,19 @@ pub fn from_arrow_ipc(bytes: &[u8]) -> Result<RowBatch> {
         )),
     }
 }
+
+/// The rows in `batches` all together, or `None` when they add up past `usize::MAX`. A batch's
+/// count is read from its IPC message, and a batch with no columns (or only null or run-end
+/// encoded ones) has no buffer that bounds it: a peer can send counts that, added up unchecked,
+/// come round to any small number at all, one a window's `x-lakeleto-num-rows` then matches.
+pub(crate) fn rows_in(batches: &[arrow_array::RecordBatch]) -> Option<usize> {
+    batches
+        .iter()
+        .try_fold(0usize, |all, b| all.checked_add(b.num_rows()))
+}
+
+/// What a stream whose rows add up past [`rows_in`]'s count is refused with.
+pub(crate) const UNCOUNTABLE: &str = "its batches hold more rows than can be counted";
 
 /// Row batch → a `Vec` of JSON row objects (`{column: value}`), for the HTTP API.
 pub fn row_values(rb: &RowBatch) -> Result<Vec<serde_json::Value>> {

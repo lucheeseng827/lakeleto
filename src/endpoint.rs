@@ -2,6 +2,7 @@
 //! One rule for where a key and the data may go, one client that holds to it, so a second sender
 //! is not a second, weaker copy of either.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// An endpoint to send to: `https` anywhere, plain `http` only to this machine (a loopback address
@@ -64,14 +65,22 @@ impl Endpoint {
     }
 }
 
+/// Where `localhost` is: this machine's loopback addresses, whatever a hosts file or resolver
+/// says. Plain http is allowed to it because it is this machine.
+const LOCALHOST: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+];
+
 /// The client requests to `to` are made with. No redirect is followed: it could take the key and
 /// the data where the URL rule would not. A proxy the environment names applies to the network,
-/// never to this machine.
+/// never to this machine, and `localhost` is only ever this machine ([`LOCALHOST`]).
 pub(crate) fn client(to: &Endpoint) -> std::result::Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs("localhost", &LOCALHOST)
         .user_agent(concat!("lakeleto/", env!("CARGO_PKG_VERSION")));
     if to.loopback {
         builder = builder.no_proxy();

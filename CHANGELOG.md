@@ -26,6 +26,31 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     client's `Host` through, gets a `403` until that name is given with `--allowed-host`. By an
     IP address or `localhost`, nothing changes. `lakeleto open` and the desktop launcher serve
     on `127.0.0.1` and are unaffected.
+- **A blank token no longer serves to anyone.** `lakeleto serve --token ""` (or an empty or
+  all-space `LAKELETO_TOKEN`) started a server that took `Authorization: Bearer ` with nothing
+  after it, or `?token=` on a loopback bind, as the token: anyone who sent it was let in.
+  `serve` and `open` now refuse a blank token before they start, with the message `flight`
+  gives, and `flight` refuses an all-space one as well as an empty one. A router built with an
+  empty token matches no request.
+- **`?token=` is taken only on a socket bound to loopback.** Whether a server took the URL
+  form of its token, and whether it warned of an open API, was read from how `--addr` began
+  (`127.`, `localhost`, `::1`), so a name that began `localhost` and resolved to another address
+  took a token in a URL over the network. The address the socket bound now decides, as it does
+  for `flight`; a name that resolves to loopback (an `/etc/hosts` alias) counts as loopback.
+- **A peer's row counts are added up checked.** An Arrow batch's row count is read from its
+  message, and a batch with no columns has no buffer that bounds it, so a server could send
+  batches whose counts, added up, came round past the largest number to a small one: a `/v1/rows`
+  window of four such batches matched an `x-lakeleto-num-rows: 3` header in a release build (a
+  debug build panicked). An Arrow answer whose rows add up past any count is now refused as
+  malformed, and a streamed query ends in an error at the batch that would pass it.
+- **A catalog on this machine is reached directly, and `localhost` is always this machine.**
+  An Iceberg REST catalog allowed plain `http` to `localhost`, `127.0.0.1` or `::1`, but its
+  client went through any proxy the environment named (`HTTP_PROXY`, `ALL_PROXY`), which was then
+  handed the catalog's token in the clear. A catalog, or an `oauth2-server-uri`, on this machine
+  is now reached directly, and then so is the rest of what that catalog's client sends. And the
+  catalog, OpenLineage (events and `--lineage-from`), Pulse and OTLP clients now resolve
+  `localhost` to `127.0.0.1` and `::1` themselves, so a hosts file or resolver that named another
+  machine cannot take plain http there.
 - **A contract is read within bounds.** Covenant 0.2 parses a contract with serde_yaml 0.9,
   which expands aliases (`*name`) without bounding what they replay: a 15 KB contract of one
   anchor aliased 3,000 times made `lakeleto check --contract` (and `create-table --version
@@ -89,7 +114,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - one JSON-RPC message per request, answered as `application/json`, with no stream;
   - `notifications/cancelled` stops a call: `initialize` names a session (`Mcp-Session-Id`, 128
     random bits), and a cancellation sent in it stops that session's call, answered `cancelled` at
-    once, as request ids repeat across clients. The session keeps nothing else;
+    once, as request ids repeat across clients. Only a session the server named is taken (the
+    last 1,024, a day each since last used, and any with a call still open); any other is a
+    `404`, so the client begins again;
   - revisions `2025-03-26` to `2025-11-25`;
   - a request from a web page is answered only from the server's own origin and, on a loopback
     bind, only by a loopback name, against a page that rebinds its name to `127.0.0.1`.
@@ -198,7 +225,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   joins hold at most `--sql-memory` (`LAKELETO_SQL_MEMORY`), by default half the machine's memory,
   or of the process's cgroup limit where that is smaller: a container's, or a cgroup below the
   root such as a systemd service's `MemoryMax=`, the tightest from the process's own cgroup up
-  (found where its mount shows it, a container given a mount of its own cgroup included). Past it
+  (found where its mount shows it, a container given a mount of its own cgroup included).
+  `serve`, `open` and the desktop app run up to four queries at once, each with a pool of its
+  own, so by default each has a quarter of that (at least 16 MiB), and the four running hold the
+  half one command's query would. A streamed answer keeps its query's pool until it is
+  delivered, after it gives back its place, and up to 16 are delivered at once, so a server that
+  streams can hold that many pools more. A `--sql-memory` given is each query's. Past it
   a sort or an aggregate writes to `--spill-dir` (`LAKELETO_SPILL_DIR`, by default the
   system's temporary directory) and finishes with every row; a join, which cannot spill, stops
   with a `too large` error (HTTP 413) naming the flag. `--sql-memory unlimited` keeps the old
@@ -275,10 +307,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing of the server before it stays on the page.
   - The token is a password field, sent only to the server it was typed for, in the
     `Authorization` header, and never put in the page's address. Change the server and it is
-    cleared. The one exception predates the dialog: an open-source server's **Download view**
-    follows a link carrying the token, which only a loopback bind accepts, so on any other
-    address it is refused (`401`). A token for this page's own server is kept for the tab, so a reload stays signed in;
+    cleared. A token for this page's own server is kept for the tab, so a reload stays signed in;
     `?api=` remembers another server's address, never its token.
+  - **Download view** sends the token in the header too. It followed a plain link carrying the
+    token as `?token=`, which the browser kept in its history, and which a server off loopback
+    refused (`401`) at an address showing the token. Now an export from a server that needs a
+    token is fetched with the header and handed over once whole; with no token it is still a
+    plain link, which streams. `lakeleto serve` prints, and `lakeleto open` launches, the page
+    with the token in its fragment (`#token=`), which a browser never sends.
   - An address holding a user, a query or a fragment is refused (a token goes in the token field),
     as are schemes other than http and https, and an http server off this machine from an https
     page; plain http off this machine is taken with a warning.

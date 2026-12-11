@@ -10,6 +10,7 @@
 //! store's own request.
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use url::Url;
 
-use super::config::{CatalogConfig, SigV4};
+use super::config::{is_loopback, CatalogConfig, SigV4};
 use crate::context::RequestContext;
 use crate::error::{CancelReason, EngineError, Result};
 
@@ -184,6 +185,13 @@ impl Names {
     }
 }
 
+/// Where `localhost` is: this machine's loopback addresses, whatever a hosts file or resolver
+/// says. Plain http is allowed to it because it is this machine.
+const LOCALHOST: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+];
+
 impl RestCatalog {
     /// A client for `config`, which has been validated. Nothing is sent until the first call.
     pub(crate) fn new(config: CatalogConfig) -> Result<RestCatalog> {
@@ -268,11 +276,26 @@ impl RestCatalog {
             value.set_sensitive(true);
             headers.insert(header, value);
         }
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .user_agent(concat!("lakeleto/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             // A login must not follow a redirect to wherever it points.
             .redirect(reqwest::redirect::Policy::none())
+            // `localhost` is allowed plain http because it is this machine: it is never what a
+            // hosts file or resolver says it is.
+            .resolve_to_addrs("localhost", &LOCALHOST);
+        // A catalog, or a login, on this machine is reached directly. A proxy the environment
+        // names is for the network, and plain http through it would hand it the token in the
+        // clear. When either is here, nothing this client sends goes through one: a far end that
+        // can only be reached through the proxy then fails to connect, and sends nothing.
+        let login_here = match &login {
+            Login::Client { server, .. } => is_loopback(server),
+            _ => false,
+        };
+        if is_loopback(&base) || login_here {
+            http = http.no_proxy();
+        }
+        let http = http
             .build()
             .map_err(|e| invalid(format!("cannot build an HTTP client: {e}")))?;
         Ok(RestCatalog {

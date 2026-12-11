@@ -154,8 +154,10 @@ const LINEAGES_AT_ONCE: usize = 4;
 /// answer in memory while it works — an export up to [`MAX_EXPORT_BYTES`] — so what bounds the
 /// memory a busy server takes, a dashboard refreshing a saved query among them, is how many run.
 /// One asked for past it waits [`QUERY_WAIT`] for a place, then is refused with 503. A streamed
-/// query holds its place only while it opens ([`STREAMS_AT_ONCE`]).
-const QUERIES_AT_ONCE: usize = 4;
+/// query holds its place only while it opens ([`STREAMS_AT_ONCE`]). Each is given its share of
+/// the SQL memory a server's queries may hold, unless `--sql-memory` says otherwise
+/// ([`crate::engine::sql::SqlMemory::shared_by`]).
+pub(crate) const QUERIES_AT_ONCE: usize = 4;
 
 /// How many streamed answers (`POST /v1/query` with `stream: true`) are delivered at once. A
 /// stream from an engine that reads as it writes ([`Engine::streams_incrementally`]) counts among
@@ -921,14 +923,17 @@ async fn protocol_header(mut response: Response) -> Response {
 }
 
 /// Require the configured bearer token on `/v1/*`. The token may arrive as
-/// `Authorization: Bearer <t>` or a `?token=<t>` query param (the latter lets the browser
-/// authenticate `/v1/export` downloads and initial deep-links). Constant-time compared.
+/// `Authorization: Bearer <t>` or, on a loopback bind, a `?token=<t>` query param, for a link
+/// made by hand: this server's own page sends the header, and is opened with the token in its
+/// fragment ([`append_token`]). Constant-time compared. An empty
+/// token matches no request: [`serve`] refuses one, and a router built with one is shut.
 async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
     if let Some(expected) = &st.token {
         if req.uri().path().starts_with("/v1/") {
-            let ok = token_from(&req, st.loopback)
-                .map(|t| ct_eq(t.as_bytes(), expected.as_bytes()))
-                .unwrap_or(false);
+            let ok = !expected.is_empty()
+                && token_from(&req, st.loopback)
+                    .map(|t| ct_eq(t.as_bytes(), expected.as_bytes()))
+                    .unwrap_or(false);
             if !ok {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -1042,11 +1047,19 @@ pub fn serve(
     traces: Option<Traces>,
     allowed_hosts: &[String],
 ) -> crate::error::Result<()> {
+    // A blank token is refused, as `flight` refuses one: a server that was meant to need a token
+    // does not start open to anyone who sends `Authorization: Bearer ` with nothing after it.
+    if token.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(EngineError::Other(
+            "the token is empty (--token or LAKELETO_TOKEN): give it a value, or leave both out \
+             to serve without one"
+                .to_string(),
+        ));
+    }
     limits_within_bounds(&streaming)?;
     let mut hosts = hosts::names(allowed_hosts).map_err(EngineError::Other)?;
     hosts.extend(hosts::bind_name(addr));
     let hosts_note = (token.is_none() && !hosts.is_empty()).then(|| hosts.join(", "));
-    let loopback = is_loopback(addr);
     let root_note = root.as_ref().map(|r| r.display().to_string());
     // A server writes only where it can also read: a table it could not then open would be a
     // write nobody can check, and `--root` is the operator's statement of what this server reaches.
@@ -1081,6 +1094,9 @@ pub fn serve(
         Some(tracer) => crate::otel::instrument(engines, tracer),
         None => engines,
     };
+    // Bound before the router is made, so whether a `?token=` is taken comes from the address the
+    // socket has, as `flight` decides it, and not from how `--addr` spells it.
+    let (listener, loopback) = listen(addr)?;
     let app = router_from(
         engines,
         default_scan,
@@ -1100,7 +1116,7 @@ pub fn serve(
         None => app,
     };
     // A non-loopback bind with no token is an open API on the network — warn loudly.
-    if token.is_none() && !is_loopback(addr) {
+    if token.is_none() && !loopback {
         eprintln!("lakeleto: WARNING binding {addr} (non-loopback) with no --token — the API is unauthenticated");
         if write_note.is_some() {
             eprintln!(
@@ -1161,8 +1177,7 @@ pub fn serve(
         .build()
         .map_err(|e| EngineError::Other(format!("build server runtime: {e}")))?;
     let served = rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
+        let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| EngineError::Other(format!("bind {addr}: {e}")))?;
         eprintln!("lakeleto: listening on http://{addr}  (Ctrl-C to stop)");
         if require_note {
@@ -1192,24 +1207,27 @@ pub fn serve(
 #[cfg(feature = "otel")]
 const TRACES_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Append `?token=`/`&token=` to a URL when a token is configured (so the browser authenticates).
+/// `base` with the token, when there is one, in its fragment (`#token=`), which the page reads and
+/// takes out of its address. A browser never sends a fragment, so the token reaches no server's
+/// or proxy's log, and the page sends it only in the `Authorization` header.
 fn append_token(base: &str, token: Option<&str>) -> String {
     match token {
-        Some(t) => format!(
-            "{base}{}token={}",
-            if base.contains('?') { "&" } else { "?" },
-            encode_query(t)
-        ),
+        Some(t) => format!("{base}#token={}", encode_query(t)),
         None => base.to_string(),
     }
 }
 
-/// Best-effort loopback check for the bind-without-token warning.
-fn is_loopback(addr: &str) -> bool {
-    addr.starts_with("127.")
-        || addr.starts_with("localhost")
-        || addr.starts_with("[::1]")
-        || addr.starts_with("::1")
+/// The socket [`serve`] listens on, bound now, and whether its address is loopback. That is read
+/// back from the socket, so a name is judged by the address it resolved to, not by how it is
+/// spelled (`localhost.example.com` is not loopback because it starts with `localhost`), and an
+/// IPv4 address mapped into IPv6 is judged as the IPv4 one.
+fn listen(addr: &str) -> crate::error::Result<(std::net::TcpListener, bool)> {
+    let failed = |e: std::io::Error| EngineError::Other(format!("bind {addr}: {e}"));
+    let listener = std::net::TcpListener::bind(addr).map_err(failed)?;
+    // Tokio takes the socket over; it must not block.
+    listener.set_nonblocking(true).map_err(failed)?;
+    let bound = listener.local_addr().map_err(failed)?;
+    Ok((listener, bound.ip().to_canonical().is_loopback()))
 }
 
 /// A request's path as this server reads it ([`crate::confine::locate`]: under `--root` a relative
@@ -3773,6 +3791,52 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page is opened with the token in its fragment, which no browser sends, encoded as a
+    /// query value is, and with no token, as it is.
+    #[test]
+    fn the_page_is_opened_with_its_token_in_the_fragment() {
+        assert_eq!(
+            append_token("http://127.0.0.1:8080/", Some("a b+c&d")),
+            "http://127.0.0.1:8080/#token=a%20b%2Bc%26d"
+        );
+        assert_eq!(
+            append_token("http://127.0.0.1:8080/?path=/d/x.csv", Some("t")),
+            "http://127.0.0.1:8080/?path=/d/x.csv#token=t"
+        );
+        assert_eq!(append_token("http://h/", None), "http://h/");
+    }
+
+    /// Whether `?token=` is taken is read from the address the socket bound, not from `--addr`'s
+    /// spelling: a name is what it resolves to, and an IPv4-mapped IPv6 address is its IPv4 one.
+    #[test]
+    fn loopback_is_the_bound_address_not_its_spelling() {
+        for (addr, loopback) in [
+            ("127.0.0.1:0", true),
+            ("127.0.0.2:0", true),
+            ("localhost:0", true),
+            ("0.0.0.0:0", false),
+        ] {
+            let (listener, judged) = listen(addr).unwrap();
+            assert_eq!(judged, loopback, "{addr}");
+            assert!(
+                listener.local_addr().unwrap().port() != 0,
+                "{addr} is bound"
+            );
+        }
+        // Where the machine has IPv6.
+        for (addr, loopback) in [
+            ("[::1]:0", true),
+            ("[::ffff:127.0.0.1]:0", true),
+            ("[::]:0", false),
+        ] {
+            if let Ok((_, judged)) = listen(addr) {
+                assert_eq!(judged, loopback, "{addr}");
+            }
+        }
+        let err = listen("not-an-address").unwrap_err().to_string();
+        assert!(err.starts_with("bind not-an-address:"), "{err}");
+    }
 
     /// At most [`DIFFS_AT_ONCE`] diffs run: one more is refused with 429 saying why, until one of
     /// them ends and gives its place back.

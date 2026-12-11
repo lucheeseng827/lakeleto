@@ -1020,15 +1020,17 @@ fn plaintext_off_loopback_needs_tls_or_plaintext_said_out_loud() {
 
 #[test]
 fn an_empty_token_is_refused_at_start_not_taken_for_none() {
-    let e = Flight::new(
-        EngineRegistry::local(),
-        Vec::new(),
-        limits(),
-        Some(String::new()),
-    )
-    .err()
-    .expect("refused");
-    assert!(e.to_string().contains("the token is empty"), "{e}");
+    for blank in ["", "  \t"] {
+        let e = Flight::new(
+            EngineRegistry::local(),
+            Vec::new(),
+            limits(),
+            Some(blank.to_string()),
+        )
+        .err()
+        .expect("refused");
+        assert!(e.to_string().contains("the token is empty"), "{e}");
+    }
 }
 
 /// A Delta table is listed with the schema its queries return, read from its log alone: a listing

@@ -9,6 +9,7 @@ import { Banner, Button, cellText, Chip, DataGrid, filterRows, InlineEdit, Selec
 import { DiffPane } from "./diff";
 import { LineagePane } from "./lineage";
 import { isSchemaMismatch } from "./drifts";
+import { exportVia } from "./endpoint";
 import { DistributionDetail, MiniDistribution } from "./viz";
 import { answerNote, ResultPane } from "./chart";
 import { useRowWindows } from "./windows";
@@ -136,13 +137,16 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   const nFilters = Object.values(filters).filter((v) => v && v.trim()).length;
 
   const doExport = () => {
-    // Lakeleto Cloud takes the token only in a header, so its export is fetched rather than
-    // navigated to; a local `lakeleto serve` keeps the plain link, which streams.
-    if (conn.mode === "live" && conn.caps.ee && backend.download) {
-      backend.download({ path: rpath, fmt: exportFmt, sort, filters, flatten, jsonPath }).catch((e) => setErr((e as Error).message));
+    const asked = { path: rpath, fmt: exportFmt, sort, filters, flatten, jsonPath };
+    // A token goes only in a header: a server that needs one, or a plane, is fetched from; one
+    // that needs none keeps the plain link, which streams (`exportVia`).
+    const via = exportVia({ live: conn.mode === "live", plane: !!conn.caps.ee, token: !!backend.token });
+    if (via === "fetch") {
+      if (backend.download) backend.download(asked).catch((e) => setErr((e as Error).message));
+      else setErr("this connection cannot download an export");
       return;
     }
-    if (conn.mode === "live") { const u = backend.exportUrl({ path: rpath, fmt: exportFmt, sort, filters, flatten, jsonPath }); if (u) window.location.href = u; return; }
+    if (via === "link") { const u = backend.exportUrl(asked); if (u) window.location.href = u; return; }
     backend.rows({ path: rpath, offset: 0, limit: 100000, sort, filters, flatten, jsonPath }).then((g) => {
       const names = g.columns.map((c) => c.name);
       let body: string, mime: string, ext: string;

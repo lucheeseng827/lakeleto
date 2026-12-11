@@ -9,14 +9,19 @@
 //! A session is only a name for cancelling calls. `initialize` is answered with an `Mcp-Session-Id`
 //! no client can guess, and a `notifications/cancelled` sent with it stops the call its
 //! `requestId` names among the calls sent with it: request ids repeat across clients, so one
-//! sent without a session has no call to find, and does nothing. The server keeps nothing else
-//! for a session, so it takes any `Mcp-Session-Id`, and requests with none. A cancelled call is
-//! answered at once with a `cancelled` refusal, since the transport answers every request, and
-//! its engine is told to stop. A call also stops at its deadline, or when its client hangs up.
+//! sent without a session has no call to find, and does nothing. Only an id this server named is
+//! taken: any other is answered `404`, as the transport answers a session the server does not
+//! know, so its client begins a new one, and no client can pick a name another might also pick.
+//! The server keeps the last [`SESSIONS_KEPT`] it named, for a day each since its last use, and
+//! any with a call still open, so that call can be cancelled.
+//! Requests with no session are taken, as before. A cancelled call is answered at once with a
+//! `cancelled` refusal, since the transport answers every request, and its engine is told to
+//! stop. A call also stops at its deadline, or when its client hangs up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -42,8 +47,14 @@ const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 /// on each request after it.
 const SESSION_HEADER: &str = "mcp-session-id";
 
-/// The longest `Mcp-Session-Id` taken. This server names a session in 32 characters.
+/// The longest `Mcp-Session-Id` read. This server names a session in 32 characters.
 const SESSION_MAX: usize = 128;
+
+/// The sessions a server keeps: past this many, naming a new one forgets the one longest unused.
+const SESSIONS_KEPT: usize = 1024;
+
+/// How long a session is kept unused.
+const SESSION_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The MCP tool calls a server runs: their places, and the calls a client may cancel.
 pub(super) struct Calls {
@@ -55,6 +66,8 @@ pub(super) struct Calls {
     open: Mutex<HashMap<(String, String), Open>>,
     /// The next call's number, so a call's entry is taken out by that call and no later one.
     next: AtomicU64,
+    /// The sessions this server named, each with when it was last used.
+    sessions: Mutex<HashMap<String, Instant>>,
 }
 
 /// A call a client may cancel.
@@ -72,6 +85,63 @@ impl Calls {
             places: Arc::new(Semaphore::new(places)),
             open: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A new session, named with 128 bits from the operating system's random source, in hex, and
+    /// kept. `None` if the source fails, and the session goes unnamed: its calls can't be
+    /// cancelled, as before.
+    fn begin(&self) -> Option<HeaderValue> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let named = HeaderValue::from_str(&id).ok()?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock, so a session's last use is the latest of its requests.
+        let now = Instant::now();
+        if sessions.len() >= SESSIONS_KEPT {
+            // A session with a call still open is kept, so that call can still be cancelled.
+            // There are at most [`CALLS_AT_ONCE`] of them, far fewer than are kept.
+            let busy = self.busy();
+            sessions
+                .retain(|id, used| busy.contains(id) || now.duration_since(*used) < SESSION_IDLE);
+            if sessions.len() >= SESSIONS_KEPT {
+                let unused = sessions
+                    .iter()
+                    .filter(|(id, _)| !busy.contains(*id))
+                    .min_by_key(|(_, used)| **used)
+                    .map(|(id, _)| id.clone());
+                if let Some(unused) = unused {
+                    sessions.remove(&unused);
+                }
+            }
+        }
+        sessions.insert(id, now);
+        Some(named)
+    }
+
+    /// The sessions with a call still open. Taken while `sessions` is held: nothing takes
+    /// `sessions` while it holds `open`.
+    fn busy(&self) -> HashSet<String> {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.keys().map(|(session, _)| session.clone()).collect()
+    }
+
+    /// Whether `session` is one this server named and still keeps; it is used now, if so.
+    fn known(&self, session: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        match sessions.get_mut(session) {
+            Some(used) if now.duration_since(*used) < SESSION_IDLE => {
+                *used = now;
+                true
+            }
+            Some(_) => {
+                sessions.remove(session);
+                false
+            }
+            None => false,
         }
     }
 
@@ -201,6 +271,13 @@ pub(super) async fn answer(
             &format!("an `Mcp-Session-Id` is 1 to {SESSION_MAX} visible ASCII characters"),
         );
     };
+    if session.as_deref().is_some_and(|id| !st.mcp_calls.known(id)) {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "this server has no such session (it names its own, and forgets one a day unused or \
+             when it restarts): send `initialize` again, with no `Mcp-Session-Id`",
+        );
+    }
     match read(&st.mcp, text, HTTP_PROTOCOL_VERSIONS) {
         Message::Nothing => StatusCode::ACCEPTED.into_response(),
         Message::Cancel(request) => {
@@ -214,7 +291,7 @@ pub(super) async fn answer(
         Message::Initialized(reply) => {
             let begun = reply.get("result").is_some();
             let mut response = reply_with(reply);
-            if let Some(id) = begun.then(new_session).flatten() {
+            if let Some(id) = begun.then(|| st.mcp_calls.begin()).flatten() {
                 response.headers_mut().insert(SESSION_HEADER, id);
             }
             response
@@ -249,15 +326,6 @@ fn session(headers: &HeaderMap) -> Result<Option<String>, ()> {
         return Err(());
     }
     Ok(named.to_str().ok().map(str::to_string))
-}
-
-/// A new session's id: 128 bits from the operating system's random source, in hex. `None` if
-/// the source fails, and the session goes unnamed: its calls can't be cancelled, as before.
-fn new_session() -> Option<HeaderValue> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    HeaderValue::from_str(&hex).ok()
 }
 
 /// Run tool call `name` off the request threads, within the call's deadline, and return its
@@ -621,11 +689,17 @@ mod tests {
     /// `msg` posted on a task of its own, so the test can cancel it meanwhile.
     fn spawn_post(
         st: &AppState,
-        session: Option<&'static str>,
+        session: Option<&str>,
         msg: Value,
     ) -> tokio::task::JoinHandle<(StatusCode, HeaderMap, Value)> {
-        let st = st.clone();
-        tokio::spawn(async move { post(&st, session, msg).await })
+        let (st, session) = (st.clone(), session.map(str::to_string));
+        tokio::spawn(async move { post(&st, session.as_deref(), msg).await })
+    }
+
+    /// A session the server names, as it names one for `initialize`.
+    fn named(st: &AppState) -> String {
+        let id = st.mcp_calls.begin().expect("a session");
+        id.to_str().unwrap().to_string()
     }
 
     /// A `tools/call` of the test tool that sleeps `ms`, looking at its context as it does when
@@ -712,9 +786,10 @@ mod tests {
     async fn a_cancelled_call_is_answered_cancelled_at_once_and_its_engine_stops() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 1, 1, Duration::from_secs(30));
-        let request = spawn_post(&st, Some("s"), sleep(7, 8_000, true));
+        let s = named(&st);
+        let request = spawn_post(&st, Some(&s), sleep(7, 8_000, true));
         until_free(&st, 0, Duration::from_secs(5)).await;
-        let (status, _, body) = post(&st, Some("s"), cancel(7)).await;
+        let (status, _, body) = post(&st, Some(&s), cancel(7)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let (status, body) = answered(request, Duration::from_secs(2)).await;
         assert_eq!(status, StatusCode::OK);
@@ -729,10 +804,11 @@ mod tests {
     async fn a_cancel_answers_at_once_when_the_engine_does_not_look() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 1, 1, Duration::from_secs(30));
-        let request = spawn_post(&st, Some("s"), sleep(2, 2_500, false));
+        let s = named(&st);
+        let request = spawn_post(&st, Some(&s), sleep(2, 2_500, false));
         until_free(&st, 0, Duration::from_secs(5)).await;
         let start = Instant::now();
-        post(&st, Some("s"), cancel(2)).await;
+        post(&st, Some(&s), cancel(2)).await;
         let (_, body) = answered(request, Duration::from_secs(1)).await;
         assert_eq!(refusal(&body).as_deref(), Some("cancelled"), "{body}");
         assert_eq!(free(&st), 0, "the thread still runs");
@@ -749,12 +825,10 @@ mod tests {
     async fn a_cancel_finds_a_call_of_its_own_session_only() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 1, 1, Duration::from_secs(30));
-        let request = spawn_post(&st, Some("a"), sleep(1, 8_000, true));
+        let (a, b) = (named(&st), named(&st));
+        let request = spawn_post(&st, Some(&a), sleep(1, 8_000, true));
         until_free(&st, 0, Duration::from_secs(5)).await;
-        assert_eq!(
-            post(&st, Some("b"), cancel(1)).await.0,
-            StatusCode::ACCEPTED
-        );
+        assert_eq!(post(&st, Some(&b), cancel(1)).await.0, StatusCode::ACCEPTED);
         assert_eq!(post(&st, None, cancel(1)).await.0, StatusCode::ACCEPTED);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
@@ -762,7 +836,7 @@ mod tests {
             "another session's cancel stopped it"
         );
         assert_eq!(free(&st), 0);
-        post(&st, Some("a"), cancel(1)).await;
+        post(&st, Some(&a), cancel(1)).await;
         let (_, body) = answered(request, Duration::from_secs(2)).await;
         assert_eq!(refusal(&body).as_deref(), Some("cancelled"), "{body}");
     }
@@ -773,16 +847,17 @@ mod tests {
     async fn a_cancel_stops_a_query_waiting_for_its_place() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 1, 0, Duration::from_secs(30));
+        let s = named(&st);
         let request = {
-            let st = st.clone();
+            let (st, s) = (st.clone(), s.clone());
             tokio::spawn(async move {
                 let sql = json!({ "sql": "SELECT 1" });
                 let wait = Duration::from_secs(20);
-                call(&st, Some("s".into()), json!(3), "query".into(), sql, wait).await
+                call(&st, Some(s), json!(3), "query".into(), sql, wait).await
             })
         };
         until_free(&st, 0, Duration::from_secs(5)).await;
-        post(&st, Some("s"), cancel(3)).await;
+        post(&st, Some(&s), cancel(3)).await;
         let reply = tokio::time::timeout(Duration::from_secs(1), request)
             .await
             .expect("answered at once")
@@ -823,24 +898,25 @@ mod tests {
     async fn an_id_running_in_a_session_is_refused_until_its_call_ends() {
         let home = tempfile::tempdir().unwrap();
         let st = state(home.path(), 3, 1, Duration::from_secs(30));
-        let first = spawn_post(&st, Some("s"), sleep(4, 8_000, true));
+        let (s, t) = (named(&st), named(&st));
+        let first = spawn_post(&st, Some(&s), sleep(4, 8_000, true));
         until_free(&st, 2, Duration::from_secs(5)).await;
-        let (status, _, again) = post(&st, Some("s"), sleep(4, 10, true)).await;
+        let (status, _, again) = post(&st, Some(&s), sleep(4, 10, true)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(again["error"]["code"], json!(-32600), "{again}");
         assert_eq!(free(&st), 2, "the refused call gave its place back");
         // Another session's call by the same id is its own.
-        let other = spawn_post(&st, Some("t"), sleep(4, 8_000, true));
+        let other = spawn_post(&st, Some(&t), sleep(4, 8_000, true));
         until_free(&st, 1, Duration::from_secs(5)).await;
-        post(&st, Some("s"), cancel(4)).await;
+        post(&st, Some(&s), cancel(4)).await;
         answered(first, Duration::from_secs(2)).await;
-        let (_, _, reused) = post(&st, Some("s"), sleep(4, 10, true)).await;
+        let (_, _, reused) = post(&st, Some(&s), sleep(4, 10, true)).await;
         assert_eq!(reused["result"]["isError"], json!(false), "{reused}");
         assert!(
             !other.is_finished(),
             "session t's call ended with session s's"
         );
-        post(&st, Some("t"), cancel(4)).await;
+        post(&st, Some(&t), cancel(4)).await;
         let (_, body) = answered(other, Duration::from_secs(2)).await;
         assert_eq!(refusal(&body).as_deref(), Some("cancelled"), "{body}");
     }
@@ -854,7 +930,87 @@ mod tests {
             let (status, _, body) = post(&st, Some(bad), ping.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
         }
+        // Well formed, and read: no session this server named.
         let (status, _, _) = post(&st, Some(&"a".repeat(128)), ping).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Only a session this server named is taken. Any other, a cancellation in one included, is
+    /// a `404` with a JSON-RPC error saying to begin again, as the transport answers a session the
+    /// server does not know, so no client can pick a name another might also pick.
+    #[tokio::test]
+    async fn a_session_this_server_did_not_name_is_not_found() {
+        let home = tempfile::tempdir().unwrap();
+        let st = state(home.path(), 1, 1, Duration::from_secs(5));
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        for msg in [ping.clone(), cancel(1)] {
+            let (status, headers, body) = post(&st, Some("s"), msg).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(headers.get("mcp-session-id").is_none());
+            assert_eq!(body["id"], Value::Null, "{body}");
+            let said = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(said.contains("`initialize`"), "{body}");
+        }
+        let init = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+        });
+        let (_, headers, _) = post(&st, None, init).await;
+        let s = headers["mcp-session-id"].to_str().unwrap().to_string();
+        assert_eq!(post(&st, Some(&s), ping.clone()).await.0, StatusCode::OK);
+        assert_eq!(post(&st, None, ping).await.0, StatusCode::OK);
+    }
+
+    /// The sessions kept are the last [`SESSIONS_KEPT`] used: naming one more forgets the one
+    /// longest unused, not one in use.
+    #[test]
+    fn naming_a_session_past_the_limit_forgets_the_one_longest_unused() {
+        let calls = Calls::new(1);
+        let id = |named: HeaderValue| named.to_str().unwrap().to_string();
+        let first = id(calls.begin().unwrap());
+        let second = id(calls.begin().unwrap());
+        // So the two are used before all the rest, and `second` alone is the one longest unused
+        // once `first` is used again.
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 2..SESSIONS_KEPT {
+            calls.begin().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(calls.known(&first), "used now");
+        calls.begin().unwrap();
+        assert!(calls.known(&first), "in use, so kept");
+        assert!(!calls.known(&second), "the one longest unused is forgotten");
+        assert_eq!(
+            calls.sessions.lock().unwrap().len(),
+            SESSIONS_KEPT,
+            "no more than the limit"
+        );
+    }
+
+    /// A session with a call still open is never the one forgotten, however long unused: its
+    /// client can still cancel that call.
+    #[test]
+    fn a_session_with_a_call_open_is_kept_past_the_limit() {
+        let calls = Arc::new(Calls::new(1));
+        let id = |named: HeaderValue| named.to_str().unwrap().to_string();
+        let busy = id(calls.begin().unwrap());
+        let cancel = CancelToken::new();
+        let (entry, mut woken) = calls
+            .open(busy.clone(), "7".into(), cancel.clone())
+            .expect("a call");
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..SESSIONS_KEPT {
+            calls.begin().unwrap();
+        }
+        assert!(calls.known(&busy), "kept while its call is open");
+        calls.cancel(&busy, "7");
+        assert!(cancel.is_cancelled(), "and its call can be cancelled");
+        assert!(woken.try_recv().is_ok());
+        drop(entry);
+        assert_eq!(
+            calls.sessions.lock().unwrap().len(),
+            SESSIONS_KEPT,
+            "no more than the limit"
+        );
     }
 }

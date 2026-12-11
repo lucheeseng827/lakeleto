@@ -49,7 +49,10 @@ pub(crate) mod planned;
 mod positioned;
 mod streamed;
 
-pub use self::memory::{machine_memory, set_sql_memory, sql_memory, SqlMemory, FALLBACK_LIMIT};
+pub use self::memory::{
+    default_limit, machine_memory, set_sql_memory, sql_memory, SqlMemory, FALLBACK_LIMIT,
+    LEAST_LIMIT,
+};
 
 /// Table `t` again, with each row's place in the source as a column of its own ([`Positioned`]).
 const POSITIONED: &str = "t_positioned";

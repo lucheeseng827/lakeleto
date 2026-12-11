@@ -1620,3 +1620,51 @@ fn the_cli_signs_with_this_machines_aws_variables() {
         .get("authorization")
         .is_some_and(|a| a.contains("Credential=AKIDPROCESS/"))));
 }
+
+/// A catalog on this machine, reached over plain http, is reached directly, whatever proxy the
+/// environment names: the proxy is for the network, and sending through it would hand it the
+/// catalog's token in the clear. `localhost` counts as this machine, as `127.0.0.1` does.
+#[test]
+fn a_catalog_on_this_machine_is_reached_past_any_proxy() {
+    let catalog = FakeCatalog::start();
+    catalog.add_namespace(&["sales"]);
+    catalog.set_login(Login::Token("t0k-static".to_string()));
+    // A proxy that is gone: a request sent through it fails.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    for uri in [
+        catalog.uri(),
+        catalog.uri().replace("127.0.0.1", "localhost"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lakeleto"));
+        for (key, _) in std::env::vars_os() {
+            if let Some(key) = key.to_str() {
+                let lower = key.to_ascii_lowercase();
+                if key.starts_with("LAKELETO_CATALOG__")
+                    || key.starts_with("AWS_")
+                    || lower.ends_with("_proxy")
+                {
+                    command.env_remove(key);
+                }
+            }
+        }
+        let out = command
+            .args(["catalog", "ls", "catalog://lab/", "-o", "csv"])
+            .env("LAKELETO_HOME", home.path())
+            .env("LAKELETO_CATALOG__LAB__URI", &uri)
+            .env("LAKELETO_CATALOG__LAB__TOKEN", "t0k-static")
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{uri}: {stderr}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("sales"),
+            "{uri}"
+        );
+    }
+}

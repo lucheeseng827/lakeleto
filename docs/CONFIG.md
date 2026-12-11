@@ -28,7 +28,7 @@ Available on every subcommand (clap `global = true`).
 | `--format <name>` | — | inferred | Read the source as this format instead of inferring it (see [Supported inputs](#supported-inputs)); `?format=` on the API. |
 | `--json-path <pointer>` | — | detected | Read a JSON document's rows (or a YAML, MessagePack or CBOR one's) from this place: a JSON Pointer (`/response/items`) or a top-level member name (`data`); `""` unwraps nothing. `?json_path=` on the API. See [JSON layouts](#json-layouts). |
 | `--flatten[=<levels>]` | — | off | Read struct columns as one column per field, named by its path (`user.geo.lat`); `--flatten` is every level, `--flatten=1` the first only. Any format. `?flatten=` on the API. See [Flattening nested columns](#flattening-nested-columns). |
-| `--sql-memory <bytes>` | `LAKELETO_SQL_MEMORY` | half the machine's memory | The most memory one SQL query's sorts, aggregates and joins hold. Past it a sort or an aggregate spills to disk (`--spill-dir`) and goes on, slower; a join, which cannot spill, stops the query with a `too large` error (HTTP 413 from `serve`) naming this flag. A size as for `--max-decompressed`, or `unlimited` (nothing spills, as before 0.7). The default is half the machine's memory, or of the process's cgroup limit where that is smaller (Linux): a container's, or that of a cgroup below the root, such as a systemd service's `MemoryMax=` or a container sharing the host's cgroup namespace, the tightest from the process's own cgroup up; 4 GiB where it cannot be read (Windows, and any system other than Linux and macOS). Each query has its own, so `serve` holds at most this times the queries it runs at once: four by default, so twice the machine's memory in all. What it does not count: the rows a scan decodes on their way to an operator, and an Iceberg table's deletes (held for the query as the grid holds them). Builds with `sql`. |
+| `--sql-memory <bytes>` | `LAKELETO_SQL_MEMORY` | half the machine's memory (a quarter of that for `serve`, `open` and the desktop app) | The most memory one SQL query's sorts, aggregates and joins hold. Past it a sort or an aggregate spills to disk (`--spill-dir`) and goes on, slower; a join, which cannot spill, stops the query with a `too large` error (HTTP 413 from `serve`) naming this flag. A size as for `--max-decompressed`, or `unlimited` (nothing spills, as before 0.7). The default is half the machine's memory, or of the process's cgroup limit where that is smaller (Linux): a container's, or that of a cgroup below the root, such as a systemd service's `MemoryMax=` or a container sharing the host's cgroup namespace, the tightest from the process's own cgroup up; 4 GiB where it cannot be read (Windows, and any system other than Linux and macOS). Each query has its own pool. `serve`, `open` and the desktop app run up to four queries at once, so by default each is given a quarter of that half (at least 16 MiB), and the four running hold half the machine's memory together; a `--sql-memory` given is each query's. A streamed answer (`stream: true`) from the SQL engine gives back its place among the four once it opens but keeps its query's pool until it is delivered, and up to 16 are delivered at once: a server that streams can hold 20 pools, four running and 16 being delivered, so size it, or `--sql-memory`, for those. What it does not count: the rows a scan decodes on their way to an operator, and an Iceberg table's deletes (held for the query as the grid holds them). Builds with `sql`. |
 | `--spill-dir <dir>` | `LAKELETO_SPILL_DIR` | the system's temporary directory | Where SQL queries spill past `--sql-memory`: an existing directory, on a disk with room for what a query sorts. A query's files are removed when it ends. Refused at start if it is not a directory. Builds with `sql`. |
 | `--max-decompressed <bytes>` | `LAKELETO_MAX_DECOMPRESSED` | `4GiB` | The most bytes one read decompresses a compressed file (`t.csv.gz`) to; a read that needs more stops with a `too large` error (HTTP 413 from `serve`). A guard against a small file that inflates without end: the grid's first rows stop long before it. A number of bytes, or one with a suffix in powers of 1024 (`512M`, `8GiB`). Applies to SQL, `serve` and `mcp` too. |
 
@@ -62,7 +62,7 @@ The `serve` subcommand exists only when built with `--features serve`.
 |---|---|---|---|
 | `--addr <host:port>` | `LAKELETO_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP listener. Loopback by default. |
 | `--default-scan <N>` | — | `10000` | Row cap for `/v1/profile` when the request omits `scan`. |
-| `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. |
+| `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**API open**) | Require this bearer token on every `/v1/*` route (`Authorization: Bearer <TOKEN>`, or `?token=` on a loopback bind). `/healthz` + the SPA stay open. Constant-time compared. An empty or blank one is refused at start, not taken for no token. |
 | `--allowed-host <NAME>` | `LAKELETO_ALLOWED_HOSTS` (comma-separated) | none | With no `--token`, also answer requests addressed to this host name. Repeatable. A name alone (`lakeleto.internal`): no scheme, port or wildcard. Ignored with a `--token`. See [Which names a server with no token answers](#which-names-a-server-with-no-token-answers). |
 | `--root <dir>` | — | unset (any path) | Confine `/v1/*` file access to this directory; reads/browse outside it (and all object-store URIs) are refused with a uniform 403. A relative path is taken from it, not from where the server was started. Canonicalized at startup — a missing/non-dir path fails fast. Each file of a Parquet directory is checked again as it is opened, by the kernel or by the opened file's own path on Linux and macOS: see [What `--root` confines](#what---root-confines). |
 | `--workspace-remote <url>` | `LAKELETO_WORKSPACE_REMOTE` | unset (local store) | Sync the workspace data plane (`/v1/workspaces/*`) to another server instead of the on-disk store. Needs `--features remote`, which the release binaries have. |
@@ -192,7 +192,7 @@ apply.
 | `--tls-cert <PEM>` | `LAKELETO_FLIGHT_TLS_CERT` | unset | Speak TLS (`grpc+tls://`) with this certificate chain, leaf first. Needs `--tls-key`. A certificate or key that cannot be read or used stops the start. |
 | `--tls-key <PEM>` | `LAKELETO_FLIGHT_TLS_KEY` | unset | The private key of `--tls-cert`. |
 | `--plaintext` | — | off | Serve plaintext gRPC on an address other than loopback, for a TLS proxy or tunnel in front of the server. Refused with `--tls-cert`. |
-| `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**open**) | Require this token on every call: `authorization: Bearer <TOKEN>`, or a log-in with it as the password. Constant-time compared. An empty one is refused at start, not taken for no token. |
+| `--token <TOKEN>` | `LAKELETO_TOKEN` | unset (**open**) | Require this token on every call: `authorization: Bearer <TOKEN>`, or a log-in with it as the password. Constant-time compared. An empty or blank one is refused at start, not taken for no token. |
 | `--table <NAME=REF>` | — | required, repeatable | A table to serve: a path, an object-store URI or a catalog reference, reached in SQL as `NAME`. A database URI is refused at start: its tables are queried in the database, past the SQL engine's names, read-only check and cap, so query the database with its own ADBC driver. A name is letters, digits and `_`, not starting with a digit, and is lowercased as SQL folds it (`Items` is `items`); two that come out the same are refused. |
 | `--max-rows <N>` | — | `1000000` | The most rows one statement returns (at least 1). A result with more ends in a `RESOURCE_EXHAUSTED` error, never a short result. |
 | `--timeout <secs>` | — | `300` | How long a statement may take, from the request that runs it to the end of reading its result, a client that stops reading included (at most `604800`, a week). |
@@ -259,10 +259,13 @@ since the transport answers every request.
   names among that session's calls, a `query` waiting for a place included: the call is answered
   `cancelled` at once, and its engine stops at its next check, keeping its place until then. Request
   ids repeat across clients, so a cancellation sent without a session does nothing. In a session,
-  an `id` names one running call at a time; a second is refused, as over stdio. The server keeps
-  nothing else for a session: it takes any `Mcp-Session-Id` of up to 128 visible ASCII characters
-  (`400` otherwise), and requests with none. A call also stops at its deadline, or when its client
-  closes the connection.
+  an `id` names one running call at a time; a second is refused, as over stdio. Only a session the
+  server named is taken: any other `Mcp-Session-Id` is a `404` with a JSON-RPC error, as the
+  transport answers a session the server does not know, and the client sends `initialize` again.
+  The server keeps the last 1,024 sessions it named, each for a day since its last use, and
+  any with a call still open, so that call can be cancelled; none across a restart. An id that
+  is not 1 to 128 visible ASCII characters is a `400`, and requests with no session are taken. A
+  call also stops at its deadline, or when its client closes the connection.
 - **From a web page.** A request with an `Origin` header is answered only when the origin is the
   server's own, as `Host` names it, and, on a loopback bind, only by a loopback name
   (`localhost`, `127.0.0.1`, `[::1]`). Otherwise it is a `403`. This is the transport's guard
@@ -443,7 +446,7 @@ s3.path-style-access = true
 | Key | Meaning |
 |---|---|
 | `type` | `rest`, the default, or `ducklake` ([DuckLake catalogs](#ducklake-catalogs), which take their own keys) |
-| `uri` | The catalog's base URI. Over `https`, or over plain `http` only to this machine (`localhost`, `127.0.0.1`, `::1`): a catalog sends logins and storage credentials. |
+| `uri` | The catalog's base URI. Over `https`, or over plain `http` only to this machine (`localhost`, `127.0.0.1`, `::1`): a catalog sends logins and storage credentials. `localhost` is always `127.0.0.1` or `::1`, whatever a resolver says. A catalog (or an `oauth2-server-uri`) on this machine is reached directly, never through a proxy the environment names, and then so is everything else the catalog's client sends. |
 | `warehouse` | Sent to `GET /v1/config`, which answers with the catalog's defaults and route prefix |
 | `credential` | `<client-id>:<client-secret>` (or just the secret) for OAuth2 client credentials |
 | `token` | A static bearer token, instead of `credential` |
@@ -794,7 +797,8 @@ given**: no default names one.
   warning, and the command runs and sends nothing, since a scheduler sets it for every command. So
   `http://marquez:5000` is refused: reach Marquez over `https`, or through a tunnel to this machine.
 - A redirect is not followed. A proxy the environment names is used for the network, never for this
-  machine. Each event waits at most 10 seconds to connect and 30 in all.
+  machine, and `localhost` is always `127.0.0.1` or `::1`, whatever a hosts file or resolver says.
+  Each event waits at most 10 seconds to connect and 30 in all.
 
 **What is sent.** Each run is two events, sent once the command has finished (an export once its
 file is in place): `START`, then `COMPLETE` or `FAIL`.
@@ -874,7 +878,8 @@ lakeleto serve --root /srv/lake --lineage-from dagron:https://dagron.internal
 
 - The root is `https`, or plain `http` only to this machine, with no user, password, query or
   fragment, as an event endpoint is. One that breaks the rule is refused before anything is asked
-  (exit 1), and `serve` does not start.
+  (exit 1), and `serve` does not start. As for events, `localhost` is always `127.0.0.1` or `::1`,
+  and a proxy is never used for this machine.
 - `LAKELETO_LINEAGE_TOKEN`, when set, is sent as `Authorization: Bearer <key>`. Without it, Marquez
   is sent `OPENLINEAGE_API_KEY`, the key the events go with; dagron is sent none.
 - dagron is asked by the URI it gives the table itself: `file://<path>` for a file here,
@@ -965,7 +970,8 @@ table's metadata and its listing. Nothing is read from a scan.
 - The server is `--pulse <url>`, or `DONEYET_API_URL`, the variable doneyet's own CLI reads: the
   bare address, without `/api/v1`. `https` anywhere, plain `http` only to this machine, and no
   credentials, query or fragment in it, as for [OpenLineage events](#openlineage-events). A
-  redirect is not followed.
+  redirect is not followed, a proxy is never used for this machine, and `localhost` is always
+  `127.0.0.1` or `::1`.
 - The token is `DONEYET_ADMIN_TOKEN`'s, sent as a bearer token: a workspace owner's or admin's,
   or a workspace token. It is never a flag, which would put it in argv, and it is never printed.
   Pulse takes no observation without one, so its absence is refused before the table is read.
@@ -1001,7 +1007,8 @@ variable names a collector.
   carries no user, password, query or fragment, since a URL is argv. One that breaks the rule is
   refused before the server starts (exit 1), and the refusal does not repeat the URL.
 - A redirect is not followed. A proxy the environment names is used for the network, never for this
-  machine. Each batch waits at most 5 seconds to connect and 10 in all.
+  machine, and `localhost` is always `127.0.0.1` or `::1`, whatever a hosts file or resolver says.
+  Each batch waits at most 5 seconds to connect and 10 in all.
 - The `OTEL_EXPORTER_OTLP_*` variables are not read yet.
 
 **What is sent.**
