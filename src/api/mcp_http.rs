@@ -147,6 +147,12 @@ impl Calls {
         }
     }
 
+    /// Whether `session` is one this server still keeps, without using it.
+    fn kept(&self, session: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.contains_key(session)
+    }
+
     /// A place for a call, if one is free now.
     fn place(&self) -> Option<OwnedSemaphorePermit> {
         self.places.clone().try_acquire_owned().ok()
@@ -354,8 +360,9 @@ fn session(headers: &HeaderMap) -> Result<Option<String>, ()> {
 /// Run tool call `name` off the request threads, within the call's deadline, and return its
 /// response. A `query` waits up to `query_wait` for one of the server's query places. A call
 /// sent in `session` is answered `cancelled` as soon as its client cancels it, from the moment
-/// it has a place. `None`, and the call not run, if `session` is forgotten before then: a call
-/// no cancel could reach is not taken.
+/// it has a place. `None`, and the call not run, if `session` is forgotten before its call is
+/// taken, whether or not a place is free: a call no cancel could reach is not taken, and one
+/// that couldn't be taken anyway is answered so its client begins again, not `busy`.
 async fn call(
     st: &AppState,
     session: Option<String>,
@@ -366,6 +373,9 @@ async fn call(
 ) -> Option<Value> {
     let tools = st.mcp.clone();
     let Some(place) = st.mcp_calls.place() else {
+        if session.as_deref().is_some_and(|s| !st.mcp_calls.kept(s)) {
+            return None;
+        }
         return Some(success(id, tools.busy(CALLS_AT_ONCE)));
     };
     let cancel = CancelToken::new();
@@ -1099,5 +1109,24 @@ mod tests {
             .expect("answered at once");
         assert!(reply.is_none(), "{reply:?}");
         assert_eq!(free(&st), 1);
+    }
+
+    /// With no place free, a call in a forgotten session is still answered as one sent in a
+    /// forgotten session is, not `busy`: trying again would only find the session gone. A call
+    /// in a kept session, or in none, is `busy`.
+    #[tokio::test]
+    async fn a_call_in_a_forgotten_session_with_no_place_is_not_answered_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let st = state(home.path(), 0, 1, Duration::from_secs(5));
+        let list = |session: Option<String>| {
+            let st = st.clone();
+            async move { call(&st, session, json!(1), "list".into(), json!({}), QUERY_WAIT).await }
+        };
+        let gone = list(Some("0".repeat(32))).await;
+        assert!(gone.is_none(), "{gone:?}");
+        let kept = list(Some(named(&st))).await.expect("a reply");
+        assert_eq!(refusal(&kept).as_deref(), Some("busy"), "{kept}");
+        let none = list(None).await.expect("a reply");
+        assert_eq!(refusal(&none).as_deref(), Some("busy"), "{none}");
     }
 }
