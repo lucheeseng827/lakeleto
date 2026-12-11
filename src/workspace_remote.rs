@@ -14,6 +14,7 @@
 //!   attached, `PUT …/runs/{run_id}/result` with the Snappy-Parquet bytes.
 //! - `run_result(…)` / `run_result_bytes(…)` — `GET …/runs/{run_id}/result` (raw Parquet),
 //!   windowed locally via [`parquet_window_from_bytes`].
+//! - `has_result(…)` — `HEAD …/runs/{run_id}/result`: its status, with no bytes sent.
 //!
 //! Remote error statuses map back onto the same [`EngineError`] classes the local store uses,
 //! so the serving API re-derives the right HTTP status (a remote 404 stays a 404 here).
@@ -180,6 +181,15 @@ impl WorkspaceStore for RemoteStore {
 
     fn run_result_bytes(&self, id: &str, run_id: &str) -> Result<Vec<u8>> {
         self.get_bytes(&format!("/v1/workspaces/{id}/runs/{run_id}/result"))
+    }
+
+    fn has_result(&self, id: &str, run_id: &str) -> Result<bool> {
+        let url = self.url(&format!("/v1/workspaces/{id}/runs/{run_id}/result"));
+        match self.send(self.client.head(url)) {
+            Ok(_) => Ok(true),
+            Err(EngineError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn export(&self, id: &str) -> Result<WorkspaceBundle> {

@@ -277,6 +277,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     server for want of them says so.
 
 ### Changed
+- For the library: `WorkspaceStore` has a new required method, `has_result`, which says whether
+  a run has a cached result without reading it (a file's name for `LocalStore`, `HEAD …/result`
+  for `RemoteStore`). It has no default, as one that read the result would defeat it: a store
+  of your own needs it. Lakeleto Cloud asks it before a sync upload is admitted, where it
+  decoded the result's first page before.
 - **Contracts are read and checked by Covenant 0.3.** covenant-data 0.3 replaces 0.2.1, which is
   yanked (GHSA-36qr-pvm3-2q86), and brings serde-saphyr in place of serde_yaml (deprecated) and
   unsafe-libyaml: 414 crates in the release set, 5 more (serde-saphyr and the six it brings in,

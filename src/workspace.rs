@@ -207,6 +207,11 @@ pub trait WorkspaceStore: Send + Sync {
     /// The raw Parquet bytes of a cached run result — the **sync download** path (a windowed
     /// JSON view of the same result is [`run_result`](WorkspaceStore::run_result)). 404 if absent.
     fn run_result_bytes(&self, id: &str, run_id: &str) -> Result<Vec<u8>>;
+    /// Whether a run has a cached result, told without reading it: nothing is decoded or
+    /// fetched, so a server can ask before it admits the request. `false` only when there is
+    /// none; anything else it cannot tell is an error. No default: one that read the result to
+    /// answer would defeat it.
+    fn has_result(&self, id: &str, run_id: &str) -> Result<bool>;
     fn export(&self, id: &str) -> Result<WorkspaceBundle>;
     fn import(&self, bundle: &WorkspaceBundle) -> Result<Workspace>;
 }
@@ -425,6 +430,19 @@ impl WorkspaceStore for LocalStore {
             .join("results")
             .join(format!("{}.parquet", safe_id(run_id)?));
         Ok(fs::read(&path)?) // NotFound → 404 at the API layer
+    }
+
+    fn has_result(&self, id: &str, run_id: &str) -> Result<bool> {
+        let path = self
+            .ws_dir(id)?
+            .join("results")
+            .join(format!("{}.parquet", safe_id(run_id)?));
+        // Anything at the name is a result, one that would not read as Parquet included.
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn export(&self, id: &str) -> Result<WorkspaceBundle> {
@@ -681,6 +699,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalStore::at(dir.path()).unwrap();
         (dir, store)
+    }
+
+    /// Whether a run has a result is told by its name alone: a file that would not read as
+    /// Parquet is a result, and nothing is decoded to say so.
+    #[test]
+    fn has_result_is_told_without_reading_the_result() {
+        let (dir, s) = store();
+        let ws = s.create("w").unwrap();
+        assert!(!s.has_result(&ws.id, "run-1").unwrap());
+        let results = dir.path().join("workspaces").join(&ws.id).join("results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(results.join("run-1.parquet"), b"not parquet").unwrap();
+        assert!(s.has_result(&ws.id, "run-1").unwrap());
+        assert!(
+            s.run_result(&ws.id, "run-1", 0, 1).is_err(),
+            "it would not decode"
+        );
+        assert!(!s.has_result(&ws.id, "run-2").unwrap());
+        assert!(
+            s.has_result(&ws.id, "../x").is_err(),
+            "an id that names no file"
+        );
     }
 
     fn sample_batch() -> RowBatch {

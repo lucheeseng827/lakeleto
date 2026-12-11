@@ -2771,6 +2771,9 @@ impl WorkspaceStore for RecordingStore {
     fn run_result_bytes(&self, id: &str, run_id: &str) -> lakeleto::error::Result<Vec<u8>> {
         self.inner.run_result_bytes(id, run_id)
     }
+    fn has_result(&self, id: &str, run_id: &str) -> lakeleto::error::Result<bool> {
+        self.inner.has_result(id, run_id)
+    }
     fn export(&self, id: &str) -> lakeleto::error::Result<lakeleto::workspace::WorkspaceBundle> {
         self.inner.export(id)
     }

@@ -70,6 +70,10 @@ async fn remote_store_round_trips_against_a_live_server() {
         let win = rs.run_result(&ws.id, &rec.id, 0, 3).unwrap();
         assert_eq!(win.num_rows(), 3);
 
+        // Whether a run has a result, asked with `HEAD`: the server's own store answers.
+        assert!(rs.has_result(&ws.id, &rec.id).unwrap());
+        assert!(!rs.has_result(&ws.id, &new_run_id()).unwrap());
+
         // Portable bundle round-trip mints a fresh id server-side.
         let bundle = rs.export(&ws.id).unwrap();
         assert_eq!(bundle.bundle_version, 1);
