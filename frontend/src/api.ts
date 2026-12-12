@@ -752,8 +752,8 @@ export class LakeletoMockBackend implements Backend {
     const rows = applyFilters(t.rows.slice(), filters);
     return delay<Profile>({ source: path, engine: t.engine, row_count: t.rowCount ?? t.rows.length, scanned_rows: t.rows.length, columns: profileColumns(t, rows) });
   }
-  async query({ sql, file }: Parameters<Backend["query"]>[0]) {
-    const t = this.table(file || "");
+  async query({ sql, file, tables }: Parameters<Backend["query"]>[0]) {
+    const t = this.table(file || tables?.[0]?.path || "");
     const s = (sql || "").trim();
     const gb = s.match(/group\s+by\s+([a-z_][a-z0-9_]*)/i);
     if (gb && /count\s*\(\s*\*\s*\)/i.test(s)) {

@@ -7,7 +7,7 @@ import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunRespons
 import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath } from "./api";
 import { answerNote, ResultPane } from "./chart";
-import { asChart, type ChartSpec, type ResultMode } from "./chartmath";
+import { asChart, type ChartSpec, type LayerAnswer, type ResultMode } from "./chartmath";
 
 const VAR_RE = /\{\{\s*([\w.-]+)\s*\}\}/g;
 /** Substitute `{{key}}` with the workspace variable's value (client-side, Postman-style). Unknown
@@ -55,6 +55,9 @@ export interface OpenTab {
   sqlOut?: RunResponse | null;
   sqlErr?: string | null;
   sqlBusy?: boolean;
+  /** The last answer of each saved query laid over the tab's chart, or picked to be, by its id.
+   *  Cleared when the tab's query runs, so the layers run again with it. */
+  layerAnswers?: Record<string, LayerAnswer>;
   /** The Diff view's form and its last report: what to compare this table with (a path, a URI,
    *  or `@<snapshot>` for this table at one), the key, how to take statistics, and which side this
    *  table is. Never persisted: a restored tab opens on its grid. */

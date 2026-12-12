@@ -11,7 +11,7 @@ import { editedName, folderAndName, nextWorkspaceName } from "./naming";
 import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { DriftView } from "./drift";
-import { asChart, defaultChart, type SavedViz } from "./chartmath";
+import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
 import { dagpaneManifest, manifestFileName, martDagpaneManifest, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
@@ -209,15 +209,15 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
 
   const patchTab = (id: string, p: Partial<OpenTab>) => setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, ...p } : t)));
   const addTab = (t: OpenTab) => { setTabs((ts) => [...ts, t]); setActiveId(t.id); };
-  const closeTab = (id: string) => setTabs((ts) => {
+  const closeTab = (id: string) => { layerRuns.current.delete(id); setTabs((ts) => {
     const closed = ts.find((t) => t.id === id);
     if (closed && closed.kind === "data") setClosedTabs((c) => [...c.slice(-9), closed]);
     const idx = ts.findIndex((t) => t.id === id);
     const next = ts.filter((t) => t.id !== id);
     if (activeId === id) { const na = next[idx] || next[idx - 1] || next[0] || null; setActiveId(na ? na.id : null); }
     return next;
-  });
-  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false }); return c.slice(0, -1); });
+  }); };
+  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false, layerAnswers: undefined }); return c.slice(0, -1); });
   const renameTab = (id: string) => setRenamingTab(id);
   const finishTabRename = (id: string, typed: string | null) => {
     setRenamingTab(null);
@@ -225,7 +225,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     const title = editedName(typed, t.title);
     if (title !== t.title) patchTab(id, { title });
   };
-  const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null }); };
+  const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null, layerAnswers: undefined }); };
   const switchTab = (dir: number) => { if (!tabs.length) return; const i = Math.max(0, tabs.findIndex((t) => t.id === activeId)); setActiveId(tabs[(i + dir + tabs.length) % tabs.length].id); };
   const reorderTabs = (fromId: string, toId: string) => setTabs((ts) => {
     if (fromId === toId) return ts;
@@ -391,9 +391,44 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     patchTab(tabId, { sqlBusy: true, sqlErr: null });
     try {
       const resp = await backend.wsRun(wsId, { sql: resolve(sql), path: resolve(t.path), preview: 200, cache: cacheResults, flatten: t.flatten ? "all" : null, json_path: t.jsonPath ?? null });
-      patchTab(tabId, { sqlOut: resp, sqlErr: null, sqlBusy: false });
+      // A new answer clears the layers' (an answer still out for the old one is dropped when it
+      // comes), so the chart runs them again with it.
+      layerRuns.current.set(tabId, (layerRuns.current.get(tabId) ?? 0) + 1);
+      patchTab(tabId, { sqlOut: resp, sqlErr: null, sqlBusy: false, layerAnswers: {} });
     } catch (e) { patchTab(tabId, { sqlErr: (e as Error).message, sqlOut: null, sqlBusy: false }); }
     loadHistory(wsId);
+  };
+
+  // ---- chart layers (ADR-0004, step 2) ----
+  // A saved query laid over a tab's chart runs after the tab's own query, never in its place: each
+  // over its connection, else over the tab's source, read as it was saved (flattened, at its
+  // records path), through /v1/query: so it is not in the run history and never cached. It asks
+  // for one row more than the chart draws, to know whether its answer was longer.
+  const layerRuns = useRef(new Map<string, number>());
+  const setLayerAnswer = (tabId: string, id: string, a: LayerAnswer) =>
+    setTabs((ts) => ts.map((x) => (x.id === tabId ? { ...x, layerAnswers: { ...x.layerAnswers, [id]: a } } : x)));
+  const runLayers = (tabId: string, ids: string[]) => {
+    const t = tabs.find((x) => x.id === tabId);
+    if (!t) return;
+    const gen = layerRuns.current.get(tabId) ?? 0;
+    for (const id of ids) {
+      const q = ws?.saved_queries.find((x) => x.id === id);
+      if (!q) { setLayerAnswer(tabId, id, { gone: true }); continue; }
+      if (!backend) { setLayerAnswer(tabId, id, { error: "no server to run it on" }); continue; }
+      // A query saved over a connection reads that connection only: if it is gone, the layer says
+      // so rather than reading the tab's source under the query's name.
+      const c = q.connection_id ? ws?.connections.find((x) => x.id === q.connection_id) : null;
+      if (q.connection_id && !c) { setLayerAnswer(tabId, id, { error: "the connection it was saved with is gone from this workspace" }); continue; }
+      const path = c?.path || t.path;
+      setLayerAnswer(tabId, id, { busy: true });
+      backend.query({
+        sql: resolve(q.sql), limit: LAYER_ROWS + 1,
+        tables: [{ name: "t", path: resolve(path), ...(q.flatten ? { flatten: q.flatten } : {}), ...(q.json_path != null ? { json_path: q.json_path } : {}) }],
+      }).then(
+        (r): LayerAnswer => ({ columns: r.columns, rows: r.rows.slice(0, LAYER_ROWS), longer: r.rows.length > LAYER_ROWS }),
+        (e): LayerAnswer => ({ error: (e as Error).message }),
+      ).then((a) => { if ((layerRuns.current.get(tabId) ?? 0) === gen) setLayerAnswer(tabId, id, a); });
+    }
   };
 
   const openRunResultTab = (r: RunRecord) => {
@@ -756,6 +791,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
                 onPatch={(p) => patchTab(active.id, p)} />
               : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} canLineage={canLineage} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
                   onDrift={driftOffered ? openDrift : undefined}
+                  layers={ws ? { queries: ws.saved_queries.map((q) => ({ id: q.id, name: q.name })), answers: active.layerAnswers ?? {}, onRun: (ids) => runLayers(active.id, ids) } : undefined}
                   onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
                   tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />
         ) : (

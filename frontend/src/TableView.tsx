@@ -11,7 +11,7 @@ import { LineagePane } from "./lineage";
 import { isSchemaMismatch } from "./drifts";
 import { exportVia } from "./endpoint";
 import { DistributionDetail, MiniDistribution } from "./viz";
-import { answerNote, ResultPane } from "./chart";
+import { answerNote, ResultPane, type LayerProps } from "./chart";
 import { useRowWindows } from "./windows";
 import { usedVars, type OpenTab, type SubView } from "./workspace";
 
@@ -27,7 +27,7 @@ const cleanPath = displayPath;
  *  Diff is offered when `canDiff`: the server answers `GET /v1/diff`; Lineage when `canLineage`: it
  *  has a lineage server to ask (`GET /v1/lineage`). A directory whose files give a column more than
  *  one type offers its schema drift, when `onDrift` is given. */
-export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, canLineage = false, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift }: {
+export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, canLineage = false, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift, layers }: {
   backend: Backend; conn: Conn; tab: OpenTab;
   onPatch: (p: Partial<OpenTab>) => void;
   onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean; canLineage?: boolean;
@@ -38,6 +38,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   /** Open the schema drift of the directory at this resolved path: absent when the server answers
    *  no `GET /v1/drift`. */
   onDrift?: (path: string) => void;
+  /** Saved queries laid over the SQL result's chart (ADR-0004, step 2). */
+  layers?: LayerProps;
 }) {
   const [namingTable, setNamingTable] = useState(false);
   // A name is typed for the result on screen: running the query again closes the field.
@@ -332,7 +334,7 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
           {sqlOut && !tab.sqlErr && (
             <>
               <ResultPane columns={sqlOut.columns} rows={sqlOut.rows} mode={tab.resultMode ?? "table"} chart={tab.chart}
-                onMode={(m) => onPatch({ resultMode: m })} onChart={(c) => onPatch({ chart: c })}
+                onMode={(m) => onPatch({ resultMode: m })} onChart={(c) => onPatch({ chart: c })} layers={layers}
                 note={answerNote(sqlOut.num_rows, sqlOut.run.row_count, sqlOut.run.truncated)}
                 table={<>
                   <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "6px 0", maxWidth: 320 }}>

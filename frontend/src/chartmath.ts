@@ -3,7 +3,7 @@
 // first, and how a chart's settings change and are read back. chart.tsx draws with it; the API
 // client's sample mode bins with it; test/chartmath.test.ts runs it under Node, as plain
 // TypeScript with no build step, which is why it imports nothing but types.
-import type { Bin, Column } from "./api";
+import type { Bin, Column, Row } from "./api";
 
 export type ChartKind = "bar" | "line" | "scatter" | "histogram";
 /** A colour of the chart palette: slot 1 to 8, `--series-1` to `--series-8` in styles.css, each
@@ -16,20 +16,82 @@ export const SLOTS: readonly { slot: Slot; name: string }[] = [
   { slot: "s1", name: "Blue" }, { slot: "s2", name: "Orange" }, { slot: "s3", name: "Aqua" }, { slot: "s4", name: "Yellow" },
   { slot: "s5", name: "Pink" }, { slot: "s6", name: "Green" }, { slot: "s7", name: "Violet" }, { slot: "s8", name: "Red" },
 ];
-/** A chart's settings, kept with its tab and its saved query: its kind, the columns it draws, and
- *  the colour and legend name of its series. With no colour it is drawn in the accent, as every
- *  chart was before there was a palette. */
-export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; }
+/** A saved query laid over a chart (ADR-0004, step 2): the query by its id, which survives a
+ *  rename; the columns of its answer drawn along x and up y; and its series' colour and legend
+ *  name. Only its SQL is read, never its own chart, so a layer has no layers. */
+export interface Layer { query: string; x: string; y: string; color?: Slot; label?: string; }
+/** A chart's settings, kept with its tab and its saved query: its kind, the columns it draws, the
+ *  colour and legend name of its series, and the saved queries laid over it. With no colour it is
+ *  drawn in the accent, as every chart was before there was a palette. */
+export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; layers?: Layer[]; }
 /** The longest legend name kept. */
 export const LABEL_MAX = 80;
+/** The most saved queries one chart lays over its own answer: four, five series in all, which the
+ *  palette and the plot hold (ADR-0004 open question 1, taken as proposed). */
+export const LAYERS_MAX = 4;
+/** The rows of a layer's answer a chart draws: as many as the tab's preview. */
+export const LAYER_ROWS = 200;
+/** A layer's last answer, kept with its tab (never saved): its first [`LAYER_ROWS`] rows and whether
+ *  it had more; why it failed; that the saved query it reads is gone; or that it is running. */
+export type LayerAnswer =
+  | { columns: Column[]; rows: Row[]; longer: boolean }
+  | { error: string }
+  | { gone: true }
+  | { busy: true };
+/** The answer kept for the saved query `id`, or `undefined`. An own key only: an id comes from a
+ *  workspace file and can be any text, `constructor` and `__proto__` among them. */
+export function answerOf(answers: Record<string, LayerAnswer> | undefined, id: string): LayerAnswer | undefined {
+  return answers && Object.prototype.hasOwnProperty.call(answers, id) ? answers[id] : undefined;
+}
+/** The chart's layers with `layer` added. Every layer's colour is kept as it is drawn now, the new
+ *  one's being the next slot no series has, so a colour stays with its layer: removing or adding
+ *  another never repaints it (colour follows the series, not its place). */
+export function addLayer(spec: ChartSpec, layer: Layer): Layer[] {
+  const layers = [...(spec.layers ?? []), layer];
+  return pinned({ ...spec, layers });
+}
+/** The chart's layers without the `i`th, each other one keeping the colour it is drawn in now. */
+export function removeLayer(spec: ChartSpec, i: number): Layer[] {
+  return pinned(spec).filter((_, j) => j !== i);
+}
+const pinned = (spec: ChartSpec): Layer[] => {
+  const slots = layerSlots(spec);
+  return (spec.layers ?? []).map((l, i) => (l.color ? l : { ...l, color: slots[i] }));
+};
+/** The saved queries to run for a chart's layers: each one laid over it, once, that has no answer
+ *  kept (a running one has) and is still in the workspace (`known`). After the tab's query runs,
+ *  which clears the answers, that is every layer. */
+export function layersToRun(layers: Layer[], answers: Record<string, LayerAnswer> | undefined, known: (id: string) => boolean): string[] {
+  return [...new Set(layers.map((l) => l.query))].filter((id) => !answerOf(answers, id) && known(id));
+}
 /** One set of marks on a chart, in one colour, named in the legend. A chart draws a list of them
- *  (ADR-0004); today the list is the chart's own answer, one series. */
+ *  (ADR-0004): its own answer, then each saved query laid over it. */
 export interface Series { kind: ChartKind; x: string; y?: string; color: string; label: string; }
 /** The CSS colour a slot draws in; no slot draws in the accent. */
 export const slotColor = (slot?: Slot) => (slot ? `var(--series-${slot.slice(1)})` : "var(--accent)");
-/** The series `spec` draws. */
-export function seriesOf(spec: ChartSpec): Series[] {
-  return [{ kind: spec.kind, x: spec.x, ...(spec.y !== undefined ? { y: spec.y } : {}), color: slotColor(spec.color), label: spec.label ?? spec.y ?? spec.x }];
+/** The slot each of `spec`'s layers draws in: its own colour if it has one, else the next slot that
+ *  no series has, in palette order. The chart's own series has slot 1 (the accent) unless it has a
+ *  colour. A layer the picker adds has its colour kept (`addLayer`); one with none, as an import
+ *  may have, takes its slot by its place. */
+export function layerSlots(spec: ChartSpec): Slot[] {
+  const layers = spec.layers ?? [];
+  const taken = new Set<Slot>([spec.color ?? "s1", ...layers.flatMap((l) => (l.color ? [l.color] : []))]);
+  return layers.map((l) => {
+    if (l.color) return l.color;
+    const free = SLOTS.find((s) => !taken.has(s.slot))?.slot ?? "s8";
+    taken.add(free);
+    return free;
+  });
+}
+/** The series `spec` draws: its own, then one for each layer, in the chart's kind. A layer is named
+ *  by its legend name, else by its saved query's name (`nameOf`), else by its y column. */
+export function seriesOf(spec: ChartSpec, nameOf?: (query: string) => string | undefined): Series[] {
+  const own: Series = { kind: spec.kind, x: spec.x, ...(spec.y !== undefined ? { y: spec.y } : {}), color: slotColor(spec.color), label: spec.label ?? spec.y ?? spec.x };
+  if (!spec.layers?.length) return [own];
+  const slots = layerSlots(spec);
+  return [own, ...spec.layers.map((l, i) => ({
+    kind: spec.kind, x: l.x, y: l.y, color: slotColor(slots[i]), label: l.label ?? nameOf?.(l.query) ?? l.y,
+  }))];
 }
 /** What the legend shows: a swatch and a name for each series when there is more than one. One
  *  series is named by its axes, so it has no legend. */
@@ -52,6 +114,97 @@ export function scaleOf(dataType: string): Scale {
   return "category";
 }
 export const continuous = (s: Scale) => s !== "category";
+
+/** The kind of axis a scale lies along, for laying one answer over another (ADR-0004 decision 4).
+ *  A date and a timestamp lie along one axis, both being milliseconds since the epoch. */
+export type AxisKind = "number" | "time" | "clock" | "text";
+export const axisOf = (s: Scale): AxisKind => (s === "date" || s === "time" ? "time" : s === "category" ? "text" : s);
+const AXIS_NAMES: Record<AxisKind, string> = { number: "a number", time: "a date or timestamp", clock: "a time of day", text: "text" };
+/** What kind of axis `c` lies along, in words: `a date or timestamp`. */
+export const axisNameOf = (c: Column) => AXIS_NAMES[axisOf(scaleOf(c.data_type))];
+/** Why a layer's x column can't lie along the chart's x column, or `null` when it can. */
+export function layerXRefusal(chartX: Column, layerX: Column): string | null {
+  const a = axisOf(scaleOf(chartX.data_type)), b = axisOf(scaleOf(layerX.data_type));
+  return a === b ? null : `${layerX.name} is ${AXIS_NAMES[b]}, and the chart's x (${chartX.name}) is ${AXIS_NAMES[a]}`;
+}
+/** Why `layer` can't be drawn over a chart whose x is `chartX`, from an answer of `columns` — a
+ *  column gone, a y that isn't a number, an x along another kind of axis — or `null` when it can.
+ *  Asked where the layer is picked, and again each time it is drawn, as its columns can change. */
+export function layerRefusal(layer: Layer, chartX: Column, columns: Column[]): string | null {
+  const x = columns.find((c) => c.name === layer.x);
+  if (!x) return `its answer has no column ${layer.x}`;
+  const y = columns.find((c) => c.name === layer.y);
+  if (!y) return `its answer has no column ${layer.y}`;
+  if (scaleOf(y.data_type) !== "number") return `${layer.y} is not a number`;
+  return layerXRefusal(chartX, x);
+}
+
+/** A mark of a series: where it lies along x (its value, or its band's index) and up y, and how its
+ *  x and y read in its hover text. */
+export interface Mark { x: number; y: number; label: string; ylabel: string; }
+/** One series' marks, and the rows it left out: with no value along x or y (`empty`), and, in a
+ *  band, with an x value an earlier row of the series already drew (`repeats`). */
+export interface Plotted { marks: Mark[]; empty: number; repeats: number; }
+/** A series' answer as a chart reads it: the columns along x and up y, and the rows. */
+export interface SeriesRows { x: Column; y: Column; rows: Row[]; }
+
+/** The marks of several series on one chart of `kind` (ADR-0004 decision 4), the first being the
+ *  chart's own answer. Along a continuous x (a line or points over a number or a time) each mark is
+ *  at its value, and the axis spans every series'. Otherwise x is banded, a band to each distinct x
+ *  value: the first series' values in their order, then each later series' new values in its
+ *  order, sorted when the axis is a number or a time. A series draws the first of its rows for a
+ *  band and counts the rest as left out: the chart does not add them up. (A chart of one series
+ *  keeps one band to each row; this is for more than one.) */
+export function plotSeries(kind: ChartKind, all: SeriesRows[]): { banded: boolean; bands: string[]; series: Plotted[] } {
+  const scale = scaleOf(all[0].x.data_type);
+  const banded = kind === "bar" || !continuous(scale);
+  const label = (raw: unknown) => (raw === null || raw === undefined ? "·" : String(raw));
+  const read = all.map(({ x, y, rows }) => {
+    const sx = scaleOf(x.data_type);
+    const kept: { key: number | string; raw: unknown; y: number; ylabel: string }[] = [];
+    let empty = 0;
+    for (const r of rows) {
+      const yv = valueOf(r[y.name], "number");
+      const raw = r[x.name];
+      const key = continuous(sx) ? valueOf(raw, sx) : raw === null || raw === undefined ? null : String(raw);
+      if (yv === null || key === null) { empty += 1; continue; }
+      kept.push({ key, raw, y: yv, ylabel: String(r[y.name]) });
+    }
+    return { kept, empty };
+  });
+  const byX = (a: Mark, b: Mark) => a.x - b.x;
+  if (!banded) {
+    return {
+      banded, bands: [], series: read.map(({ kept, empty }) => {
+        const marks = kept.map((k) => ({ x: k.key as number, y: k.y, label: label(k.raw), ylabel: k.ylabel }));
+        if (kind === "line") marks.sort(byX);
+        return { marks, empty, repeats: 0 };
+      }),
+    };
+  }
+  const bands: { key: number | string; label: string }[] = [];
+  const index = new Map<number | string, number>();
+  for (const { kept } of read) {
+    for (const k of kept) if (!index.has(k.key)) { index.set(k.key, bands.length); bands.push({ key: k.key, label: label(k.raw) }); }
+  }
+  if (continuous(scale)) {
+    bands.sort((a, b) => (a.key as number) - (b.key as number));
+    bands.forEach((b, i) => index.set(b.key, i));
+  }
+  const series = read.map(({ kept, empty }) => {
+    const seen = new Set<number | string>();
+    const marks: Mark[] = [];
+    let repeats = 0;
+    for (const k of kept) {
+      if (seen.has(k.key)) { repeats += 1; continue; }
+      seen.add(k.key);
+      marks.push({ x: index.get(k.key)!, y: k.y, label: label(k.raw), ylabel: k.ylabel });
+    }
+    if (kind === "line") marks.sort(byX);
+    return { marks, empty, repeats };
+  });
+  return { banded, bands: bands.map((b) => b.label), series };
+}
 
 /** A cell as a position on its axis: a number as itself, a date or timestamp as milliseconds since
  *  the epoch (one printed without a zone read as UTC, as Lakeleto prints it), a time of day as
@@ -221,10 +374,33 @@ export function asChart(c: unknown): ChartSpec | undefined {
   if (o.y !== undefined && typeof o.y !== "string") return undefined;
   const color = SLOTS.find((s) => s.slot === o.color && s.slot !== "s1")?.slot;
   const label = typeof o.label === "string" ? o.label.trim().slice(0, LABEL_MAX) : "";
+  const layers = asLayers(o.layers);
   return {
     kind: o.kind as ChartKind, x: o.x, ...(typeof o.y === "string" ? { y: o.y } : {}),
-    ...(color ? { color } : {}), ...(label ? { label } : {}),
+    ...(color ? { color } : {}), ...(label ? { label } : {}), ...(layers.length ? { layers } : {}),
   };
+}
+
+/** The longest saved query id a layer keeps: an id is looked up, never shown or sent. */
+const QUERY_ID_MAX = 200;
+/** A chart's layers read back from storage: each a saved query's id and an x and a y column, with a
+ *  colour only if it is a palette slot and a legend name only if it is text; anything else is
+ *  dropped. At most [`LAYERS_MAX`] are kept, the first ones: settings that a workspace import or
+ *  another app wrote are read here, not only those this app's picker made. */
+function asLayers(v: unknown): Layer[] {
+  if (!Array.isArray(v)) return [];
+  const out: Layer[] = [];
+  for (const l of v) {
+    if (out.length === LAYERS_MAX) break;
+    if (!l || typeof l !== "object") continue;
+    const o = l as Record<string, unknown>;
+    if (typeof o.query !== "string" || !o.query || o.query.length > QUERY_ID_MAX) continue;
+    if (typeof o.x !== "string" || typeof o.y !== "string") continue;
+    const color = SLOTS.find((s) => s.slot === o.color)?.slot;
+    const label = typeof o.label === "string" ? o.label.trim().slice(0, LABEL_MAX) : "";
+    out.push({ query: o.query, x: o.x, y: o.y, ...(color ? { color } : {}), ...(label ? { label } : {}) });
+  }
+  return out;
 }
 
 /** The kinds `columns` can draw: a histogram needs a number, date or time; the others a number up y. */
@@ -244,6 +420,9 @@ export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Colum
   const spans = columns.filter((c) => continuous(scaleOf(c.data_type)));
   const next: ChartSpec = { ...spec, ...p };
   if (!next.color || next.color === "s1") delete next.color;
+  // Layers stay through a change of kind or column: a histogram doesn't draw them, and a layer whose x
+  // no longer fits the chart's is refused under the chart with the reason, until it is removed.
+  if (next.layers && !next.layers.length) delete next.layers;
   if (next.kind === "histogram") {
     if (!spans.some((c) => c.name === next.x)) next.x = (spans.find((c) => c.name === spec.y) ?? spans[0] ?? { name: next.x }).name;
     delete next.y;

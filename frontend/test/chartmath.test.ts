@@ -8,8 +8,8 @@ process.env.TZ = "Asia/Kolkata";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  asChart, chartFits, DAY, defaultChart, evenBins, kindsFor, LABEL_MAX, legendOf, nextChart, roundBins, seriesOf,
-  SLOTS, ticks, valueOf, type ChartSpec,
+  addLayer, answerOf, asChart, chartFits, layersToRun, DAY, defaultChart, evenBins, kindsFor, LABEL_MAX, layerRefusal, layerSlots, LAYERS_MAX, layerXRefusal,
+  legendOf, nextChart, plotSeries, removeLayer, roundBins, seriesOf, SLOTS, ticks, valueOf, type ChartSpec, type Layer,
 } from "../src/chartmath.ts";
 
 const col = (name: string, data_type: string) => ({ name, data_type, nullable: true });
@@ -199,4 +199,175 @@ test("a chart is a list of series, and only more than one has a legend", () => {
   assert.deepEqual(legendOf(plain), [], "one series is named by its axes");
   const two = [...plain, { kind: "line" as const, x: "city", y: "returns", color: "var(--series-2)", label: "returns" }];
   assert.deepEqual(legendOf(two), [{ color: "var(--accent)", label: "orders" }, { color: "var(--series-2)", label: "returns" }]);
+});
+
+// ---- layers: saved queries laid over a chart (ADR-0004, step 2) ----
+
+test("a chart's layers are read back as saved query ids and columns, at most four", () => {
+  const base = { kind: "line", x: "day", y: "orders" };
+  const layer: Layer = { query: "q-tab-1", x: "day", y: "returns" };
+  assert.deepEqual(asChart({ ...base, layers: [layer] }), { ...base, layers: [layer] });
+  assert.deepEqual(asChart({ ...base, layers: [] }), base, "no layers is no key, as a chart had before");
+  assert.deepEqual(asChart({ ...base, layers: "q-tab-1" }), base);
+  // Anything that isn't a layer is dropped, and the rest are kept in order.
+  const odd = [null, 3, "q", { query: "", x: "a", y: "b" }, { query: 7, x: "a", y: "b" }, { query: "q", x: "a" },
+    { query: "q", x: "a", y: 2 }, { query: "q".repeat(201), x: "a", y: "b" }];
+  assert.deepEqual(asChart({ ...base, layers: [...odd, layer] })!.layers, [layer]);
+  // A colour only if it is a slot (slot 1 is a colour a layer can pick); a name only if it is text.
+  assert.deepEqual(asChart({ ...base, layers: [{ ...layer, color: "s1", label: "  Returns " }] })!.layers,
+    [{ ...layer, color: "s1", label: "Returns" }]);
+  assert.deepEqual(asChart({ ...base, layers: [{ ...layer, color: "#f00", label: 9 }] })!.layers, [layer]);
+  // More than four: the first four are kept, whoever wrote them.
+  const many = Array.from({ length: 7 }, (_, i) => ({ query: `q-${i}`, x: "day", y: "n" }));
+  assert.equal(LAYERS_MAX, 4);
+  assert.deepEqual(asChart({ ...base, layers: many })!.layers!.map((l) => l.query), ["q-0", "q-1", "q-2", "q-3"]);
+});
+
+test("each layer takes the next slot no series has, and keeps a colour picked for it", () => {
+  const l = (query: string, color?: Layer["color"]): Layer => ({ query, x: "day", y: "n", ...(color ? { color } : {}) });
+  assert.deepEqual(layerSlots({ kind: "line", x: "day", y: "n", layers: [l("a"), l("b")] }), ["s2", "s3"]);
+  // The chart's own colour and a layer's picked colour are taken; the others go round them.
+  assert.deepEqual(layerSlots({ kind: "line", x: "day", y: "n", color: "s2", layers: [l("a"), l("b", "s3"), l("c")] }), ["s1", "s3", "s4"]);
+  // A layer with no colour kept (as an import may have) takes its slot by its place.
+  assert.deepEqual(layerSlots({ kind: "line", x: "day", y: "n", layers: [l("b"), l("c")] }), ["s2", "s3"]);
+  assert.deepEqual(layerSlots({ kind: "line", x: "day", y: "n" }), []);
+});
+
+test("a chart with layers is its own series, then one for each layer, named by its query", () => {
+  const spec: ChartSpec = { kind: "bar", x: "city", y: "orders", layers: [
+    { query: "q-1", x: "town", y: "returns" }, { query: "q-2", x: "city", y: "refunds", label: "Refunds", color: "s5" }, { query: "q-gone", x: "city", y: "n" },
+  ] };
+  const names: Record<string, string> = { "q-1": "Returns by town", "q-2": "Refunds" };
+  assert.deepEqual(seriesOf(spec, (id) => names[id]), [
+    { kind: "bar", x: "city", y: "orders", color: "var(--accent)", label: "orders" },
+    { kind: "bar", x: "town", y: "returns", color: "var(--series-2)", label: "Returns by town" },
+    { kind: "bar", x: "city", y: "refunds", color: "var(--series-5)", label: "Refunds" },
+    { kind: "bar", x: "city", y: "n", color: "var(--series-3)", label: "n" },
+  ]);
+  assert.equal(legendOf(seriesOf(spec, (id) => names[id])).length, 4, "more than one series has a legend");
+  // With no layers a chart is drawn as it was: one series, no legend.
+  const { layers: _, ...plain } = spec;
+  assert.deepEqual(seriesOf(plain), [{ kind: "bar", x: "city", y: "orders", color: "var(--accent)", label: "orders" }]);
+});
+
+test("a layer's x lies along the chart's kind of axis, or it is refused with the reason", () => {
+  const day = col("day", "Date32");
+  assert.equal(layerXRefusal(day, col("at", "Timestamp(Microsecond, None)")), null, "a date and a timestamp share an axis");
+  assert.equal(layerXRefusal(col("n", "Int64"), col("m", "Float64")), null);
+  assert.equal(layerXRefusal(col("city", "Utf8"), col("town", "LargeUtf8")), null);
+  assert.equal(layerXRefusal(col("t", "Time64(Microsecond)"), col("u", "Time32(Second)")), null);
+  assert.equal(layerXRefusal(day, col("n", "Int64")), "n is a number, and the chart's x (day) is a date or timestamp");
+  assert.equal(layerXRefusal(col("city", "Utf8"), col("n", "Int64")), "n is a number, and the chart's x (city) is text");
+  assert.equal(layerXRefusal(day, col("t", "Time64(Microsecond)")), "t is a time of day, and the chart's x (day) is a date or timestamp");
+  const cols = [col("day", "Date32"), col("n", "Int64"), col("name", "Utf8")];
+  assert.equal(layerRefusal({ query: "q", x: "day", y: "n" }, day, cols), null);
+  assert.equal(layerRefusal({ query: "q", x: "week", y: "n" }, day, cols), "its answer has no column week");
+  assert.equal(layerRefusal({ query: "q", x: "day", y: "m" }, day, cols), "its answer has no column m");
+  assert.equal(layerRefusal({ query: "q", x: "day", y: "name" }, day, cols), "name is not a number");
+  assert.equal(layerRefusal({ query: "q", x: "n", y: "n" }, day, cols), "n is a number, and the chart's x (day) is a date or timestamp");
+});
+
+test("series along a continuous x are marked at their values, and a line in x order", () => {
+  const x = col("at", "Int64"), y = col("v", "Int64");
+  const { banded, bands, series } = plotSeries("line", [
+    { x, y, rows: [{ at: 3, v: 30 }, { at: 1, v: 10 }, { at: null, v: 5 }] },
+    { x: col("t", "Float64"), y: col("w", "Float64"), rows: [{ t: 2.5, w: 1 }, { t: 0.5, w: null }] },
+  ]);
+  assert.equal(banded, false);
+  assert.deepEqual(bands, []);
+  assert.deepEqual(series[0].marks.map((m) => [m.x, m.y]), [[1, 10], [3, 30]]);
+  assert.equal(series[0].empty, 1);
+  assert.deepEqual(series[1].marks.map((m) => [m.x, m.y]), [[2.5, 1]]);
+  assert.equal(series[1].empty, 1);
+  assert.equal(series[1].repeats, 0);
+});
+
+test("bars of several series share a band for each x value: the chart's own first, then each layer's new ones", () => {
+  const city = col("city", "Utf8"), n = col("n", "Int64");
+  const { banded, bands, series } = plotSeries("bar", [
+    { x: city, y: n, rows: [{ city: "Oslo", n: 3 }, { city: "Lima", n: 5 }, { city: "Oslo", n: 9 }] },
+    { x: col("town", "Utf8"), y: col("m", "Int64"), rows: [{ town: "Pune", m: 1 }, { town: "Oslo", m: 2 }, { town: null, m: 4 }] },
+  ]);
+  assert.equal(banded, true);
+  assert.deepEqual(bands, ["Oslo", "Lima", "Pune"], "text keeps the order the values come in");
+  assert.deepEqual(series[0].marks.map((m) => [m.x, m.y]), [[0, 3], [1, 5]], "a repeated x draws its first row, not a sum");
+  assert.equal(series[0].repeats, 1);
+  assert.deepEqual(series[1].marks.map((m) => [m.x, m.y]), [[2, 1], [0, 2]]);
+  assert.equal(series[1].empty, 1);
+});
+
+test("bands over numbers and dates are sorted, and a date and a timestamp at its midnight share one", () => {
+  const { bands, series } = plotSeries("bar", [
+    { x: col("day", "Date32"), y: col("n", "Int64"), rows: [{ day: "2026-12-03", n: 3 }, { day: "2026-12-01", n: 1 }] },
+    { x: col("at", "Timestamp(Millisecond, None)"), y: col("m", "Int64"), rows: [{ at: "2026-12-02 00:00:00", m: 2 }, { at: "2026-12-01 00:00:00", m: 7 }] },
+  ]);
+  assert.deepEqual(bands, ["2026-12-01", "2026-12-02 00:00:00", "2026-12-03"]);
+  assert.deepEqual(series[0].marks.map((m) => [m.x, m.y]), [[2, 3], [0, 1]]);
+  assert.deepEqual(series[1].marks.map((m) => [m.x, m.y]), [[1, 2], [0, 7]]);
+  const nums = plotSeries("bar", [
+    { x: col("k", "Int64"), y: col("v", "Int64"), rows: [{ k: 10, v: 1 }, { k: 2, v: 1 }] },
+    { x: col("k", "Int64"), y: col("v", "Int64"), rows: [{ k: 5, v: 1 }] },
+  ]);
+  assert.deepEqual(nums.bands, ["2", "5", "10"]);
+  // A line over text is banded too, and drawn in band order.
+  const line = plotSeries("line", [
+    { x: col("c", "Utf8"), y: col("v", "Int64"), rows: [{ c: "b", v: 2 }, { c: "a", v: 1 }] },
+    { x: col("c", "Utf8"), y: col("v", "Int64"), rows: [{ c: "a", v: 5 }, { c: "b", v: 6 }] },
+  ]);
+  assert.equal(line.banded, true);
+  assert.deepEqual(line.series[1].marks.map((m) => m.x), [0, 1]);
+});
+
+test("layers stay through a change of kind or column, and removing the last leaves no key", () => {
+  const cols = [col("day", "Date32"), col("n", "Int64"), col("m", "Int64")];
+  const layers: Layer[] = [{ query: "q-1", x: "day", y: "returns" }];
+  const spec: ChartSpec = { kind: "line", x: "day", y: "n", layers };
+  assert.deepEqual(nextChart(spec, { kind: "bar" }, cols, null).layers, layers);
+  assert.deepEqual(nextChart(spec, { y: "m" }, cols, null).layers, layers);
+  const hist = nextChart(spec, { kind: "histogram" }, cols, null);
+  assert.deepEqual(hist.layers, layers, "kept, though a histogram doesn't draw them");
+  assert.deepEqual(nextChart(hist, { kind: "line" }, cols, spec).layers, layers);
+  assert.equal("layers" in nextChart(spec, { layers: [] }, cols, null), false);
+});
+
+test("a layer's answer is looked up by its own key, whatever text its saved query's id is", () => {
+  const answers = { "q-1": { error: "boom" } } as const;
+  assert.deepEqual(answerOf(answers, "q-1"), { error: "boom" });
+  for (const id of ["constructor", "toString", "__proto__", "hasOwnProperty", "q-2"]) assert.equal(answerOf(answers, id), undefined, id);
+  assert.equal(answerOf(undefined, "q-1"), undefined);
+  const own = { ["__proto__"]: { gone: true } } as Record<string, { gone: true }>;
+  assert.deepEqual(answerOf(own, "__proto__"), { gone: true }, "set as an own key, it is found");
+});
+
+test("a layer keeps its colour: adding or removing another never repaints it", () => {
+  const base: ChartSpec = { kind: "line", x: "day", y: "n" };
+  const l = (query: string): Layer => ({ query, x: "day", y: "n" });
+  let spec: ChartSpec = { ...base, layers: addLayer(base, l("a")) };
+  spec = { ...spec, layers: addLayer(spec, l("b")) };
+  spec = { ...spec, layers: addLayer(spec, l("c")) };
+  assert.deepEqual(spec.layers!.map((m) => m.color), ["s2", "s3", "s4"]);
+  // Take off the first: the others keep their colours, and the next one added takes the free one.
+  spec = { ...spec, layers: removeLayer(spec, 0) };
+  assert.deepEqual(spec.layers!.map((m) => [m.query, m.color]), [["b", "s3"], ["c", "s4"]]);
+  assert.deepEqual(seriesOf(spec).map((s) => s.color), ["var(--accent)", "var(--series-3)", "var(--series-4)"]);
+  spec = { ...spec, layers: addLayer(spec, l("d")) };
+  assert.deepEqual(spec.layers!.map((m) => [m.query, m.color]), [["b", "s3"], ["c", "s4"], ["d", "s2"]]);
+  // A colour picked for the new layer is kept as picked.
+  assert.equal(addLayer(spec, { ...l("e"), color: "s6" }).at(-1)!.color, "s6");
+  // Layers read from an import with no colour are kept at the colour they are drawn in when one is removed.
+  const imported: ChartSpec = { ...base, layers: [l("a"), l("b"), l("c")] };
+  assert.deepEqual(removeLayer(imported, 1).map((m) => [m.query, m.color]), [["a", "s2"], ["c", "s4"]]);
+});
+
+test("a chart runs each layer's saved query once, when it has no answer and is still saved", () => {
+  const l = (query: string, y = "n"): Layer => ({ query, x: "day", y });
+  const layers = [l("q-1"), l("q-1", "m"), l("q-2"), l("q-gone"), l("constructor")];
+  const known = (id: string) => id !== "q-gone";
+  // After the tab's query runs the answers are cleared: every layer still saved runs, once.
+  assert.deepEqual(layersToRun(layers, {}, known), ["q-1", "q-2", "constructor"]);
+  assert.deepEqual(layersToRun(layers, undefined, known), ["q-1", "q-2", "constructor"]);
+  // One running, one answered and one failed are not asked again.
+  assert.deepEqual(layersToRun(layers, { "q-1": { busy: true }, "q-2": { error: "boom" } }, known), ["constructor"]);
+  assert.deepEqual(layersToRun(layers, { "q-1": { columns: [], rows: [], longer: false }, "q-2": { gone: true }, constructor: { busy: true } }, known), []);
+  assert.deepEqual(layersToRun([], {}, known), []);
 });

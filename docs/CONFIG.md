@@ -1519,6 +1519,22 @@ The server keeps it as it is given and never reads it, as it does a tab's `view`
 change its shape without a server release. It is absent from a query saved without a chart and
 from every query saved before `1.4`; a client must not require it.
 
+What the web app writes in `chart`, besides `kind`, `x` and `y`, each optional and each ignored
+by an app that does not know it:
+- `color`: the series' palette colour, `"s1"` to `"s8"` (blue, orange, aqua, yellow, pink,
+  green, violet, red). Never a colour value; without one the chart is the accent blue.
+- `label`: the series' name in the legend.
+- `layers`: up to four saved queries drawn over the chart, each
+  `{ "query": "<saved query id>", "x": "<column>", "y": "<column>", "color": "s2", "label": "…" }`.
+  A layer names its query by id, so a rename keeps it, and reads only that query's SQL, over its
+  own connection. The app runs a layer after the tab's own query (through `POST /v1/query`, so it
+  is not in the run history), and a layer whose query is gone says so under the chart.
+
+```json
+"viz": { "view": "chart", "chart": { "kind": "line", "x": "day", "y": "total",
+  "layers": [{ "query": "q-1f3a", "x": "day", "y": "n", "color": "s2" }] } }
+```
+
 #### A saved query's export
 
 `GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=` answers with a saved query's result,

@@ -77,7 +77,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     does not know reads as none, and the chart draws in the accent.
   - A chart with no colour draws exactly as before.
   - This is the first step of saved queries overlaid on one chart. The chart is now drawn from a
-    list of series, with a legend when it has more than one; for now it has one.
+    list of series, with a legend when it has more than one.
+- **Saved queries laid over a chart.** **+ Layer** beside a SQL tab's chart picks a saved query,
+  runs it, and offers the columns of its answer that lie along the chart's x and its numbers for
+  y. A chart lays up to four over its own answer, each in the next free palette colour, which
+  stays with it when another layer is removed, with a legend and a caption line per series.
+  - A layer runs after the tab's query, never in its place: over its saved connection, else over
+    the tab's source, read as the query was saved. It runs through `/v1/query`, so it is not in
+    the run history and never cached, and it draws the first 200 rows of its answer, saying so
+    when the answer was longer.
+  - Its x lies along the chart's: a number with a number, a date or timestamp with either, a
+    time of day with a time of day, text with text. Over bars, or text, each distinct x value
+    has a band, the chart's own first; a series draws its first row for a value and counts the
+    rest as left out, rather than adding them up.
+  - A layer that fails, whose columns no longer fit, or whose saved query is gone, says so under
+    the chart, with a button to remove it; the chart is drawn either way.
+  - Layers are kept in the chart's settings, with the tab and in a saved query's `viz`
+    (`"layers": [{"query": "q-…", "x": "day", "y": "n"}]`), by the saved query's id. They are not
+    drawn on a histogram, nor over a cached run's result.
 - **`lakeleto observe` sends a table to a Pulse monitor** (feature `observe`, in the release
   binaries): `lakeleto observe <table> --monitor <slug>` posts the table's row count, size and
   last change to doneyet's Pulse, the step a pipeline runs after it writes the table.
