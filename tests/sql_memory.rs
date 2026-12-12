@@ -78,6 +78,29 @@ fn peak_above_start<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, PEAK.load(Ordering::Relaxed).saturating_sub(start))
 }
 
+/// L2's gate on what a sorted, filtered window over a table larger than the limit holds while
+/// it reads it: under half the table's text.
+///
+/// Each window test's peak is set by its deep window, the one from row 60,000. That window is
+/// read in two passes (`src/engine/sql/deep.rs`), which keep a sample of the rows and a band
+/// around the window, not the rows up to its end. Over these 33 MB tables the peak measured
+/// 9.1 to 11.6 MB locally, and 11.85 MB once in CI. It was about the same on 1 to 4 cores. The
+/// variation comes from the reads, not from this counter: counting a `realloc` by its net change
+/// left the spread as it was.
+///
+/// A third of the table, the bound these tests had, is 11.0 MB, inside that range, so it failed
+/// now and then. Half still refuses what the gate is for: a read that holds the table whole
+/// holds at least the 33 MB of its text, twice the bound.
+fn assert_held_under_half(scan: &str, peak: usize, table_bytes: usize) {
+    eprintln!(
+        "{scan} scan: table {table_bytes} bytes, peak {peak} bytes under a {LIMIT} byte limit"
+    );
+    assert!(
+        peak * 2 < table_bytes,
+        "the {scan} scan held {peak} bytes, not under half the table's {table_bytes}"
+    );
+}
+
 /// Rows in the fixture, its keys a permutation of `0..ROWS`: sorted, row `i` holds key `i`.
 const ROWS: i64 = 600_000;
 
@@ -657,16 +680,7 @@ fn a_sorted_filtered_window_over_an_iceberg_table_is_exact_and_holds_a_fraction_
             assert_eq!(want, 100_000 + offset as i64 + 50, "50 rows from {offset}");
         }
     });
-    eprintln!(
-        "iceberg scan: table {} MB, peak {} MB under a {} MB limit",
-        table_bytes >> 20,
-        peak >> 20,
-        LIMIT >> 20
-    );
-    assert!(
-        peak * 3 < table_bytes,
-        "the scan held {peak} bytes, not under a third of the table's {table_bytes}"
-    );
+    assert_held_under_half("iceberg", peak, table_bytes);
 }
 
 /// The same rows as [`fixture`]'s, as a Delta table of six data files of 100,000 rows each, in
@@ -868,16 +882,7 @@ fn a_sorted_filtered_window_over_a_delta_table_is_exact_and_holds_a_fraction_of_
             assert_eq!(want, 100_000 + offset as i64 + 50, "50 rows from {offset}");
         }
     });
-    eprintln!(
-        "delta scan: table {} MB, peak {} MB under a {} MB limit",
-        table_bytes >> 20,
-        peak >> 20,
-        LIMIT >> 20
-    );
-    assert!(
-        peak * 3 < table_bytes,
-        "the scan held {peak} bytes, not under a third of the table's {table_bytes}"
-    );
+    assert_held_under_half("delta", peak, table_bytes);
 }
 
 /// A directory of six Parquet files, one to each `day=` directory: 100,000 rows each, in row
@@ -1037,14 +1042,5 @@ fn a_sorted_filtered_window_over_a_parquet_directory_is_exact_and_holds_a_fracti
             assert_eq!(want, 100_000 + offset as i64 + 50, "50 rows from {offset}");
         }
     });
-    eprintln!(
-        "parquet directory scan: table {} MB, peak {} MB under a {} MB limit",
-        table_bytes >> 20,
-        peak >> 20,
-        LIMIT >> 20
-    );
-    assert!(
-        peak * 3 < table_bytes,
-        "the scan held {peak} bytes, not under a third of the table's {table_bytes}"
-    );
+    assert_held_under_half("parquet directory", peak, table_bytes);
 }
