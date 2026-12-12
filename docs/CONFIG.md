@@ -1146,7 +1146,7 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/v1/files?path=&format=` | The data files a table is read from: how many (`files`), their bytes (`bytes`) and when the table last changed (`updated_ms`, milliseconds since the epoch), each `null` when unknown, and no paths. What `lakeleto check` gates files and freshness on through `--remote-url`. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/drift?path=&ref=` | The schema variants across a directory of Parquet files: the report `lakeleto drift -o json` prints (see [below](#schema-drift-across-a-directory)). |
-| `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. |
+| `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. Through a remote engine, the far server's export, handed on ([below](#what---remote-url-calls-and-what-it-does-not)). |
 | `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). Under `--root`, `dir`, `parent` and each entry's `path` are [named from the root](#what---root-confines) (`.` for the root, with no `parent`). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat`, or a YAML file, is listed only in a folder with no other table. |
 | `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
@@ -1373,7 +1373,7 @@ absolute. Each part is a number: `1.10` is after `1.9`.
 | `engine` | The read engine's entry, also first in `engines`. |
 | `sql_available` | Whether it runs SQL over files. |
 | `ee` | Whether it is a Lakeleto Cloud (`ee`) build. |
-| `limits` | The caps it enforces: export rows and bytes, query rows (and the default), workspace run rows, and `max_db_connections`, which is always `null`: a workspace connects to as many databases as it holds. 0.6 builds reported `2`. |
+| `limits` | The caps it enforces: export rows and bytes, query rows (and the default), workspace run rows, and `max_db_connections`, which is always `null`: a workspace connects to as many databases as it holds. 0.6 builds reported `2`. Through a remote engine, `max_export_rows` is the far server's, which writes the export, and is left out when the far server does not say it; `max_export_bytes` is the lowest of this server's, the far server's and the remote engine's 256 MiB. |
 | `endpoints` | The endpoints it answers. `POST /v1/query` is left out when no engine runs SQL, the two [new-table](#new-tables) endpoints when it has no `--write-dir`, and [`GET /v1/lineage`](#lineage-beside-a-table) when it has no `--lineage-from`. |
 | `writes` | Present only when the server was started with `--write-dir`: `{dir, max_rows, max_bytes}`, where new tables go and how big one may be. Absent, the server creates no tables. |
 
@@ -1422,19 +1422,31 @@ it, pointed at any server that speaks the contract:
 | `preview` | `GET /v1/preview?path=&format=&limit=` | Arrow IPC |
 | `scan` (a grid window) | `GET /v1/rows?path=&format=&offset=&limit=&sort=&desc=&filter=&cols=` | Arrow IPC, counts in `X-Lakeleto-*` headers |
 | `files` | `GET /v1/files?path=&format=` (protocol 1.9) | JSON |
+| `export` (a server's `GET /v1/export`, handed on) | `GET /v1/export?path=&format=&fmt=&sort=&desc=&filter=&cols=` | the export's bytes |
+| `export_head` (its `HEAD`) | `HEAD /v1/export?…`, the same query | its labels |
 | `query` / `query_capped` | `POST /v1/query` | Arrow IPC |
 | `query_stream` | `POST /v1/query` with `"stream": true` | Arrow IPC, read a message at a time |
 | `capabilities` | `GET /v1/engines`, once | JSON |
 | `metadata` | *(nothing — deliberately not served)* | — |
 
 So a server reading through another serves the grid: a window, its filters and its sort are the
-far server's, as are a filtered column's statistics. What the client checks:
+far server's, as are a filtered column's statistics and its exports. What the client checks:
 
 - **A window is refused before it is sent if the wire would carry it as another.** A filter on a
   column whose name holds `:`, a column to show whose name holds `,`, and a window of no rows or
-  more than the most a server returns (which it would clamp) never leave the machine. An export
-  reads a table through one window past that cap, so an export through a remote engine is still
-  refused, `501`.
+  more than the most a server returns (which it would clamp) never leave the machine.
+- **An export is the far server's, handed on whole or not at all.** No window can carry one, so
+  `GET /v1/export` asks the far server for its own export of the view: the path as this server
+  resolved it, the format asked for (`jsonl` as `ndjson`), the sort, filters and columns, and no
+  offset or limit. It is read under the lower of this server's 512 MiB and the remote engine's 256
+  MiB, and an export past it is a `413`, never its first bytes. The far server's `ETag`,
+  `lakeleto-mart` and `lakeleto-provenance` come through, so a dashboard following a mart there
+  reads it only when it moved; nothing else it sends does, and the media type is the one this
+  server names for the format. `HEAD` asks the far server's `HEAD`, reading no row. What the far
+  server refuses, its `413` included, is a `502` carrying its message, as on every route through a
+  remote engine. The rows an export holds are the far server's to cap, at its own
+  `limits.max_export_rows`, which `/v1/engines` here states. A saved query's export is still
+  refused through a remote engine: nothing says when the far server cut a query's answer.
 - **A window's counts must agree with its rows.** A missing or unreadable `X-Lakeleto-*` count is
   an error, as is a body holding other than the rows its header says, or more than were asked.
 - **Statistics with filters carry no `scan_limit`**: `/v1/stats` takes none, so the far server

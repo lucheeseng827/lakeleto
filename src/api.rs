@@ -1413,9 +1413,13 @@ struct RowsWindow {
 /// the same reason.
 #[derive(Serialize)]
 struct Limits {
-    /// Max rows `GET /v1/export` will render ([`EXPORT_CAP`]).
-    max_export_rows: usize,
+    /// Max rows `GET /v1/export` will render ([`EXPORT_CAP`]). Through a remote engine, the far
+    /// server's, which writes the export; absent when it does not say, since no number here would
+    /// be the one an export stops at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_export_rows: Option<usize>,
     /// Max bytes that rendered export may occupy before it is refused ([`MAX_EXPORT_BYTES`]).
+    /// Through a remote engine, the lowest of that, the far server's, and the engine's own cap.
     max_export_bytes: usize,
     /// Max rows `POST /v1/query` will return ([`QUERY_CAP`]).
     max_query_rows: usize,
@@ -1580,13 +1584,23 @@ async fn healthz() -> &'static str {
 async fn engines(State(st): State<AppState>) -> Result<Json<EnginesResponse>, ApiError> {
     // Asked on a blocking worker: a remote engine answers by asking its server.
     let registry = st.engines.clone();
-    let (engine, engines) = blocking(move || {
+    let ctx = st.ctx();
+    let (engine, engines, export) = blocking(move || {
         let engines: Vec<Capabilities> = registry
             .engines()
             .iter()
             .map(|engine| engine.capabilities())
             .collect();
-        Ok((engines[0].clone(), engines))
+        // An export is scanned by the read engine; through a remote one, the far server writes it,
+        // and holds it to its own limits, and the engine reads it under its own byte cap.
+        let export = match registry.engines()[0].peer() {
+            Some(peer) => {
+                let far = peer.export_limits(&ctx);
+                (far.max_rows, far.max_bytes.min(MAX_EXPORT_BYTES))
+            }
+            None => (Some(EXPORT_CAP), MAX_EXPORT_BYTES),
+        };
+        Ok((engines[0].clone(), engines, export))
     })
     .await?;
     Ok(Json(EnginesResponse {
@@ -1597,8 +1611,8 @@ async fn engines(State(st): State<AppState>) -> Result<Json<EnginesResponse>, Ap
         sql_available: st.engines.has_sql(),
         ee: cfg!(feature = "ee"),
         limits: Limits {
-            max_export_rows: EXPORT_CAP,
-            max_export_bytes: MAX_EXPORT_BYTES,
+            max_export_rows: export.0,
+            max_export_bytes: export.1,
             max_query_rows: QUERY_CAP,
             default_query_rows: QUERY_DEFAULT_LIMIT,
             max_run_rows: WORKSPACE_RUN_CAP,
@@ -2360,6 +2374,9 @@ async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Resp
 }
 
 /// `GET /v1/export` — the current view (same sort/filter) as a downloadable CSV/JSON/Parquet.
+///
+/// Through a remote engine, the far server's own export of the view, handed on whole or refused
+/// ([`crate::engine::Peer::export`]): no window holds a whole table.
 async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     let mut params = parse_scan_params(&q.unwrap_or_default())?;
     let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
@@ -2387,6 +2404,17 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     let exported = blocking(move || {
         let _permit = permit;
         let engine = registry.resolve(Need::Scan(&source, &spec))?;
+        // Read through another server: that server's export, as it wrote it and with what it says
+        // of its table, read whole or refused. A window holds at most a few thousand rows, so the
+        // rows cannot come through one; and the table is that server's, so are its labels. It is
+        // asked in the format this export names (`jsonl` as `ndjson`), so the media type said
+        // here is the one asked for, never one the other server sends.
+        if let Some(peer) = engine.peer() {
+            let (mime, ext) = export_kind(&fmt);
+            let mut far = peer.export(&ctx, &source, &spec, ext, MAX_EXPORT_BYTES)?;
+            let body = std::mem::take(&mut far.body);
+            return Ok((body, mime, ext, ExportLabels::of_peer(far)));
+        }
         // Before the rows, as a `HEAD` tells them. A promotion landing in between makes a
         // validator that names these rows' version under a later generation, which the next
         // `HEAD` differs from: a client reads once more, and never keeps rows it should not.
@@ -2419,6 +2447,9 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
 /// What only reading finds, it does not: an export the `GET` would refuse as too large, a
 /// filter on a column the table lacks, an object missing from a store. Its `HEAD` answers, and
 /// the `GET` refuses.
+///
+/// Through a remote engine, the far server's `HEAD` answers, with its labels: the table is that
+/// server's to look for.
 async fn export_head(
     State(st): State<AppState>,
     RawQuery(q): RawQuery,
@@ -2430,9 +2461,17 @@ async fn export_head(
     let (_, source) = st.confined(&params.path, &params.read)?;
     let spec = params.spec;
     let registry = st.engines.clone();
+    let ctx = st.ctx();
+    let (mime, ext) = export_kind(&fmt);
     let labels = blocking(move || {
         // The engine the `GET` would scan with: a source none here scans is refused here too.
-        registry.resolve(Need::Scan(&source, &spec))?;
+        let engine = registry.resolve(Need::Scan(&source, &spec))?;
+        // Read through another server: its `HEAD`, which says what its `GET` would, of a table
+        // only it reads. One request, no row read and no query place, as here.
+        if let Some(peer) = engine.peer() {
+            let far = peer.export_head(&ctx, &source, &spec, ext, MAX_EXPORT_BYTES)?;
+            return Ok(ExportLabels::of_peer(far));
+        }
         // A table on this machine's disk that is not there is a 404, as the `GET`'s read finds;
         // one look, no read. What is not a path here is not looked for: an object in a store, a
         // catalog's table, a database's, or a path left for a peer to resolve. The `GET` alone
@@ -2447,7 +2486,6 @@ async fn export_head(
         Ok::<_, EngineError>(export_labels(&source))
     })
     .await?;
-    let (mime, ext) = export_kind(&fmt);
     // No body, and a length it does not claim: an empty body of known size would be sent as
     // `content-length: 0`, which says the `GET`'s body is empty. One of unknown size sends none.
     let unsized_body = axum::body::Body::from_stream(futures::stream::empty::<
@@ -2465,6 +2503,18 @@ struct ExportLabels {
     mart: Option<String>,
     /// `ETag`, for a mart's version only: [`export_etag`].
     etag: Option<String>,
+}
+
+impl ExportLabels {
+    /// What another server said of its table beside its export ([`crate::engine::Peer`]): the
+    /// three labels, and nothing else it sent.
+    fn of_peer(far: crate::engine::PeerExport) -> Self {
+        ExportLabels {
+            provenance: far.provenance,
+            mart: far.mart,
+            etag: far.etag,
+        }
+    }
 }
 
 /// The [`ExportLabels`] of an export of `source`, after its read was let through (confined, and

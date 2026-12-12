@@ -397,8 +397,9 @@ that serves part of it. It calls `GET /v1/schema`, `GET /v1/profile` (JSON),
 `GET /v1/preview` + `POST /v1/query` (Arrow, the query streamed a batch at a time), and for the
 grid `GET /v1/rows` (a window: its filters, sort, page and columns), `GET /v1/stats` (a filtered
 column's statistics) and, from a server at protocol 1.9 or later, `GET /v1/files` (a table's
-files, bytes and last change). An export through it is still refused (`501`): it reads the table
-through one such window, and a server returns at most so many rows to one.
+files, bytes and last change). An export through it is the far server's own `GET /v1/export`,
+handed on whole (or refused, never cut) with its `ETag` and mart labels, since no window holds a
+whole table.
 
 A server need not serve all of it, and need not read files: **the server resolves its own
 refs**. With `--remote-url` set, Lakeleto does not resolve the path on your machine — it

@@ -42,6 +42,7 @@
 //! | `scan` | `GET /v1/rows?path=&format=&offset=&limit=&sort=&desc=&filter=&cols=` | **Arrow IPC stream**, counts in `X-Lakeleto-*` headers |
 //! | `stats` | `GET /v1/stats?path=&format=&filter=` | JSON [`TableProfile`] |
 //! | `files` | `GET /v1/files?path=&format=` (protocol `1.9`) | JSON [`TableFiles`] |
+//! | [`Peer::export`] / [`Peer::export_head`] | `GET`/`HEAD /v1/export?path=&format=&fmt=&sort=&desc=&filter=&cols=` | the export's bytes, read whole, and its labels |
 //!
 //! Rows travel as an uncompressed Arrow IPC **stream** ([`crate::render::to_arrow_ipc`] /
 //! [`crate::render::from_arrow_ipc`]), requested with
@@ -59,8 +60,8 @@ use std::sync::{Arc, Mutex};
 use arrow_array::RecordBatch;
 
 use super::{
-    Capabilities, Engine, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
-    ScanSpec, TableFiles, TableProfile, TableSchema,
+    Capabilities, Engine, FilterSpec, NamedSource, Peer, PeerExport, PeerLimits, ProfileOptions,
+    RowBatch, RowStream, ScanResult, ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -171,6 +172,23 @@ pub struct ServerInfo {
     /// Whether it runs SQL over files.
     #[serde(default)]
     pub sql_available: bool,
+    /// The bounds it keeps to. `None` from a server that states none.
+    #[serde(default)]
+    pub limits: Option<ServerLimits>,
+}
+
+/// The part of a server's `limits` (at `GET /v1/engines`) a client acts on: what its export
+/// holds. Each is `None` where it is not said, as a hosted plane, which serves no export, says
+/// neither.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[non_exhaustive]
+pub struct ServerLimits {
+    /// The most rows its `GET /v1/export` holds, which it stops at without saying so.
+    #[serde(default)]
+    pub max_export_rows: Option<usize>,
+    /// The most bytes its export may be before it is refused.
+    #[serde(default)]
+    pub max_export_bytes: Option<usize>,
 }
 
 /// A client for a server speaking the Lakeleto `/v1/*` HTTP contract (`lakeleto serve`).
@@ -288,9 +306,20 @@ impl RemoteEngine {
         req: reqwest::blocking::RequestBuilder,
         url: &str,
     ) -> Result<reqwest::blocking::Response> {
+        self.open_within(ctx, req, url, self.max_response_bytes)
+    }
+
+    /// [`Self::open`] under `cap` bytes, in place of [`Self::max_response_bytes`]: for an export,
+    /// whose cap is also the asking server's own.
+    fn open_within(
+        &self,
+        ctx: &RequestContext,
+        req: reqwest::blocking::RequestBuilder,
+        url: &str,
+        cap: usize,
+    ) -> Result<reqwest::blocking::Response> {
         // Never open a connection for work whose answer is already unwanted.
         ctx.check()?;
-        let cap = self.max_response_bytes;
         // A deadline becomes the request's own timeout, so it bounds the network wait rather
         // than only being noticed once the bytes are already back. `remaining()` is recomputed
         // per request, which is what makes an absolute deadline shared across several calls
@@ -329,7 +358,7 @@ impl RemoteEngine {
         if status.is_success() {
             return Ok(resp);
         }
-        let body = self.read_body(ctx, resp, url)?;
+        let body = self.read_body_within(ctx, resp, url, cap)?;
         let msg = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
@@ -341,10 +370,20 @@ impl RemoteEngine {
     fn read_body(
         &self,
         ctx: &RequestContext,
-        mut resp: reqwest::blocking::Response,
+        resp: reqwest::blocking::Response,
         url: &str,
     ) -> Result<Vec<u8>> {
-        let cap = self.max_response_bytes;
+        self.read_body_within(ctx, resp, url, self.max_response_bytes)
+    }
+
+    /// [`Self::read_body`] under `cap` bytes ([`Self::open_within`]).
+    fn read_body_within(
+        &self,
+        ctx: &RequestContext,
+        mut resp: reqwest::blocking::Response,
+        url: &str,
+        cap: usize,
+    ) -> Result<Vec<u8>> {
         // One byte past the cap is exactly enough to tell "at the limit" from "over it", and
         // stops the transfer there rather than draining whatever the peer wants to send.
         let mut body = Vec::new();
@@ -410,6 +449,55 @@ impl RemoteEngine {
         let body = self.send(ctx, req, &url)?;
         crate::render::from_arrow_ipc(&body)
             .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))
+    }
+
+    /// `GET` (or, with `head`, `HEAD`) `/v1/export` of `source` as `view` shows it, in `fmt`:
+    /// one request, whose body is read whole under the lower of `max_bytes` and this client's
+    /// cap, and whose labels are taken from the same answer. Only the labels [`PeerExport`]
+    /// names are kept: nothing else the server sends reaches the asking server's client.
+    fn export_exchange(
+        &self,
+        ctx: &RequestContext,
+        head: bool,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport> {
+        refuse_database_source(source)?;
+        let view = crate::protocol::encode_export_query(view)?;
+        let cap = max_bytes.min(self.max_response_bytes);
+        let url = self.url("v1/export");
+        let req = if head {
+            self.client.head(&url)
+        } else {
+            self.client.get(&url)
+        };
+        let req = req
+            .query(&wire_params(source))
+            .query(&[("fmt", fmt)])
+            .query(&view);
+        let resp = self.open_within(ctx, req, &url, cap)?;
+        let label = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let etag = label("etag");
+        let mart = label(crate::protocol::MART_HEADER);
+        let provenance = label(crate::protocol::PROVENANCE_HEADER);
+        let body = if head {
+            Vec::new()
+        } else {
+            self.read_body_within(ctx, resp, &url, cap)?
+        };
+        Ok(PeerExport {
+            body,
+            etag,
+            mart,
+            provenance,
+        })
     }
 
     /// `GET /v1/rows`: a grid window, its rows as an Arrow IPC stream and its counts as
@@ -1051,5 +1139,65 @@ impl Engine for RemoteEngine {
             .filter(|(key, _)| *key == "filter")
             .collect();
         self.get_json(ctx, "v1/stats", source, &params)
+    }
+
+    /// This engine reads through a server, which writes its own exports: [`Peer`].
+    fn peer(&self) -> Option<&dyn Peer> {
+        Some(self)
+    }
+}
+
+/// A server reading through this engine hands on its server's export as that server wrote it,
+/// rather than read the rows through a window: a window holds at most
+/// [`crate::protocol::ROWS_MAX_LIMIT`] rows, and an export is the whole view.
+///
+/// | method | request | response |
+/// |---|---|---|
+/// | `export` | `GET /v1/export?path=&format=&fmt=&sort=&desc=&filter=&cols=` | the export's bytes, read whole under the cap |
+/// | `export_head` | `HEAD /v1/export?…`, the same query | its labels, no body |
+/// | `export_limits` | `GET /v1/engines`, once ([`RemoteEngine::server`]) | `limits.max_export_rows` and `max_export_bytes` |
+impl Peer for RemoteEngine {
+    fn export(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport> {
+        self.export_exchange(ctx, false, source, view, fmt, max_bytes)
+    }
+
+    fn export_head(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport> {
+        self.export_exchange(ctx, true, source, view, fmt, max_bytes)
+    }
+
+    /// What the server states, asked as [`Engine::capabilities`] asks it: once, waiting no more
+    /// than [`CAPABILITIES_TIMEOUT`]. A server that does not answer, or states no row limit, has
+    /// none known; the bytes are then this client's cap alone.
+    fn export_limits(&self, ctx: &RequestContext) -> PeerLimits {
+        let wait = ctx
+            .remaining()
+            .map_or(CAPABILITIES_TIMEOUT, |left| left.min(CAPABILITIES_TIMEOUT));
+        let stated = self
+            .server(&ctx.clone().with_timeout(wait))
+            .ok()
+            .and_then(|server| server.limits.clone())
+            .unwrap_or_default();
+        PeerLimits {
+            max_rows: stated.max_export_rows,
+            max_bytes: stated
+                .max_export_bytes
+                .map_or(self.max_response_bytes, |bytes| {
+                    bytes.min(self.max_response_bytes)
+                }),
+        }
     }
 }

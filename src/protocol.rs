@@ -349,6 +349,24 @@ pub fn encode_scan_query(
     Ok(pairs)
 }
 
+/// The query pairs of an export of `view` (`GET /v1/export`): its sort, filters and columns, as
+/// [`encode_scan_query`] writes them and refuses what the grammar cannot carry, and no window:
+/// an export is the whole view, its rows bounded by the server that writes it. `view`'s `offset`
+/// and `limit` are not read.
+pub fn encode_export_query(
+    view: &crate::engine::ScanSpec,
+) -> crate::error::Result<Vec<(&'static str, String)>> {
+    // A window of one row, which every server serves, so that only the view is checked.
+    let one = crate::engine::ScanSpec {
+        offset: 0,
+        limit: 1,
+        ..view.clone()
+    };
+    let mut pairs = encode_scan_query(&one)?;
+    pairs.retain(|(key, _)| *key != "offset" && *key != "limit");
+    Ok(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +531,43 @@ mod tests {
         let pairs = encode_scan_query(&spec).unwrap();
         assert!(pairs.contains(&("sort", "a:b,c".to_string())));
         assert!(!pairs.iter().any(|(k, _)| *k == "cols"));
+    }
+
+    /// An export carries the view and no window, whatever window it was read through: an export
+    /// is a whole view, which a window past the most a server serves cannot ask for. What the
+    /// grammar cannot carry is refused as a window's is.
+    #[test]
+    fn an_export_carries_the_view_and_no_window() {
+        use crate::engine::{FilterOp, ScanSpec, SortSpec};
+        let view = ScanSpec {
+            offset: 7,
+            limit: 1_000_000,
+            sort: Some(SortSpec {
+                column: "n".to_string(),
+                descending: true,
+            }),
+            filters: vec![filter("city", FilterOp::Ne, "St. Louis, MO: east")],
+            projection: Some(vec!["id".to_string(), "sold at".to_string()]),
+        };
+        let pairs = encode_export_query(&view).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("sort", "n".to_string()),
+                ("desc", "true".to_string()),
+                ("filter", "city:ne:St. Louis, MO: east".to_string()),
+                ("cols", "id,sold at".to_string()),
+            ]
+        );
+        // No limit at all is no window either.
+        let whole = ScanSpec::default();
+        assert_eq!(encode_export_query(&whole).unwrap(), vec![]);
+        let refused = ScanSpec {
+            filters: vec![filter("a:b", FilterOp::Eq, "1")],
+            ..ScanSpec::default()
+        };
+        let err = encode_export_query(&refused).unwrap_err().to_string();
+        assert!(err.contains("`a:b`"), "{err}");
     }
 
     #[test]

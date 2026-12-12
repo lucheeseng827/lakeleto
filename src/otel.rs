@@ -37,8 +37,8 @@ use serde_json::{json, Value};
 use crate::context::RequestContext;
 use crate::engine::registry::EngineRegistry;
 use crate::engine::{
-    Capabilities, Engine, FilterSpec, NamedSource, ProfileOptions, RowBatch, RowStream, ScanResult,
-    ScanSpec, TableFiles, TableProfile, TableSchema,
+    Capabilities, Engine, FilterSpec, NamedSource, Peer, PeerExport, PeerLimits, ProfileOptions,
+    RowBatch, RowStream, ScanResult, ScanSpec, TableFiles, TableProfile, TableSchema,
 };
 use crate::error::{EngineError, Result};
 use crate::source::Source;
@@ -903,6 +903,66 @@ impl Engine for Traced {
         self.run(ctx, "stats", |ctx| {
             self.inner.stats(ctx, source, filters, scan_limit)
         })
+    }
+
+    /// This wrapper, when the engine it wraps has a peer: a call to the peer is an engine call
+    /// like the others, and recorded as one.
+    fn peer(&self) -> Option<&dyn Peer> {
+        self.inner.peer().map(|_| self as &dyn Peer)
+    }
+}
+
+impl Traced {
+    /// The peer of the engine this wraps. Reached only through [`Traced::peer`], which is `Some`
+    /// only when the engine has one.
+    fn inner_peer(&self) -> Result<&dyn Peer> {
+        self.inner
+            .peer()
+            .ok_or_else(|| EngineError::UnsupportedOperation {
+                engine: self.inner.name().to_string(),
+                op: "read through a peer".to_string(),
+                hint: "this engine reads here".to_string(),
+            })
+    }
+}
+
+impl Peer for Traced {
+    fn export(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport> {
+        self.run(ctx, "export", |ctx| {
+            self.inner_peer()?.export(ctx, source, view, fmt, max_bytes)
+        })
+    }
+
+    fn export_head(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport> {
+        self.run(ctx, "export_head", |ctx| {
+            self.inner_peer()?
+                .export_head(ctx, source, view, fmt, max_bytes)
+        })
+    }
+
+    fn export_limits(&self, ctx: &RequestContext) -> PeerLimits {
+        // Infallible, as the engine's `capabilities` is, which is passed on untraced too.
+        match self.inner.peer() {
+            Some(peer) => peer.export_limits(ctx),
+            None => PeerLimits {
+                max_rows: None,
+                max_bytes: 0,
+            },
+        }
     }
 }
 

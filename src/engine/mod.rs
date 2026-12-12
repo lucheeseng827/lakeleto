@@ -565,6 +565,73 @@ pub trait Engine: Send + Sync {
     ) -> Result<TableProfile> {
         self.profile(ctx, source, scan_limit)
     }
+
+    /// The server this engine reads through, for what a server reading through it asks of that
+    /// server whole rather than through the methods above ([`Peer`]). Default: `None`, for an
+    /// engine that reads here.
+    fn peer(&self) -> Option<&dyn Peer> {
+        None
+    }
+}
+
+/// What a server reading through another asks that server for whole: an export, which reads a
+/// whole view, and no window the grid's grammar carries can ask for. Only the `remote` engine is
+/// one ([`Engine::peer`]).
+pub trait Peer: Send + Sync {
+    /// `GET /v1/export` of `source` as `view` shows it (its sort, filters and columns; never a
+    /// window, since an export is the whole view), in `fmt`: the bytes as the peer wrote them and
+    /// what it says of its table. Read whole under `max_bytes`, and under this client's own byte
+    /// cap, or refused: [`EngineError::TooLarge`] past either, never the first bytes. What the
+    /// peer refuses is refused with its message.
+    fn export(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport>;
+
+    /// `HEAD /v1/export`: what [`Peer::export`] would say of its table, and what the peer refuses
+    /// short of reading (an export it declares longer than `max_bytes` among them), with no body
+    /// read.
+    fn export_head(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        view: &ScanSpec,
+        fmt: &str,
+        max_bytes: usize,
+    ) -> Result<PeerExport>;
+
+    /// The most an export through this peer holds: what the peer states at `GET /v1/engines`, and
+    /// this client's own byte cap. Never an error: a peer that is down, or states nothing, has no
+    /// row limit known.
+    fn export_limits(&self, ctx: &RequestContext) -> PeerLimits;
+}
+
+/// A peer's export ([`Peer::export`]): its bytes, and the labels it sent beside them. Only these
+/// labels are kept; nothing else the peer sends is.
+#[derive(Debug, Clone, Default)]
+pub struct PeerExport {
+    /// The export, as the peer wrote it. Empty for a `HEAD`.
+    pub body: Vec<u8>,
+    /// Its `ETag`: the peer's validator for a mart's version.
+    pub etag: Option<String>,
+    /// Its [`crate::protocol::MART_HEADER`]: which mart version it is.
+    pub mart: Option<String>,
+    /// Its [`crate::protocol::PROVENANCE_HEADER`]: where a table Lakeleto wrote came from.
+    pub provenance: Option<String>,
+}
+
+/// The most an export through a peer holds ([`Peer::export_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerLimits {
+    /// The most rows the peer's export holds, which it stops at without saying so. `None` when
+    /// the peer does not say.
+    pub max_rows: Option<usize>,
+    /// The most bytes: the lower of what the peer states and what this client reads.
+    pub max_bytes: usize,
 }
 
 /// A comparison used by a column filter.

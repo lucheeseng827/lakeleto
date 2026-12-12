@@ -1633,10 +1633,10 @@ async fn a_window_whose_rows_add_up_past_any_count_is_refused() {
 }
 
 /// A server reading through another serves the grid's windows, the far server's own, and
-/// refuses an export, which reads a whole table through one window larger than a server serves,
-/// rather than export the first ten thousand rows as the whole table.
+/// hands on its export, which the far server writes whole: no window carries one, since a window
+/// holds at most ten thousand rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_server_reading_through_another_serves_its_windows_and_refuses_its_exports() {
+async fn a_server_reading_through_another_serves_its_windows_and_its_exports() {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -1690,17 +1690,35 @@ async fn a_server_reading_through_another_serves_its_windows_and_refuses_its_exp
     assert_eq!(got, want);
     assert_eq!(got["rows"].as_array().map(Vec::len), Some(4), "{got}");
 
-    let export =
-        serde_urlencoded::to_string([("path", path.to_str().unwrap()), ("format", "csv")]).unwrap();
-    let (status, err) = ask(format!("/v1/export?{export}")).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{err}");
-    assert!(
-        err["error"]
-            .as_str()
-            .unwrap()
-            .contains("a window of 1000000 rows"),
-        "{err}"
-    );
+    // The view as an NDJSON export, the far server's own: the sort, filter and columns, every row
+    // they keep and no window.
+    let export = serde_urlencoded::to_string([
+        ("path", path.to_str().unwrap()),
+        ("fmt", "ndjson"),
+        ("sort", "n"),
+        ("desc", "true"),
+        ("filter", "city:ne:St. Louis, MO: east"),
+        ("cols", "id,n,sold at"),
+    ])
+    .unwrap();
+    let r = near
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/export?{export}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let got = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    let url = format!("http://{far}/v1/export?{export}");
+    let want = tokio::task::spawn_blocking(move || reqwest::blocking::get(url).unwrap().bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, want);
     drop(near);
     drop_blocking(remote).await;
 }
@@ -2429,4 +2447,380 @@ async fn a_streamed_answer_whose_rows_add_up_past_any_count_ends_in_an_error() {
     })
     .await
     .unwrap();
+}
+
+/// `GET /v1/export` on a server that reads through a remote engine (`serve --remote-url`): the far
+/// server renders the export, whole or refused, and the near server hands it on. It answered
+/// `501` before: an export is no window a grid asks for.
+mod export_through_a_remote_engine {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use lakeleto::api::encode_query;
+    use tower::ServiceExt;
+
+    /// A server whose engines are one remote engine asking `far`, as `serve --remote-url` makes
+    /// one, with the client's byte cap `max_bytes` when given. Its blocking client may be neither
+    /// made nor dropped on the runtime's threads: it is made off them, and one reference leaked.
+    async fn near_to(far: std::net::SocketAddr, max_bytes: Option<usize>) -> axum::Router {
+        let remote: Arc<dyn Engine> = tokio::task::spawn_blocking(move || {
+            let engine = RemoteEngine::new(format!("http://{far}"), None);
+            let engine = match max_bytes {
+                Some(bytes) => engine.with_max_response_bytes(bytes),
+                None => engine,
+            };
+            Arc::new(engine) as Arc<dyn Engine>
+        })
+        .await
+        .unwrap();
+        std::mem::forget(remote.clone());
+        router(
+            EngineRegistry::new(remote.clone()).with_sql(remote),
+            10_000,
+            None,
+            None,
+            true,
+            store(),
+        )
+    }
+
+    async fn ask(app: axum::Router, method: &str, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    async fn ask_far(far: std::net::SocketAddr, uri: &str) -> (StatusCode, Vec<u8>) {
+        let resp = reqwest::get(format!("http://{far}{uri}")).await.unwrap();
+        (resp.status(), resp.bytes().await.unwrap().to_vec())
+    }
+
+    /// A query string's part, as a server reads it: `+` is a space, `%XX` a byte.
+    fn decode(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'+' => out.push(b' '),
+                b'%' if i + 2 < bytes.len() => {
+                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                    i += 2;
+                }
+                b => out.push(b),
+            }
+            i += 1;
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// The near server's export is the far server's, byte for byte, in each format and for a
+    /// sorted, filtered, narrowed view: the view travels, and no window does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn is_the_far_servers_own_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.parquet");
+        write_fixture(&path);
+        let far = serve(None).await;
+        let near = near_to(far, None).await;
+        let at = encode_query(&path.display().to_string());
+        let active = FilterSpec {
+            column: "active".to_string(),
+            op: FilterOp::Eq,
+            value: "true".to_string(),
+        };
+        let mut views = vec![
+            "fmt=csv".to_string(),
+            "fmt=ndjson&sort=id&desc=true".to_string(),
+            format!(
+                "fmt=csv&filter={}&cols=id,name",
+                encode_query(&active.to_wire())
+            ),
+        ];
+        // Parquet is written only by a build with `parquet-out`, as the release binaries are.
+        if cfg!(feature = "parquet-out") {
+            views.push("fmt=parquet".to_string());
+        }
+        for view in views {
+            let uri = format!("/v1/export?path={at}&{view}");
+            let (far_status, far_body) = ask_far(far, &uri).await;
+            assert_eq!(far_status, 200, "{view}: the far server exports it");
+            let (status, headers, body) = ask(near.clone(), "GET", &uri).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{view}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                body, far_body,
+                "{view}: the far server's export, as it rendered it"
+            );
+            assert!(header(&headers, "content-type").is_some(), "{view}");
+        }
+        // The narrowed CSV is the far server's view of it: the header and the two active rows.
+        let uri = format!("/v1/export?path={at}&fmt=csv&cols=id,name&sort=id");
+        let (_, _, body) = ask(near.clone(), "GET", &uri).await;
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(text.lines().next(), Some("id,name"), "{text}");
+        assert_eq!(text.lines().count(), 4, "a header and every row: {text}");
+        // Its `HEAD` answers as its `GET` does, with no body.
+        let (status, _, body) = ask(near, "HEAD", &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+    }
+
+    /// What the far server refuses, the near server refuses, saying what the far server said:
+    /// never an empty file, never a guess.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_from_the_far_server_comes_through_with_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nowhere.parquet");
+        let far = serve(None).await;
+        let near = near_to(far, None).await;
+        let uri = format!(
+            "/v1/export?path={}&fmt=csv",
+            encode_query(&missing.display().to_string())
+        );
+        let (far_status, far_body) = ask_far(far, &uri).await;
+        assert!(!far_status.is_success(), "the far server has no such table");
+        let far_said = serde_json::from_slice::<serde_json::Value>(&far_body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for method in ["GET", "HEAD"] {
+            let (status, _, body) = ask(near.clone(), method, &uri).await;
+            assert!(!status.is_success(), "{method}: {status}");
+            assert_ne!(
+                status,
+                StatusCode::NOT_IMPLEMENTED,
+                "{method}: an export is served now"
+            );
+            if method == "GET" {
+                let said = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert!(said.contains(&far_said), "{said} / {far_said}");
+            }
+        }
+    }
+
+    /// An export larger than the client may read is refused whole: a `413`, never its first
+    /// bytes, which would read as a shorter table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn past_the_clients_byte_cap_is_refused_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.parquet");
+        write_fixture(&path);
+        let far = serve(None).await;
+        let near = near_to(far, Some(64)).await;
+        let uri = format!(
+            "/v1/export?path={}&fmt=csv",
+            encode_query(&path.display().to_string())
+        );
+        let (_, far_body) = ask_far(far, &uri).await;
+        assert!(far_body.len() > 64, "the far export is over the cap");
+        let (status, _, body) = ask(near, "GET", &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(!body.starts_with(b"id,"), "no part of the export is sent");
+        // The export's answer is what was over the cap, not some other request the engine made.
+        let said = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(said.contains("v1/export"), "{said}");
+    }
+
+    /// A stand-in far server: its `/v1/engines` is a real server's with `limits` as given (absent
+    /// when `None`), and its export answers `body` with labels, keeping each query string asked.
+    async fn stand_in(
+        limits: Option<serde_json::Value>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let real = serve(None).await;
+        let mut engines: serde_json::Value = reqwest::get(format!("http://{real}/v1/engines"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        match limits {
+            Some(limits) => engines["limits"] = limits,
+            None => {
+                engines.as_object_mut().unwrap().remove("limits");
+            }
+        }
+        let app = axum::Router::new()
+            .route(
+                "/v1/engines",
+                axum::routing::get(move || {
+                    let engines = engines.clone();
+                    async move { axum::Json(engines) }
+                }),
+            )
+            .route(
+                "/v1/export",
+                axum::routing::get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                    let asked = asked.clone();
+                    async move {
+                        asked.lock().unwrap().push(q.unwrap_or_default());
+                        (
+                            [
+                                ("content-type", "text/csv"),
+                                ("etag", "W/\"far-7\""),
+                                (
+                                    lakeleto::protocol::MART_HEADER,
+                                    "version=\"v7\", state=\"promoted\"",
+                                ),
+                                (lakeleto::protocol::PROVENANCE_HEADER, "from=far"),
+                            ],
+                            "a,b\n1,2\n",
+                        )
+                    }
+                }),
+            );
+        serve_app(app).await
+    }
+
+    /// The near server hands on what the far server says of its table (a mart's version and
+    /// validator, where a table came from), for a dashboard's `HEAD` as for its `GET`; and asks
+    /// it for the view only, never a window. The path is resolved here, as every route through a
+    /// remote engine resolves it, and travels as resolved: a Parquet file, said so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hands_on_what_the_far_server_says_of_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.parquet");
+        write_fixture(&path);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let far = stand_in(None, asked.clone()).await;
+        let near = near_to(far, None).await;
+        let uri = format!(
+            "/v1/export?path={}&fmt=csv&sort=b&desc=true&filter=a%3Agt%3A0",
+            encode_query(&path.display().to_string())
+        );
+        for method in ["GET", "HEAD"] {
+            let (status, headers, body) = ask(near.clone(), method, &uri).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{method}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(header(&headers, "etag"), Some("W/\"far-7\""), "{method}");
+            assert_eq!(
+                header(&headers, lakeleto::protocol::MART_HEADER),
+                Some("version=\"v7\", state=\"promoted\""),
+                "{method}"
+            );
+            assert_eq!(
+                header(&headers, lakeleto::protocol::PROVENANCE_HEADER),
+                Some("from=far")
+            );
+            if method == "GET" {
+                assert_eq!(body, b"a,b\n1,2\n");
+            } else {
+                assert!(body.is_empty());
+            }
+        }
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "one request for each: {asked:?}");
+        for q in &asked {
+            let pairs: Vec<(String, String)> = q
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (decode(k), decode(v)))
+                .collect();
+            let get = |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("path"), Some(path.to_str().unwrap()), "{q}");
+            assert_eq!(get("format"), Some("parquet"), "{q}");
+            assert_eq!(get("fmt"), Some("csv"), "{q}");
+            assert_eq!(get("sort"), Some("b"), "{q}");
+            assert_eq!(get("desc"), Some("true"), "{q}");
+            assert_eq!(get("filter"), Some("a:gt:0"), "{q}");
+            assert_eq!(get("offset"), None, "no window: {q}");
+            assert_eq!(get("limit"), None, "no window: {q}");
+        }
+    }
+
+    /// The export limits the near server states are the ones its exports keep to: the far
+    /// server's rows, since it writes the export and stops at its own without saying so; and the
+    /// lowest of the byte caps on the way. No row limit at all when the far server states none, so
+    /// that no client trusts one, as a far server that does not answer states none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn states_the_limits_its_exports_keep_to() {
+        let engines_of = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let far = stand_in(
+            Some(serde_json::json!({ "max_export_rows": 5, "max_export_bytes": 1000 })),
+            asked.clone(),
+        )
+        .await;
+        let (status, _, body) = ask(near_to(far, None).await, "GET", "/v1/engines").await;
+        assert_eq!(status, StatusCode::OK);
+        let limits = engines_of(&body)["limits"].clone();
+        assert_eq!(limits["max_export_rows"], 5, "{limits}");
+        assert_eq!(limits["max_export_bytes"], 1000, "{limits}");
+
+        // A far server that states no limits, read in full: its formats are the near server's.
+        let cap = 1024 * 1024;
+        let silent = stand_in(None, asked).await;
+        let far_engines: serde_json::Value = reqwest::get(format!("http://{silent}/v1/engines"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (_, _, body) = ask(near_to(silent, Some(cap)).await, "GET", "/v1/engines").await;
+        let near_engines = engines_of(&body);
+        assert_eq!(
+            near_engines["engine"]["formats"], far_engines["engine"]["formats"],
+            "the near server read the far server's answer"
+        );
+        let limits = near_engines["limits"].clone();
+        assert!(limits.get("max_export_rows").is_none(), "{limits}");
+        assert_eq!(
+            limits["max_export_bytes"], cap,
+            "the client's own cap: {limits}"
+        );
+
+        // One that does not answer at all: no rows known, and the route still answers.
+        let gone = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let (status, _, body) = ask(near_to(gone, Some(cap)).await, "GET", "/v1/engines").await;
+        assert_eq!(status, StatusCode::OK);
+        let limits = engines_of(&body)["limits"].clone();
+        assert!(limits.get("max_export_rows").is_none(), "{limits}");
+        assert_eq!(limits["max_export_bytes"], cap, "{limits}");
+    }
 }

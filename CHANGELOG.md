@@ -301,8 +301,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where before a window through it answered `501` and its files were unknown.
   - A window the wire would carry as another is refused before anything is sent: a filter on a
     column whose name holds `:`, a column to show whose name holds `,`, and a window of no rows or
-    past the most a server returns, which it would clamp. So an export through a remote engine,
-    which reads the table through one such window, is still refused (`501`).
+    past the most a server returns, which it would clamp.
   - A window's counts must agree with its rows: a missing or unreadable `X-Lakeleto-*` count, or a
     body holding other rows than its header says, is an error.
   - Statistics with filters carry no `scan_limit`: the far server profiles every row they keep.
@@ -311,6 +310,23 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     1.9 is not asked, and `check --remote-url` gates on the files only when they are known.
   - A table's metadata is deliberately not served: nothing reads it through a remote engine, and
     its columns, statistics and notes name columns a column grant could not reliably withhold.
+- **A server reading through another hands on its exports (`--remote-url`).** `GET` and
+  `HEAD /v1/export` answered `501` through a remote engine, since an export read the whole view
+  through one window and a window holds at most 10,000 rows. Now the far server writes the
+  export and this server hands it on.
+  - One request for the view: the path as this server resolved it, the format asked for, the
+    sort, filters and columns, and no window. It is read whole under the lower of the 512 MiB
+    export cap and the remote engine's 256 MiB, and past it is a `413`, never the first bytes.
+  - The far server's `ETag`, `lakeleto-mart` and `lakeleto-provenance` come through, so a
+    dashboard following a mart there reads it only when it moved. Nothing else the far server
+    sends does: the media type is the one named for the format.
+  - `HEAD` asks the far server's `HEAD` and reads no row. A refusal from the far server is a
+    `502` carrying its message, as on every route through a remote engine.
+  - `/v1/engines` states the far server's `limits.max_export_rows`, the rows its export stops
+    at without saying, and leaves it out when the far server does not say it (so the web app
+    writes no dagpane manifest it cannot bound); `max_export_bytes` is the lowest cap on the way.
+  - A saved query's export is still refused through a remote engine: nothing says when the far
+    server cut a query's answer.
 - **A query through a remote engine streams.** `query_stream` reads the answer a message at a time
   and hands each batch over as it arrives, so a server reading through another frees its query
   place once the plan opens. It is held as the buffered read is: under the request's deadline and
