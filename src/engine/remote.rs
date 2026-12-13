@@ -102,6 +102,11 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// this is reported as capabilities unknown rather than holding up the caller.
 const CAPABILITIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The most of a refusal's body read for the server's message. A message is a sentence; a body
+/// past this is not one, and the refusal says its status instead. Apart from the response cap,
+/// which holds what was asked for: a refusal says what the server said however small that cap.
+const REFUSAL_BODY_BYTES: usize = 64 * 1024;
+
 /// The `?path=` / `?format=` pair every `/v1/*` read takes — with `format` **omitted** when the
 /// client never resolved one.
 ///
@@ -299,7 +304,7 @@ impl RemoteEngine {
 
     /// Send, and hand back a response whose status is a success with its body still unread:
     /// [`Self::exchange`] reads it whole, and [`Engine::query_stream`] a message at a time. A
-    /// failure status is read here, under the byte cap, for the server's own message.
+    /// failure status is read here for the server's own message ([`Self::refusal`]).
     fn open(
         &self,
         ctx: &RequestContext,
@@ -317,6 +322,19 @@ impl RemoteEngine {
         req: reqwest::blocking::RequestBuilder,
         url: &str,
         cap: usize,
+    ) -> Result<reqwest::blocking::Response> {
+        let resp = self.dispatch(ctx, req, url)?;
+        self.accept(ctx, resp, url, cap)
+    }
+
+    /// Send, under the context's deadline and in its trace, and hand back whatever the server
+    /// answered, its status unread: [`Self::open_within`] judges it, and an export's `HEAD` looks
+    /// at it first.
+    fn dispatch(
+        &self,
+        ctx: &RequestContext,
+        req: reqwest::blocking::RequestBuilder,
+        url: &str,
     ) -> Result<reqwest::blocking::Response> {
         // Never open a connection for work whose answer is already unwanted.
         ctx.check()?;
@@ -346,7 +364,22 @@ impl RemoteEngine {
             }
             EngineError::Remote(format!("request to {url} failed: {e}"))
         })?;
-        let status = resp.status();
+        Ok(resp)
+    }
+
+    /// `resp` if it is a success no larger, by what it declares, than `cap` bytes, its body
+    /// unread; otherwise why not. A refusal is the server's ([`Self::refusal`]) whatever its
+    /// length: the cap holds an answer, and a refusal is none.
+    fn accept(
+        &self,
+        ctx: &RequestContext,
+        resp: reqwest::blocking::Response,
+        url: &str,
+        cap: usize,
+    ) -> Result<reqwest::blocking::Response> {
+        if !resp.status().is_success() {
+            return Err(self.refusal(ctx, resp, url));
+        }
         if let Some(declared) = resp.content_length() {
             if declared > cap as u64 {
                 return Err(EngineError::TooLarge(format!(
@@ -355,15 +388,34 @@ impl RemoteEngine {
                 )));
             }
         }
-        if status.is_success() {
-            return Ok(resp);
+        Ok(resp)
+    }
+
+    /// A refusal, saying what the server said: the `error` of its JSON body, read up to
+    /// [`REFUSAL_BODY_BYTES`], or its status where the body says nothing readable (none, not
+    /// JSON, past the budget, or cut off). Cancelled, if the deadline passed while reading it.
+    fn refusal(
+        &self,
+        ctx: &RequestContext,
+        mut resp: reqwest::blocking::Response,
+        url: &str,
+    ) -> EngineError {
+        let status = resp.status();
+        let mut body = Vec::new();
+        let read = (&mut resp)
+            .take(REFUSAL_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut body);
+        if read.is_err() {
+            if let Err(cancelled) = ctx.check() {
+                return cancelled;
+            }
         }
-        let body = self.read_body_within(ctx, resp, url, cap)?;
-        let msg = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
+        let msg = (read.is_ok() && body.len() <= REFUSAL_BODY_BYTES)
+            .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
+            .flatten()
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
             .unwrap_or_else(|| format!("HTTP {status}"));
-        Err(EngineError::Remote(format!("{url}: {msg}")))
+        EngineError::Remote(format!("{url}: {msg}"))
     }
 
     /// A response's whole body, read under the byte cap.
@@ -451,6 +503,27 @@ impl RemoteEngine {
             .map_err(|e| EngineError::Remote(format!("decoding Arrow stream from {url}: {e}")))
     }
 
+    /// Whether the server answers `HEAD /v1/export` without running the export: protocol `1.7`
+    /// or later. One that says an earlier protocol, or none, or cannot be asked within
+    /// [`CAPABILITIES_TIMEOUT`] (it has no `/v1/engines`, say), is taken as one from before. Only
+    /// a deadline that passed, or a caller that cancelled, is an error.
+    fn answers_export_head(&self, ctx: &RequestContext) -> Result<bool> {
+        let wait = ctx
+            .remaining()
+            .map_or(CAPABILITIES_TIMEOUT, |left| left.min(CAPABILITIES_TIMEOUT));
+        match self.server(&ctx.clone().with_timeout(wait)) {
+            Ok(server) => Ok(server
+                .protocol
+                .as_deref()
+                .and_then(crate::protocol::parse)
+                .is_some_and(|version| version >= (1, 7))),
+            Err(_) => {
+                ctx.check()?;
+                Ok(false)
+            }
+        }
+    }
+
     /// `GET` (or, with `head`, `HEAD`) `/v1/export` of `source` as `view` shows it, in `fmt`:
     /// one request, whose body is read whole under the lower of `max_bytes` and this client's
     /// cap, and whose labels are taken from the same answer. Only the labels [`PeerExport`]
@@ -477,7 +550,20 @@ impl RemoteEngine {
             .query(&wire_params(source))
             .query(&[("fmt", fmt)])
             .query(&view);
-        let resp = self.open_within(ctx, req, &url, cap)?;
+        let resp = self.dispatch(ctx, req, &url)?;
+        // A server that refuses the method (`405`, or `501`, as a proxy in front of one may) has
+        // said nothing of its table: no labels, as a dashboard takes such a refusal, rather than
+        // a failure that would stop its refresh. A `501` is read so whatever it meant (a server
+        // also says it of a table no engine there scans): the `GET` says which. Any other
+        // refusal is the server's own.
+        let refused_method = matches!(
+            resp.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+        );
+        if head && refused_method {
+            return Ok(PeerExport::default());
+        }
+        let resp = self.accept(ctx, resp, &url, cap)?;
         let label = |name: &str| {
             resp.headers()
                 .get(name)
@@ -1154,7 +1240,7 @@ impl Engine for RemoteEngine {
 /// | method | request | response |
 /// |---|---|---|
 /// | `export` | `GET /v1/export?path=&format=&fmt=&sort=&desc=&filter=&cols=` | the export's bytes, read whole under the cap |
-/// | `export_head` | `HEAD /v1/export?…`, the same query | its labels, no body |
+/// | `export_head` | `HEAD /v1/export?…`, the same query, of a server at protocol `1.7` or later | its labels, no body; none from an older server, or one that refuses the method (`405`, `501`) |
 /// | `export_limits` | `GET /v1/engines`, once ([`RemoteEngine::server`]) | `limits.max_export_rows` and `max_export_bytes` |
 impl Peer for RemoteEngine {
     fn export(
@@ -1168,6 +1254,10 @@ impl Peer for RemoteEngine {
         self.export_exchange(ctx, false, source, view, fmt, max_bytes)
     }
 
+    /// Asked only of a server that answers it ([`Self::answers_export_head`]). One from before
+    /// ran the whole export for a `HEAD`, so it is not asked, and the answer has no labels, which
+    /// a dashboard reads as "it may have moved", and reads the rows. What this client refuses of
+    /// any request it refuses first, before asking the server anything.
     fn export_head(
         &self,
         ctx: &RequestContext,
@@ -1176,6 +1266,11 @@ impl Peer for RemoteEngine {
         fmt: &str,
         max_bytes: usize,
     ) -> Result<PeerExport> {
+        refuse_database_source(source)?;
+        crate::protocol::encode_export_query(view)?;
+        if !self.answers_export_head(ctx)? {
+            return Ok(PeerExport::default());
+        }
         self.export_exchange(ctx, true, source, view, fmt, max_bytes)
     }
 

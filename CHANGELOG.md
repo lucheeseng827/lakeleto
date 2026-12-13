@@ -320,8 +320,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The far server's `ETag`, `lakeleto-mart` and `lakeleto-provenance` come through, so a
     dashboard following a mart there reads it only when it moved. Nothing else the far server
     sends does: the media type is the one named for the format.
-  - `HEAD` asks the far server's `HEAD` and reads no row. A refusal from the far server is a
-    `502` carrying its message, as on every route through a remote engine.
+  - `HEAD` asks the far server's `HEAD` and reads no row. A far server from before protocol 1.7
+    (or one that does not say, or cannot be asked) ran the whole export for a `HEAD`, so it is
+    not asked, and one that refuses the method (`405`, `501`) has said nothing: either way the
+    answer is a `200` with no `ETag`, which a dashboard reads as "it may have moved".
+  - A refusal from the far server is a `502` carrying its message, as on every route through a
+    remote engine, however small the client's byte cap: a refusal's body is read under its own
+    64 KiB, so one longer than the cap is no longer taken for a `413`.
   - `/v1/engines` states the far server's `limits.max_export_rows`, the rows its export stops
     at without saying, and leaves it out when the far server does not say it (so the web app
     writes no dagpane manifest it cannot bound); `max_export_bytes` is the lowest cap on the way.

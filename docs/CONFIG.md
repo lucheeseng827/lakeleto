@@ -1423,7 +1423,7 @@ it, pointed at any server that speaks the contract:
 | `scan` (a grid window) | `GET /v1/rows?path=&format=&offset=&limit=&sort=&desc=&filter=&cols=` | Arrow IPC, counts in `X-Lakeleto-*` headers |
 | `files` | `GET /v1/files?path=&format=` (protocol 1.9) | JSON |
 | `export` (a server's `GET /v1/export`, handed on) | `GET /v1/export?path=&format=&fmt=&sort=&desc=&filter=&cols=` | the export's bytes |
-| `export_head` (its `HEAD`) | `HEAD /v1/export?…`, the same query | its labels |
+| `export_head` (its `HEAD`) | `HEAD /v1/export?…`, the same query, of a server at protocol 1.7 or later | its labels; none from an older server, or one that refuses the method |
 | `query` / `query_capped` | `POST /v1/query` | Arrow IPC |
 | `query_stream` | `POST /v1/query` with `"stream": true` | Arrow IPC, read a message at a time |
 | `capabilities` | `GET /v1/engines`, once | JSON |
@@ -1442,9 +1442,13 @@ far server's, as are a filtered column's statistics and its exports. What the cl
   MiB, and an export past it is a `413`, never its first bytes. The far server's `ETag`,
   `lakeleto-mart` and `lakeleto-provenance` come through, so a dashboard following a mart there
   reads it only when it moved; nothing else it sends does, and the media type is the one this
-  server names for the format. `HEAD` asks the far server's `HEAD`, reading no row. What the far
-  server refuses, its `413` included, is a `502` carrying its message, as on every route through a
-  remote engine. The rows an export holds are the far server's to cap, at its own
+  server names for the format. `HEAD` asks the far server's `HEAD`, reading no row; a far server
+  from before protocol 1.7 (or one that does not say, or cannot be asked) is not asked, since its
+  `HEAD` ran the whole export, and one that refuses the method (`405`, `501`) has said nothing.
+  Either way the `HEAD` here is a `200` with no `ETag`, and a dashboard reads the rows. What the
+  far server refuses, its `413` included, is a `502` carrying its message, as on every route
+  through a remote engine, whatever the byte cap: a refusal's body is read under its own 64 KiB.
+  The rows an export holds are the far server's to cap, at its own
   `limits.max_export_rows`, which `/v1/engines` here states. A saved query's export is still
   refused through a remote engine: nothing says when the far server cut a query's answer.
 - **A window's counts must agree with its rows.** A missing or unreadable `X-Lakeleto-*` count is

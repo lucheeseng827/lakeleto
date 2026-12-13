@@ -594,7 +594,8 @@ pub trait Peer: Send + Sync {
 
     /// `HEAD /v1/export`: what [`Peer::export`] would say of its table, and what the peer refuses
     /// short of reading (an export it declares longer than `max_bytes` among them), with no body
-    /// read.
+    /// read. No labels at all where the peer cannot say without running the export, or refuses to
+    /// be asked: a validator is never required, and its absence means "read the rows".
     fn export_head(
         &self,
         ctx: &RequestContext,

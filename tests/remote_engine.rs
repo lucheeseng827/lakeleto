@@ -612,6 +612,33 @@ fn a_database_source_is_refused_before_it_can_reach_a_peer() {
                 .err()
                 .expect("query must refuse a database source"),
         );
+        // An export through the server, and its `HEAD`, which asks the server nothing first.
+        let everything = ScanSpec {
+            limit: 1,
+            ..Default::default()
+        };
+        failures.push(
+            lakeleto::engine::Peer::export(
+                &engine,
+                &RequestContext::detached(),
+                source,
+                &everything,
+                "csv",
+                1024,
+            )
+            .expect_err("export must refuse a database source"),
+        );
+        failures.push(
+            lakeleto::engine::Peer::export_head(
+                &engine,
+                &RequestContext::detached(),
+                source,
+                &everything,
+                "csv",
+                1024,
+            )
+            .expect_err("export_head must refuse a database source"),
+        );
 
         for err in failures {
             let msg = err.to_string();
@@ -2655,12 +2682,46 @@ mod export_through_a_remote_engine {
         assert!(said.contains("v1/export"), "{said}");
     }
 
-    /// A stand-in far server: its `/v1/engines` is a real server's with `limits` as given (absent
-    /// when `None`), and its export answers `body` with labels, keeping each query string asked.
-    async fn stand_in(
-        limits: Option<serde_json::Value>,
-        asked: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> std::net::SocketAddr {
+    /// What the far server refuses comes through as its refusal however small the client's cap:
+    /// the cap holds the export, not the far server's message. Read under it, a refusal longer
+    /// than the cap was a `413`, as though the export had been too large.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_is_the_far_servers_under_any_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nowhere.parquet");
+        let far = serve(None).await;
+        let near = near_to(far, Some(16)).await;
+        let uri = format!(
+            "/v1/export?path={}&fmt=csv",
+            encode_query(&missing.display().to_string())
+        );
+        let (far_status, far_body) = ask_far(far, &uri).await;
+        assert!(!far_status.is_success(), "the far server has no such table");
+        assert!(
+            far_body.len() > 16,
+            "its refusal is over the cap: {}",
+            String::from_utf8_lossy(&far_body)
+        );
+        let far_said = serde_json::from_slice::<serde_json::Value>(&far_body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _, body) = ask(near.clone(), "GET", &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let said = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(said.contains(&far_said), "{said} / {far_said}");
+    }
+
+    /// A real server's `/v1/engines`, with `limits` as given (absent when `None`).
+    async fn real_engines(limits: Option<serde_json::Value>) -> serde_json::Value {
         let real = serve(None).await;
         let mut engines: serde_json::Value = reqwest::get(format!("http://{real}/v1/engines"))
             .await
@@ -2674,36 +2735,78 @@ mod export_through_a_remote_engine {
                 engines.as_object_mut().unwrap().remove("limits");
             }
         }
-        let app = axum::Router::new()
-            .route(
+        engines
+    }
+
+    /// A stand-in far server: its `/v1/engines` is a real server's with `limits` as given, and
+    /// its export answers `body` with labels: [`stand_in_as`].
+    async fn stand_in(
+        limits: Option<serde_json::Value>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        stand_in_as(Some(real_engines(limits).await), None, asked).await
+    }
+
+    /// A stand-in far server answering `engines` at `/v1/engines` (no such route when `None`),
+    /// whose export answers `a,b\n1,2\n` with labels, and whose `HEAD` of it answers as the `GET`
+    /// does or, when `head` is given, that status alone. Each request for the export is kept in
+    /// `asked`, as its method and query string: `GET path=…`.
+    async fn stand_in_as(
+        engines: Option<serde_json::Value>,
+        head: Option<StatusCode>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let mut app = axum::Router::new();
+        if let Some(engines) = engines {
+            app = app.route(
                 "/v1/engines",
                 axum::routing::get(move || {
                     let engines = engines.clone();
                     async move { axum::Json(engines) }
                 }),
-            )
-            .route(
-                "/v1/export",
-                axum::routing::get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+            );
+        }
+        let kept = asked.clone();
+        let export = axum::routing::get(
+            move |method: axum::http::Method,
+                  axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                let asked = kept.clone();
+                async move {
+                    asked
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {}", q.unwrap_or_default()));
+                    (
+                        [
+                            ("content-type", "text/csv"),
+                            ("etag", "W/\"far-7\""),
+                            (
+                                lakeleto::protocol::MART_HEADER,
+                                "version=\"v7\", state=\"promoted\"",
+                            ),
+                            (lakeleto::protocol::PROVENANCE_HEADER, "from=far"),
+                        ],
+                        "a,b\n1,2\n",
+                    )
+                }
+            },
+        );
+        let export = match head {
+            Some(status) => {
+                export.head(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
                     let asked = asked.clone();
                     async move {
-                        asked.lock().unwrap().push(q.unwrap_or_default());
-                        (
-                            [
-                                ("content-type", "text/csv"),
-                                ("etag", "W/\"far-7\""),
-                                (
-                                    lakeleto::protocol::MART_HEADER,
-                                    "version=\"v7\", state=\"promoted\"",
-                                ),
-                                (lakeleto::protocol::PROVENANCE_HEADER, "from=far"),
-                            ],
-                            "a,b\n1,2\n",
-                        )
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push(format!("HEAD {}", q.unwrap_or_default()));
+                        status
                     }
-                }),
-            );
-        serve_app(app).await
+                })
+            }
+            None => export,
+        };
+        serve_app(app.route("/v1/export", export)).await
     }
 
     /// The near server hands on what the far server says of its table (a mart's version and
@@ -2747,8 +2850,15 @@ mod export_through_a_remote_engine {
             }
         }
         let asked = asked.lock().unwrap().clone();
-        assert_eq!(asked.len(), 2, "one request for each: {asked:?}");
-        for q in &asked {
+        let methods: Vec<&str> = asked
+            .iter()
+            .filter_map(|a| a.split_once(' ').map(|(method, _)| method))
+            .collect();
+        assert_eq!(methods, ["GET", "HEAD"], "one request for each: {asked:?}");
+        for q in asked
+            .iter()
+            .filter_map(|a| a.split_once(' ').map(|(_, q)| q))
+        {
             let pairs: Vec<(String, String)> = q
                 .split('&')
                 .filter_map(|kv| kv.split_once('='))
@@ -2822,5 +2932,105 @@ mod export_through_a_remote_engine {
         let limits = engines_of(&body)["limits"].clone();
         assert!(limits.get("max_export_rows").is_none(), "{limits}");
         assert_eq!(limits["max_export_bytes"], cap, "{limits}");
+    }
+
+    /// The export of `sales.parquet` in `dir`, as a dashboard asks for it.
+    fn sales_export(dir: &Path) -> String {
+        let path = dir.join("sales.parquet");
+        write_fixture(&path);
+        format!(
+            "/v1/export?path={}&fmt=csv",
+            encode_query(&path.display().to_string())
+        )
+    }
+
+    /// A near `HEAD` answered with no validator: a `200` with the export's media type and no
+    /// label, which a dashboard reads as "it may have moved" and reads the rows.
+    fn assert_no_validator(what: &str, status: StatusCode, headers: &HeaderMap, body: &[u8]) {
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{what}: {}",
+            String::from_utf8_lossy(body)
+        );
+        assert!(body.is_empty(), "{what}");
+        assert_eq!(header(headers, "content-type"), Some("text/csv"), "{what}");
+        assert_eq!(header(headers, "etag"), None, "{what}");
+        assert_eq!(
+            header(headers, lakeleto::protocol::MART_HEADER),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            header(headers, lakeleto::protocol::PROVENANCE_HEADER),
+            None,
+            "{what}"
+        );
+    }
+
+    /// A far server from before `HEAD /v1/export` (protocol `1.7`) answered one by running the
+    /// whole export and throwing the rows away; one that does not say its protocol, or has no
+    /// `/v1/engines` to say it at, is taken for one. Its export is not asked for: the near
+    /// server's `HEAD` answers with no validator, and its `GET` asks as it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asks_no_head_of_a_far_server_from_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = sales_export(dir.path());
+        let current = real_engines(None).await;
+        let mut old = current.clone();
+        old["protocol"] = serde_json::json!("1.6");
+        let mut unsaid = current.clone();
+        unsaid.as_object_mut().unwrap().remove("protocol");
+        for (what, engines) in [
+            ("protocol 1.6", Some(old)),
+            ("no protocol", Some(unsaid)),
+            ("no /v1/engines", None),
+        ] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let far = stand_in_as(engines, None, asked.clone()).await;
+            let near = near_to(far, None).await;
+            let (status, headers, body) = ask(near.clone(), "HEAD", &uri).await;
+            assert_no_validator(what, status, &headers, &body);
+            assert!(
+                asked.lock().unwrap().is_empty(),
+                "{what}: no export was run for a HEAD: {:?}",
+                asked.lock().unwrap()
+            );
+            let (status, headers, body) = ask(near, "GET", &uri).await;
+            assert_eq!(status, StatusCode::OK, "{what}");
+            assert_eq!(body, b"a,b\n1,2\n", "{what}");
+            assert_eq!(header(&headers, "etag"), Some("W/\"far-7\""), "{what}");
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), 1, "{what}: {asked:?}");
+            assert!(asked[0].starts_with("GET "), "{what}: {asked:?}");
+        }
+    }
+
+    /// A far server that says it answers `HEAD` and then does not (`405` or `501`, as a proxy in
+    /// front of it may) has said nothing of its table: the near server's `HEAD` answers with no
+    /// validator, as a dashboard takes such a refusal from any server, rather than a `502` that
+    /// stops its refresh. Any other refusal of the far `HEAD` is still that server's refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_far_server_that_answers_no_head_leaves_no_validator() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = sales_export(dir.path());
+        let engines = real_engines(None).await;
+        for refused in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::NOT_IMPLEMENTED] {
+            let what = refused.to_string();
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let far = stand_in_as(Some(engines.clone()), Some(refused), asked.clone()).await;
+            let (status, headers, body) = ask(near_to(far, None).await, "HEAD", &uri).await;
+            assert_no_validator(&what, status, &headers, &body);
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), 1, "{what}: {asked:?}");
+            assert!(
+                asked[0].starts_with("HEAD "),
+                "{what}: its HEAD, and no export read in its place: {asked:?}"
+            );
+        }
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let far = stand_in_as(Some(engines), Some(StatusCode::NOT_FOUND), asked).await;
+        let (status, _, _) = ask(near_to(far, None).await, "HEAD", &uri).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 }

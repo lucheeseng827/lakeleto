@@ -2449,7 +2449,9 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
 /// the `GET` refuses.
 ///
 /// Through a remote engine, the far server's `HEAD` answers, with its labels: the table is that
-/// server's to look for.
+/// server's to look for. One from before protocol `1.7`, whose `HEAD` ran the whole export, is not
+/// asked, and one that refuses the method has said nothing; either way the answer has no labels
+/// ([`crate::engine::Peer::export_head`]), and a dashboard reads the rows.
 async fn export_head(
     State(st): State<AppState>,
     RawQuery(q): RawQuery,
