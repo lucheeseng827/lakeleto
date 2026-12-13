@@ -327,9 +327,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A refusal from the far server is a `502` carrying its message, as on every route through a
     remote engine, however small the client's byte cap: a refusal's body is read under its own
     64 KiB, so one longer than the cap is no longer taken for a `413`.
-  - `/v1/engines` states the far server's `limits.max_export_rows`, the rows its export stops
-    at without saying, and leaves it out when the far server does not say it (so the web app
-    writes no dagpane manifest it cannot bound); `max_export_bytes` is the lowest cap on the way.
+  - `/v1/engines` states the far server's `limits.max_export_rows`, the rows its export holds
+    (and, before protocol 1.14, stops at without saying), and leaves it out when the far server
+    does not say it (so the web app writes no dagpane manifest it cannot bound);
+    `max_export_bytes` is the lowest cap on the way.
   - A saved query's export is still refused through a remote engine: nothing says when the far
     server cut a query's answer.
 - **A query through a remote engine streams.** `query_stream` reads the answer a message at a time
@@ -442,6 +443,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GET /v1/engines` still sends `limits.max_db_connections`, now always `null`.
 
 ### Fixed
+- **An export is the whole view or refused (protocol 1.14).** `GET /v1/export` sent the first
+  1,000,000 rows of a larger view and said nothing, and in a build without the SQL engine (the
+  release binaries have it) a sorted or filtered view of a table of 200,000 rows or more was the
+  view of its first 200,000 rows only. A dashboard or a spreadsheet took either for the whole.
+  Now both are a `413` that says which, as a saved query's export and a new table already were.
+  - The view is read with one row past the cap, to tell a view of 1,000,000 rows from a larger
+    one; the engine says when its sort or filter ran over part of the table.
+  - Through `--remote-url` the export is the far server's: whole or refused when it is at 1.14,
+    cut as before by an older one.
+  - The web app's dagpane manifest still holds a mart's source to one row under the cap, which
+    guards a server before 1.14.
 - **A JSON float reads as the number its text writes.** serde_json read some floats one unit in
   the last place off (`1.6069380442589903e+60` as `1.6069380442589906e60`): in a JSON file read
   whole, in MessagePack, CBOR and YAML read through it, and in every answer a `--remote-url`

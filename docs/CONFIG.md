@@ -1146,8 +1146,8 @@ delivered, so its stream keeps its place among the four until then, as any other
 | `GET` | `/v1/files?path=&format=` | The data files a table is read from: how many (`files`), their bytes (`bytes`) and when the table last changed (`updated_ms`, milliseconds since the epoch), each `null` when unknown, and no paths. What `lakeleto check` gates files and freshness on through `--remote-url`. |
 | `GET` | `/v1/diff?left=&right=&key=&fast=&scan=&sample=&distributions=&shift_threshold=&format=` | What changed between two tables: the report `lakeleto diff -o json` prints (see [below](#diff-over-http)). |
 | `GET` | `/v1/drift?path=&ref=` | The schema variants across a directory of Parquet files: the report `lakeleto drift -o json` prints (see [below](#schema-drift-across-a-directory)). |
-| `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download (row cap 1,000,000; byte cap 512 MiB → 413). Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. Through a remote engine, the far server's export, handed on ([below](#what---remote-url-calls-and-what-it-does-not)). |
-| `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers and refusals without its rows: no row read, no query place taken, no OpenLineage run. A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
+| `GET` | `/v1/export?path=&fmt=csv\|tsv\|json\|ndjson\|parquet&sort=&filter=&cols=` | Current view as a download, whole or refused: past 1,000,000 rows or 512 MiB, or sorted or filtered over [part of its table](#an-export-is-the-whole-view-or-refused), a `413`. Exporting a [new table](#new-tables) adds a [`lakeleto-provenance`](#provenance-on-an-export) header. A server sending [OpenLineage events](#openlineage-events) sends each export as a run. Through a remote engine, the far server's export, handed on ([below](#what---remote-url-calls-and-what-it-does-not)). |
+| `HEAD` | `/v1/export?…` (as the `GET`) | The `GET`'s headers, and those of its refusals that need no row read: no row read, no query place taken, no OpenLineage run. A view past the row or byte cap, or read over part of its table, is the `GET`'s to refuse ([below](#following-a-mart-head-and-etag)). A [mart's version](#following-a-mart-head-and-etag) carries an `ETag`. |
 | `GET` | `/v1/list?dir=` | File browser: subdirs + readable data files (defaults to `--root`, else cwd). Under `--root`, `dir`, `parent` and each entry's `path` are [named from the root](#what---root-confines) (`.` for the root, with no `parent`). A [mart](#marts)'s directory is listed with `format: "mart"`. In builds with `zip`, a `.zip` is listed as a folder, and `dir` may name it or a folder in it (`d.zip/data`): its tables are listed at the paths they are read by. A `.txt` or `.dat`, or a YAML file, is listed only in a folder with no other table. |
 | `GET` | `/v1/mart?path=&limit=` | A [mart](#marts)'s versions, newest first, each with its state and the record that promoted it (see [below](#a-marts-versions)). |
 | `GET` | `/v1/lineage?path=` | Which jobs wrote the table and which read it, from the lineage server `--lineage-from` names: what `lakeleto lineage -o json` prints (see [Lineage beside a table](#lineage-beside-a-table)). Only on a server with one. |
@@ -1305,6 +1305,28 @@ release build over four-column files of 10 rows under `day=/hour=` partitions, o
 (the layout `tests/drift.rs`'s ignored `four_thousand_files` writes), with
 `/proc/sys/vm/drop_caches` written before the cold run.
 
+#### An export is the whole view or refused
+
+`GET /v1/export` sends every row of the view, sorted and filtered as asked, or a `413` saying
+why it cannot (since protocol `1.14`; before, it sent part of the view and said nothing):
+
+- **Past 1,000,000 rows** (`limits.max_export_rows`). The view is read with one row more, so a
+  view of exactly that many exports and a larger one is refused. Filter it, or query what you
+  need.
+- **Sorted or filtered over part of its table.** In a build without the `sql` feature (the
+  release binaries have it, and its engine reads every file format the build reads), the local
+  reader sorts and filters the table's first 200,000 rows in memory. For a table of that many
+  rows or more, the view is that of those rows, and its export is refused. The same table
+  unsorted and unfiltered exports whole, up to the cap.
+- **Past 512 MiB** once written (`limits.max_export_bytes`), as before.
+
+A `HEAD` reads no row, so it refuses none of these: its `200` says what the `GET` would send if
+it sends the view, not that it will.
+
+A saved query's export and a new table were already whole or refused at the same cap. Through
+`--remote-url` the export is the far server's: whole or refused when that server is at `1.14`,
+and cut as before by an older one.
+
 #### Provenance on an export
 
 An export of one table that Lakeleto [created](#new-tables) carries what the table says about
@@ -1327,15 +1349,16 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.13`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.14`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
-doesn't know. Two minors are the exception, each changing what a path means rather than adding
-to it: `1.5`, and `1.12`, from which a relative path under `--root` is the root's on every route
-(and `1.13` names listed files from the root, so that a name read back is that file again).
+doesn't know. Three minors are the exception, each changing what a path means or answers rather
+than adding to it: `1.5`; `1.12`, from which a relative path under `--root` is the root's on every
+route (and `1.13` names listed files from the root, so that a name read back is that file again);
+and `1.14`, from which an export that was cut short is a `413` where it was a `200`.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.13`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.14`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
@@ -1361,7 +1384,9 @@ that changed what a path means: under `--root`, a relative path is
 directory's, and [`GET /v1/mart`](#a-marts-versions) names a mart and its versions from the root.
 `1.13` names the other paths a server under `--root` sends back from the root too: a listing's
 folder, parent and entries, `/v1/info`'s `path` and `/v1/drift`'s `dataset`, where they were
-absolute. Each part is a number: `1.10` is after `1.9`.
+absolute. `1.14` makes [an export the whole view or refused](#an-export-is-the-whole-view-or-refused):
+a `413` where it sent the first rows and said nothing. Each part is a number: `1.10` is after
+`1.9`.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -1448,9 +1473,10 @@ far server's, as are a filtered column's statistics and its exports. What the cl
   Either way the `HEAD` here is a `200` with no `ETag`, and a dashboard reads the rows. What the
   far server refuses, its `413` included, is a `502` carrying its message, as on every route
   through a remote engine, whatever the byte cap: a refusal's body is read under its own 64 KiB.
-  The rows an export holds are the far server's to cap, at its own
-  `limits.max_export_rows`, which `/v1/engines` here states. A saved query's export is still
-  refused through a remote engine: nothing says when the far server cut a query's answer.
+  The rows an export holds are the far server's to cap, at its own `limits.max_export_rows`, which
+  `/v1/engines` here states: past it, a far server at protocol 1.14 refuses the export (a `502`
+  here), and an older one cuts it without saying. A saved query's export is still refused through
+  a remote engine: nothing says when the far server cut a query's answer.
 - **A window's counts must agree with its rows.** A missing or unreadable `X-Lakeleto-*` count is
   an error, as is a body holding other than the rows its header says, or more than were asked.
 - **Statistics with filters carry no `scan_limit`**: `/v1/stats` takes none, so the far server
@@ -1753,7 +1779,8 @@ a version (an unpromoted one is served by no one), and
 nothing compared until **Compare** is pressed. **Open in dagpane** downloads a dagpane manifest
 that reads `/v1/export?fmt=parquet&path=<mart>@latest`, so the dashboard follows each promoted
 refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows`: an export
-stops at that many rows without saying so, and dagpane refuses one that may have been cut. A
+from a server before protocol 1.14 (or read through one) stops at that many rows without saying
+so, and dagpane refuses one that may have been cut. A
 server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
 right. It is offered only while `@latest` names a version, and reads nothing else to write the
 file. The file names the server's address and the mart's path as `/v1/mart` gives it: under

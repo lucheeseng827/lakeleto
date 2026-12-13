@@ -80,9 +80,16 @@
 //!   showed where the root sits on the server's machine. A client that joins an entry's name to
 //!   the folder it typed must accept a `dir` named this way for what it asked (`sub` for
 //!   `/srv/data/sub/`). With no root, nothing changes.
+//! - `1.14` — `GET /v1/export` is the whole view or refused: one of more than
+//!   `limits.max_export_rows` rows, or one sorted or filtered over part of its table (a table no
+//!   SQL engine of the server's reads, larger than it sorts and filters in memory), is a `413`.
+//!   Before, the export was the view's first `max_export_rows` rows, or the view of the table's
+//!   first rows, and said nothing. This holds for the server's own tables: through
+//!   `--remote-url` the export is the far server's, whole or refused as that server's protocol
+//!   says.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.13";
+pub const PROTOCOL_VERSION: &str = "1.14";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -572,7 +579,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 13)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 14)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

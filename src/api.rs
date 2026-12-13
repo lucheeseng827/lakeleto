@@ -1413,9 +1413,10 @@ struct RowsWindow {
 /// the same reason.
 #[derive(Serialize)]
 struct Limits {
-    /// Max rows `GET /v1/export` will render ([`EXPORT_CAP`]). Through a remote engine, the far
-    /// server's, which writes the export; absent when it does not say, since no number here would
-    /// be the one an export stops at.
+    /// Max rows `GET /v1/export` holds ([`EXPORT_CAP`]): a view of more is refused, never cut.
+    /// Through a remote engine, the far server's, which writes the export (and, before protocol
+    /// `1.14`, stops at it without saying); absent when it does not say, since no number here
+    /// would be the one its export keeps to.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_export_rows: Option<usize>,
     /// Max bytes that rendered export may occupy before it is refused ([`MAX_EXPORT_BYTES`]).
@@ -2375,14 +2376,21 @@ async fn drift(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Resp
 
 /// `GET /v1/export` — the current view (same sort/filter) as a downloadable CSV/JSON/Parquet.
 ///
+/// The whole view or refused ([`whole_view`]): past [`EXPORT_CAP`] rows, or sorted or filtered
+/// over part of its table, it is a 413, never the rows read, which a dashboard or a spreadsheet
+/// would take for the whole of it.
+///
 /// Through a remote engine, the far server's own export of the view, handed on whole or refused
 /// ([`crate::engine::Peer::export`]): no window holds a whole table.
 async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     let mut params = parse_scan_params(&q.unwrap_or_default())?;
     let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
-    // Export the whole current view, not just the visible window.
+    // Export the whole current view, not just the visible window: one row past the most an export
+    // holds, to tell a view of that many from a larger one. No engine clamps a scan's limit below
+    // it; one that did would export a cut view again, which the tests at and past the bound, on
+    // the local and the SQL routes, are there to catch.
     params.spec.offset = 0;
-    params.spec.limit = EXPORT_CAP;
+    params.spec.limit = EXPORT_CAP + 1;
     let (path, source) = st.confined(&params.path, &params.read)?;
     // What the lineage run names; nothing else wants it.
     #[cfg(not(feature = "openlineage"))]
@@ -2419,8 +2427,9 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
         // validator that names these rows' version under a later generation, which the next
         // `HEAD` differs from: a client reads once more, and never keeps rows it should not.
         let labels = export_labels(&source);
-        let rb = engine.scan(&ctx, &source, &spec)?.batch;
-        let out = export_body(&rb, &fmt)?;
+        let scanned = engine.scan(&ctx, &source, &spec)?;
+        whole_view(&scanned)?;
+        let out = export_body(&scanned.batch, &fmt)?;
         Ok::<_, EngineError>((out.0, out.1, out.2, labels))
     })
     .await;
@@ -2458,8 +2467,11 @@ async fn export_head(
 ) -> Result<Response, ApiError> {
     let mut params = parse_scan_params(&q.unwrap_or_default())?;
     let fmt = params.fmt.clone().unwrap_or_else(|| "csv".to_string());
+    // The `GET`'s spec, though no row is read: it picks the engine the `GET` would, and it is the
+    // query a far server's `HEAD` is asked. So a `HEAD` refuses nothing only reading finds, past
+    // the row cap included (`whole_view`); the `GET` does.
     params.spec.offset = 0;
-    params.spec.limit = EXPORT_CAP;
+    params.spec.limit = EXPORT_CAP + 1;
     let (_, source) = st.confined(&params.path, &params.read)?;
     let spec = params.spec;
     let registry = st.engines.clone();
@@ -2494,6 +2506,31 @@ async fn export_head(
         Result<bytes::Bytes, std::convert::Infallible>,
     >());
     Ok(export_response(mime, ext, labels, unsized_body))
+}
+
+/// Refuses a view `scanned` for an export that it cannot show whole:
+///
+/// - one sorted or filtered over part of its table ([`ScanResult::bounded`]): in a build without
+///   the SQL engine, which reads every file format the build reads, the local reader sorts and
+///   filters a working set of the table's first rows, and the view of a larger table is then the
+///   view of those rows;
+/// - one of more than [`EXPORT_CAP`] rows, read with one more to tell.
+fn whole_view(scanned: &ScanResult) -> Result<(), EngineError> {
+    if scanned.bounded {
+        return Err(EngineError::TooLarge(format!(
+            "this view is sorted or filtered over the first {} rows of its table only, the most \
+             this server sorts or filters without a SQL engine, so an export of it could be part \
+             of the view — export it unsorted and unfiltered, or use a server built with SQL",
+            scanned.scanned_rows
+        )));
+    }
+    if scanned.batch.num_rows() > EXPORT_CAP {
+        return Err(EngineError::TooLarge(format!(
+            "the view has more than {EXPORT_CAP} rows, the most an export holds — filter it, or \
+             query what you need"
+        )));
+    }
+    Ok(())
 }
 
 /// What an export says about its table beside the rows. Each is information, never a reason to

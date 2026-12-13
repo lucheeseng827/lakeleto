@@ -628,8 +628,8 @@ pub struct PeerExport {
 /// The most an export through a peer holds ([`Peer::export_limits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerLimits {
-    /// The most rows the peer's export holds, which it stops at without saying so. `None` when
-    /// the peer does not say.
+    /// The most rows the peer's export holds: past it, refused by a peer at protocol `1.14`, and
+    /// cut without saying so by one before. `None` when the peer does not say.
     pub max_rows: Option<usize>,
     /// The most bytes: the lower of what the peer states and what this client reads.
     pub max_bytes: usize,

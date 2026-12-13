@@ -1059,6 +1059,144 @@ async fn export_endpoint_returns_csv_attachment() {
     assert!(String::from_utf8_lossy(&bytes).starts_with("id,name,city,score,active"));
 }
 
+// ---- an export is the whole view or refused ---------------------------------------------
+
+/// The most rows `GET /v1/export` holds, as `/v1/engines` states it.
+const EXPORT_ROWS: usize = 1_000_000;
+
+/// A Parquet file at `path` of one `Int64` column `n`, holding `0..rows`.
+fn write_counting(path: &std::path::Path, rows: usize) {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let n = Int64Array::from_iter_values(0..rows as i64);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(n)]).unwrap();
+    let mut w =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// `GET` `uri` against `app`: the status and the body.
+async fn get_body(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+/// An export holds every row of the view, up to the most an export holds, or none: one row past
+/// that is a 413 naming the bound, never that many rows of a larger table, which a dashboard or a
+/// spreadsheet would take for the whole of it.
+#[tokio::test]
+async fn an_export_past_its_row_bound_is_refused_not_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_bound = dir.path().join("at_bound.parquet");
+    let past_bound = dir.path().join("past_bound.parquet");
+    write_counting(&at_bound, EXPORT_ROWS);
+    write_counting(&past_bound, EXPORT_ROWS + 1);
+
+    let uri = |path: &std::path::Path| format!("/v1/export?path={}&fmt=csv", path.display());
+    let (status, body) = get_body(app(), &uri(&at_bound)).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        EXPORT_ROWS + 1,
+        "a header and every row"
+    );
+    assert_eq!(text.lines().last(), Some("999999"));
+
+    let (status, body) = get_body(app(), &uri(&past_bound)).await;
+    let why = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(why.contains("more than 1000000 rows"), "{why}");
+    assert!(!why.starts_with("n\n"), "no part of the export is sent");
+}
+
+/// A sorted or filtered view that the engine sorted or filtered over part of its table (the
+/// local reader's working set, with no SQL engine to read it whole) cannot be proved whole, so
+/// its export is refused; the same view unsorted and unfiltered is read whole, and exports.
+#[tokio::test]
+async fn an_export_of_a_view_read_over_part_of_its_table_is_refused() {
+    let small_set = || {
+        let mut local = LocalReaderEngine::default();
+        local.scan_cap = 5;
+        let read: Arc<dyn Engine> = Arc::new(local);
+        router(
+            EngineRegistry::new(read),
+            10_000,
+            None,
+            None,
+            true,
+            generic_store(),
+        )
+    };
+    for view in ["sort=id&desc=true", "filter=id%3Agt%3A0"] {
+        let (status, body) = get_body(
+            small_set(),
+            &format!("/v1/export?path={CSV}&fmt=csv&{view}"),
+        )
+        .await;
+        let why = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{view}: {why}");
+        assert!(why.contains("first 5 rows"), "{view}: {why}");
+    }
+    let (status, body) = get_body(small_set(), &format!("/v1/export?path={CSV}&fmt=csv")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        String::from_utf8(body).unwrap().lines().count(),
+        9,
+        "a header and 8 rows"
+    );
+}
+
+/// What a release server does: a sorted or filtered view goes to the SQL engine, which sorts and
+/// filters the whole table, so it is never refused for being read over part of it. A sorted view
+/// of the whole table is refused past the cap and exports at it, and a filtered view of a table
+/// past the cap exports whole when it is under it.
+#[tokio::test]
+#[cfg(feature = "sql")]
+async fn an_export_through_the_sql_engine_is_whole_or_past_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_bound = dir.path().join("at_bound.parquet");
+    let past_bound = dir.path().join("past_bound.parquet");
+    write_counting(&at_bound, EXPORT_ROWS);
+    write_counting(&past_bound, EXPORT_ROWS + 1);
+    let uri = |path: &std::path::Path, view: &str| {
+        format!("/v1/export?path={}&fmt=csv&{view}", path.display())
+    };
+
+    let (status, body) = get_body(app_sql(), &uri(&past_bound, "sort=n&desc=true")).await;
+    let why = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(why.contains("more than 1000000 rows"), "{why}");
+
+    let (status, body) = get_body(app_sql(), &uri(&at_bound, "sort=n&desc=true")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        EXPORT_ROWS + 1,
+        "a header and every row"
+    );
+    assert_eq!(
+        text.lines().nth(1),
+        Some("999999"),
+        "sorted over the whole table"
+    );
+    assert_eq!(text.lines().last(), Some("0"));
+
+    let (status, body) = get_body(app_sql(), &uri(&past_bound, "filter=n%3Alt%3A10")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(text.lines().count(), 11, "a header and ten rows: {text}");
+}
+
 // ---- result encoding: JSON by default, Arrow IPC on request ---------------------------
 
 const ARROW_MIME: &str = "application/vnd.apache.arrow.stream";
@@ -2430,7 +2568,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.13");
+    assert_eq!(engines["protocol"], "1.14");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);

@@ -188,7 +188,8 @@ pub struct ServerInfo {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ServerLimits {
-    /// The most rows its `GET /v1/export` holds, which it stops at without saying so.
+    /// The most rows its `GET /v1/export` holds: past it, refused from protocol `1.14`, and
+    /// before that cut without saying so.
     #[serde(default)]
     pub max_export_rows: Option<usize>,
     /// The most bytes its export may be before it is refused.
