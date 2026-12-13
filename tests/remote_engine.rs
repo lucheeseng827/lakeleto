@@ -3006,6 +3006,52 @@ mod export_through_a_remote_engine {
         }
     }
 
+    /// A caller that has gone, or whose deadline passed, is told so, even when what the far server
+    /// said of itself is already known and no request is sent: an older far server's `HEAD` is
+    /// answered without asking it, and that answer is for a caller still waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_head_for_a_caller_gone_is_an_error_though_nothing_is_asked() {
+        let mut old = real_engines(None).await;
+        old["protocol"] = serde_json::json!("1.6");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let far = stand_in_as(Some(old), None, asked.clone()).await;
+        tokio::task::spawn_blocking(move || {
+            use lakeleto::engine::Peer;
+            let engine = RemoteEngine::new(format!("http://{far}"), None);
+            let source = Source::resolve(Path::new("sales.parquet"), None).unwrap();
+            let view = ScanSpec {
+                limit: 1,
+                ..Default::default()
+            };
+            let head = |ctx: &RequestContext| engine.export_head(ctx, &source, &view, "csv", 1024);
+            // A live caller: no labels, and what the far server said of itself is now kept.
+            let live = head(&RequestContext::detached()).expect("a live caller is answered");
+            assert_eq!(live.etag, None);
+            let token = lakeleto::CancelToken::new();
+            token.cancel();
+            let gone = RequestContext::detached().with_cancel(token);
+            let passed = RequestContext::detached()
+                .with_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            for (what, ctx, reason) in [
+                ("cancelled", gone, lakeleto::CancelReason::Requested),
+                (
+                    "past its deadline",
+                    passed,
+                    lakeleto::CancelReason::Deadline,
+                ),
+            ] {
+                match head(&ctx) {
+                    Err(lakeleto::EngineError::Cancelled(why)) => assert_eq!(why, reason, "{what}"),
+                    other => panic!("{what}: {other:?}"),
+                }
+            }
+            assert!(asked.lock().unwrap().is_empty(), "no export was asked for");
+            drop(engine);
+        })
+        .await
+        .unwrap();
+    }
+
     /// A far server that says it answers `HEAD` and then does not (`405` or `501`, as a proxy in
     /// front of it may) has said nothing of its table: the near server's `HEAD` answers with no
     /// validator, as a dashboard takes such a refusal from any server, rather than a `502` that

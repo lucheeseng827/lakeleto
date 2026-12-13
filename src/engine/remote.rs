@@ -508,6 +508,10 @@ impl RemoteEngine {
     /// [`CAPABILITIES_TIMEOUT`] (it has no `/v1/engines`, say), is taken as one from before. Only
     /// a deadline that passed, or a caller that cancelled, is an error.
     fn answers_export_head(&self, ctx: &RequestContext) -> Result<bool> {
+        // First: [`Self::server`] answers from what it keeps without looking at the context, and
+        // a server from before is then answered with no request sent, which would answer a caller
+        // that has gone.
+        ctx.check()?;
         let wait = ctx
             .remaining()
             .map_or(CAPABILITIES_TIMEOUT, |left| left.min(CAPABILITIES_TIMEOUT));
