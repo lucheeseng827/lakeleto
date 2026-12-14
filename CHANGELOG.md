@@ -365,7 +365,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - **The image's signature is no longer a tag on Docker Hub.** It is attached to
   the image's digest, so the tag list holds versions only. Checking one with
-  `cosign verify` needs cosign 3 or later.
+  `cosign verify` needs cosign 3 or later. The signature tags of 0.6.0 and before are removed:
+  check those images with `cosign verify-attestation --type slsaprovenance1` instead.
 - For the library: `WorkspaceStore` has a new required method, `has_result`, which says whether
   a run has a cached result without reading it (a file's name for `LocalStore`, `HEAD …/result`
   for `RemoteStore`, which `serve` answers without reading the result, and Lakeleto Cloud too

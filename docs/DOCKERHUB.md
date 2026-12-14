@@ -117,8 +117,8 @@ Prefer a reverse proxy with TLS (or an SSH tunnel) over publishing the port dire
 ## Good to know
 
 - **Tags:** `:latest` and `:vX.Y.Z` (pin a version for reproducibility).
-- **Multi-arch:** `linux/amd64` + `linux/arm64`. Each image is cosign-signed and carries
-  SLSA build provenance.
+- **Multi-arch:** `linux/amd64` + `linux/arm64`. Each image carries signed SLSA build
+  provenance (`cosign verify-attestation --type slsaprovenance1`, cosign 3).
 - **Distroless:** no shell in the image (smaller, less attack surface), so
   `docker exec … sh` won't work by design — inspect from the host instead.
 - Full command/flag reference and more worked examples: the
