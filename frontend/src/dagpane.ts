@@ -7,7 +7,7 @@
 //
 // Plain text out, no dependency and no React (chartmath.ts has none either): test/dagpane.test.ts runs it under Node, and its
 // output is held to fixtures that `dagpane check` reads against a live server.
-import type { Column } from "./api";
+import type { Column, Engines } from "./api";
 // The extension is written out so Node, which runs the tests without a bundler, finds the file.
 import { chartFits, scaleOf, type ChartSpec } from "./chartmath.ts";
 import { latestPath } from "./marts.ts";
@@ -155,6 +155,8 @@ export interface MartDagpaneInput {
   token: boolean;
   /** The most rows this server's `/v1/export` holds (`limits.max_export_rows`). */
   exportRows: number;
+  /** Whether an export past `exportRows` is refused rather than cut ([`exportIsWhole`]). */
+  whole: boolean;
 }
 
 /** The URL a mart's dashboard reads: `<mart>@latest`, resolved by the server on each request,
@@ -163,17 +165,54 @@ export function martExportUrl(i: Pick<MartDagpaneInput, "base" | "mart">): strin
   return `${trimBase(i.base)}/v1/export?fmt=parquet&path=${encodeURIComponent(latestPath(i.mart))}`;
 }
 
-/** The most rows the mart's source takes: one under the most an export holds. An export of that
- *  many may be the first rows of a larger mart, since `/v1/export` stops there without saying,
- *  so dagpane refuses it rather than show part of the mart as the whole of it. */
-export const martMaxRows = (exportRows: number): number => Math.max(1, exportRows - 1);
+/** `major.minor` as two numbers, or null when it is not that: `1.9` is before `1.14`, which a
+ *  comparison of text or of a decimal would get wrong. */
+function protocolOf(protocol: string | undefined): [number, number] | null {
+  const m = /^(\d+)\.(\d+)$/.exec(protocol ?? "");
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** Whether this server's `/v1/export` is the whole view or refused, never cut: a server at
+ *  protocol 1.14 or later that writes its export itself. One that reads through another server
+ *  (`--remote-url`, its read engine `remote`) hands on that server's export, which one before 1.14
+ *  cuts without saying, and states its own protocol, not that server's. A server that states no
+ *  protocol, or one this page cannot read, is taken for one before 1.14. */
+export function exportIsWhole(caps: { protocol?: Engines["protocol"]; engine: Pick<Engines["engine"], "remote"> }): boolean {
+  const v = protocolOf(caps.protocol);
+  if (!v || caps.engine.remote) return false;
+  return v[0] > 1 || (v[0] === 1 && v[1] >= 14);
+}
+
+/** The most rows the mart's source takes, or null when no bound tells the whole mart from part
+ *  of it. From a server whose export is whole or refused, the most an export holds: a mart of
+ *  more is refused by the server. From one before, one under: an export of the most may be the
+ *  first rows of a larger mart, since that server stops there without saying, so dagpane refuses
+ *  it rather than show part of the mart as the whole of it; with a most of 1 there is no row under
+ *  it (dagpane takes no `max_rows` of 0), so no bound could be right. */
+export const martMaxRows = (exportRows: number, whole: boolean): number | null =>
+  whole ? exportRows : exportRows >= 2 ? exportRows - 1 : null;
 
 /** A dagpane manifest for a mart: one source, the mart's `@latest`, read again on each refresh,
  *  so a promoted refresh reaches the dashboard with no new file; one cell; one table pane, since a
  *  mart has no chart of its own. */
 export function martDagpaneManifest(i: MartDagpaneInput): string {
   const file = manifestFileName(i.name, "lakeleto-mart");
-  const maxRows = martMaxRows(i.exportRows);
+  const maxRows = martMaxRows(i.exportRows, i.whole);
+  if (maxRows === null) {
+    throw new Error(`this server exports at most ${i.exportRows} row and does not refuse more, so no bound tells the whole mart from its first row`);
+  }
+  const most = i.exportRows.toLocaleString("en-US");
+  const bound = i.whole
+    ? [
+      `# max_rows is the ${most} rows this Lakeleto exports at most. It refuses an export of a`,
+      "# larger mart rather than cut it (protocol 1.14), so dagpane reads the whole mart or says",
+      "# why it cannot.",
+    ]
+    : [
+      `# max_rows is one under the ${most} rows this Lakeleto exports at most. An export`,
+      "# that holds that many may be the first rows of a larger mart, so dagpane refuses it rather",
+      "# than show part of the mart as the whole of it.",
+    ];
   const lines: string[] = [
     `# A dagpane dashboard of the Lakeleto mart "${oneLine(i.name)}", written by Lakeleto.`,
     "#",
@@ -185,9 +224,7 @@ export function martDagpaneManifest(i: MartDagpaneInput): string {
     "# To show one version for good, as a pack does, name it in the url in place of @latest:",
     "# <mart>/v<UTC timestamp>.parquet.",
     "#",
-    `# max_rows is one under the ${i.exportRows.toLocaleString("en-US")} rows this Lakeleto exports at most. An export`,
-    "# that holds that many may be the first rows of a larger mart, so dagpane refuses it rather",
-    "# than show part of the mart as the whole of it.",
+    ...bound,
     "#",
     "# The pane is the mart as a table. To chart it, write bar = { label_column = \"...\",",
     "# value_column = \"...\" } or line = { x_column = \"...\", y_column = \"...\" } in its place.",

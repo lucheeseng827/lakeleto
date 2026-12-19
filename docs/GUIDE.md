@@ -924,8 +924,10 @@ dagpane run revenue.dagpane.toml      # serves the dashboard at http://127.0.0.1
   it from.
 - **A table, to start.** A mart has no chart of its own, so the pane is the mart as a table; the
   file says how to make it a bar or a line.
-- **Whole or refused.** An export holds at most 1,000,000 rows and says nothing when a table has
-  more, so the dashboard's source takes one row fewer (`max_rows = 999999`): dagpane refuses an
+- **Whole or refused.** An export holds at most 1,000,000 rows, and a server at protocol 1.14
+  refuses one of a larger mart, so the dashboard's source takes that many (`max_rows = 1000000`).
+  An older server, or one reading through another with `--remote-url`, says nothing when a mart
+  has more, so the source then takes one row fewer (`max_rows = 999999`): dagpane refuses an
   export that may have been cut rather than show part of the mart as all of it. A mart is meant
   to be aggregated well under that.
 - **A token is named, never written**, and dagpane needs `--features http`, as for a saved query.

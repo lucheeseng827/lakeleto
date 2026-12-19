@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  dagpaneManifest, exportUrl, manifestFileName, martDagpaneManifest, martExportUrl, martMaxRows, paneFor, tomlString,
+  dagpaneManifest, exportIsWhole, exportUrl, manifestFileName, martDagpaneManifest, martExportUrl, martMaxRows, paneFor, tomlString,
   type DagpaneInput, type MartDagpaneInput,
 } from "../src/dagpane.ts";
 
@@ -111,6 +111,8 @@ const revenue: MartDagpaneInput = {
   name: "revenue",
   token: true,
   exportRows: 1_000_000,
+  // The server the fixture was checked against cut an export at its most (before protocol 1.14).
+  whole: false,
 };
 
 test("a mart is a table pane over its @latest, held under the export's most rows; a token is named, never written", () => {
@@ -146,13 +148,43 @@ test("a mart named from the server's --root keeps its relative name, the mart th
   );
 });
 
-test("a mart's source takes one row under the export's most, so a cut-off export is refused", () => {
-  assert.equal(martMaxRows(1_000_000), 999_999);
-  assert.equal(martMaxRows(250), 249);
-  // dagpane takes no max_rows under 1.
-  assert.equal(martMaxRows(1), 1);
+test("from a server that cuts an export, a mart's source takes one row under its most, so a cut-off export is refused", () => {
+  assert.equal(martMaxRows(1_000_000, false), 999_999);
+  assert.equal(martMaxRows(250, false), 249);
+  assert.equal(martMaxRows(2, false), 1);
+  // dagpane takes no max_rows under 1, and under a most of 1 there is no row: no bound is right.
+  assert.equal(martMaxRows(1, false), null);
+  assert.throws(() => martDagpaneManifest({ ...revenue, exportRows: 1 }), /at most 1 row/);
   assert.match(martDagpaneManifest({ ...revenue, exportRows: 250 }), /max_rows = 249, /);
   assert.match(martDagpaneManifest({ ...revenue, exportRows: 250 }), /one under the 250 rows this Lakeleto exports at most/);
+});
+
+test("from a server that refuses a larger export, a mart's source takes its whole most", () => {
+  assert.equal(martMaxRows(1_000_000, true), 1_000_000);
+  assert.equal(martMaxRows(1, true), 1);
+  const text = martDagpaneManifest({ ...revenue, whole: true });
+  assert.match(text, /format = "parquet", max_rows = 1000000, bearer_env = "LAKELETO_TOKEN" \}$/m);
+  assert.match(text, /^# max_rows is the 1,000,000 rows this Lakeleto exports at most\. It refuses an export of a$/m);
+  assert.ok(!text.includes("one under"));
+  assert.match(martDagpaneManifest({ ...revenue, exportRows: 1, whole: true }), /max_rows = 1, /);
+});
+
+test("an export is whole or refused from a server at protocol 1.14 or later that writes it itself", () => {
+  const local = { remote: false };
+  assert.equal(exportIsWhole({ protocol: "1.14", engine: local }), true);
+  assert.equal(exportIsWhole({ protocol: "1.15", engine: local }), true);
+  assert.equal(exportIsWhole({ protocol: "2.0", engine: local }), true);
+  // As numbers, not text or a decimal: 1.9 and 1.13 are before 1.14.
+  assert.equal(exportIsWhole({ protocol: "1.9", engine: local }), false);
+  assert.equal(exportIsWhole({ protocol: "1.13", engine: local }), false);
+  assert.equal(exportIsWhole({ protocol: "1.140", engine: local }), true);
+  // Not stated, or not `major.minor`: an older server.
+  assert.equal(exportIsWhole({ engine: local }), false);
+  assert.equal(exportIsWhole({ protocol: "", engine: local }), false);
+  assert.equal(exportIsWhole({ protocol: "1.14.0", engine: local }), false);
+  assert.equal(exportIsWhole({ protocol: "v1.14", engine: local }), false);
+  // Through another server: its export is that server's, whose protocol this one does not state.
+  assert.equal(exportIsWhole({ protocol: "1.14", engine: { remote: true } }), false);
 });
 
 test("a mart's manifest is named for it, and its name is TOML wherever it goes", () => {

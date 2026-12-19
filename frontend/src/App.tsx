@@ -12,7 +12,7 @@ import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { DriftView } from "./drift";
 import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
-import { dagpaneManifest, manifestFileName, martDagpaneManifest, TOKEN_ENV } from "./dagpane";
+import { dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 import { ConnectDialog } from "./connect";
@@ -622,8 +622,10 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   };
   // ---- "Open in dagpane" from a mart: a dashboard that follows its @latest (D1, M3) ----
   // Nothing to read first: the manifest names the mart, and the server resolves @latest on each
-  // read. Its source takes one row under the most an export holds, so a cut-off export is refused;
-  // a server that does not say how many that is gets no manifest, since no bound could be right.
+  // read. Its source takes the most an export holds when the server refuses a larger one (protocol
+  // 1.14, its own export), and one row under it from a server that cuts one, so a cut-off export is
+  // refused. A server that does not say how many that is gets no manifest, nor one that cuts at a
+  // single row, since no bound could be right.
   const openMartInDagpane = (mart: string, name: string) => {
     const token = sendsToken(conn);
     const exportRows = conn.caps.limits?.max_export_rows;
@@ -632,8 +634,14 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
       setErr("Open in dagpane needs to know the most rows this server exports, and it does not say (no limits.max_export_rows in /v1/engines), so a dashboard could not tell an export cut at that many from the whole mart.");
       return;
     }
+    const whole = exportIsWhole(conn.caps);
+    if (martMaxRows(exportRows, whole) === null) {
+      setNotice(null);
+      setErr(`Open in dagpane needs a bound under the most rows this server exports, ${exportRows}, since it cuts a larger export without saying (a server before protocol 1.14, or one reading through another server); there is none under ${exportRows}, so a dashboard could not tell the whole mart from its first row.`);
+      return;
+    }
     const file = manifestFileName(name, "lakeleto-mart");
-    downloadToml(file, martDagpaneManifest({ base: serverBase(conn.base), mart, name, token, exportRows }));
+    downloadToml(file, martDagpaneManifest({ base: serverBase(conn.base), mart, name, token, exportRows, whole }));
     setErr(null);
     setNotice(`Downloaded ${file}: a dagpane dashboard of ${name}@latest, which moves to each version a refresh promotes and stays on the last good one when a refresh fails its checks.\n` + dagpaneNext(file, token));
   };

@@ -30,6 +30,9 @@ export interface Row { [k: string]: unknown; }
 
 export interface Engines {
   version?: string;   // the running server's version (CARGO_PKG_VERSION); absent in sample mode
+  /** The `/v1` contract the server speaks, as `major.minor` (`1.14`). Its own, also when its read
+   *  engine is another server's. Absent in sample mode. */
+  protocol?: string;
   ee?: boolean;       // a Lakeleto Cloud plane (EE): it takes the token only in a header, so exports are fetched
   /** Bounds this server enforces. Absent when talking to a Lakeleto older than these fields. */
   limits?: {

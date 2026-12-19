@@ -456,8 +456,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     one; the engine says when its sort or filter ran over part of the table.
   - Through `--remote-url` the export is the far server's: whole or refused when it is at 1.14,
     cut as before by an older one.
-  - The web app's dagpane manifest still holds a mart's source to one row under the cap, which
-    guards a server before 1.14.
+  - The web app's dagpane manifest for a mart takes the whole cap from a server that refuses a
+    larger export (1.14 or later, writing its own), so dagpane reads a mart of exactly 1,000,000
+    rows; from a server before 1.14, or one reading through another, it keeps to one row under,
+    and from one that cuts at a single row it writes no manifest, where it wrote `max_rows = 1`.
 - **A JSON float reads as the number its text writes.** serde_json read some floats one unit in
   the last place off (`1.6069380442589903e+60` as `1.6069380442589906e60`): in a JSON file read
   whole, in MessagePack, CBOR and YAML read through it, and in every answer a `--remote-url`

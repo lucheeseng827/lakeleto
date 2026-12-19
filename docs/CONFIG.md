@@ -1778,10 +1778,12 @@ a version (an unpromoted one is served by no one), and
 **Diff** for a promoted version against the version it was checked against, the form filled and
 nothing compared until **Compare** is pressed. **Open in dagpane** downloads a dagpane manifest
 that reads `/v1/export?fmt=parquet&path=<mart>@latest`, so the dashboard follows each promoted
-refresh, its source held to one row under `/v1/engines`' `limits.max_export_rows`: an export
-from a server before protocol 1.14 (or read through one) stops at that many rows without saying
-so, and dagpane refuses one that may have been cut. A
-server whose `/v1/engines` does not say that number gets no manifest, since no bound could be
+refresh. Its source is held to `/v1/engines`' `limits.max_export_rows` when the server refuses
+a larger export: one at protocol 1.14 or later whose read engine is its own (`engine.remote` is
+false). From any other, to one row under it: an export from a server before 1.14, or read
+through another server (whose protocol this one does not state), stops at that many rows without
+saying so, and dagpane refuses one that may have been cut. A server whose `/v1/engines` does not
+say that number gets no manifest, nor one that cuts at a single row, since no bound could be
 right. It is offered only while `@latest` names a version, and reads nothing else to write the
 file. The file names the server's address and the mart's path as `/v1/mart` gives it: under
 `--root`, relative to the root, so the file reads the mart from a server started anywhere with
