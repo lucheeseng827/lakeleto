@@ -1513,9 +1513,16 @@ The client's capabilities are the server's: the formats its read engine reads, w
 SQL over files and profiles, and whether it answers `/v1/rows` and `/v1/stats` (`scan`,
 `filtered_stats`), from `GET /v1/engines`, asked once and kept. A server that
 doesn't answer `/v1/engines` within 5 seconds, because it is down or doesn't serve that route, is
-reported as capabilities unknown, with no formats and no SQL, and asked again next time; its other
-routes are still called. `lakeleto engines --remote-url …` prints what the server says: its
-version, its protocol, and a row per engine. It fails when the server can't say.
+reported as capabilities unknown, with no formats and no SQL; its other routes are still called.
+One that refuses the ask is asked again next time. One that holds it for the whole 5 seconds
+without answering is not asked again for 30 seconds: until then the capabilities, the export's
+row limit and whether it answers `HEAD /v1/export` are given at once as for a server that did
+not answer, so a near server's `/v1/engines` states no formats and no `max_export_rows` (and the
+web app writes no mart manifest) until then. A caller whose own deadline ends sooner learns
+nothing of the server and leaves it to be asked again; an answer ends the 30 seconds. A table's
+files and `lakeleto engines --remote-url …` ask whatever the 30 seconds. `lakeleto engines
+--remote-url …` prints what the server says: its version, its protocol, and a row per engine. It
+fails when the server can't say.
 
 A response body over **256 MiB** is refused by the client (`Content-Length` where the server
 declares one, and the read itself where it does not; a streamed answer's messages count toward

@@ -56,6 +56,7 @@
 
 use std::io::Read;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 
@@ -100,7 +101,14 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// How long [`RemoteEngine::capabilities`] waits for `GET /v1/engines`. The answer is a few
 /// hundred bytes the server has to hand, and the accessor can't fail, so a server slower than
 /// this is reported as capabilities unknown rather than holding up the caller.
-const CAPABILITIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a server that let `GET /v1/engines` wait the whole of [`CAPABILITIES_TIMEOUT`]
+/// unanswered is left unasked by a caller that has an answer to give without it. Without it, a
+/// server that holds the request and never answers costs every such caller that wait, and a
+/// near server's `/v1/engines` two of them. A server that refuses at once costs a round trip,
+/// not a wait, and is asked again at once, as one warming up should be.
+const UNANSWERED_WINDOW: Duration = Duration::from_secs(30);
 
 /// The most of a refusal's body read for the server's message. A message is a sentence; a body
 /// past this is not one, and the refusal says its status instead. Apart from the response cap,
@@ -205,6 +213,14 @@ pub struct RemoteEngine {
     max_response_bytes: usize,
     /// What the server said at `GET /v1/engines`, once it has said it.
     server: Mutex<Option<Arc<ServerInfo>>>,
+    /// The most [`Self::ask_bounded`] waits for `GET /v1/engines` ([`CAPABILITIES_TIMEOUT`]).
+    capabilities_timeout: Duration,
+    /// How long a server that let an ask wait the whole of `capabilities_timeout` unanswered is
+    /// left unasked ([`UNANSWERED_WINDOW`]).
+    unanswered_window: Duration,
+    /// When an ask last waited the whole of `capabilities_timeout` unanswered, while no answer
+    /// is kept.
+    unanswered_since: Mutex<Option<Instant>>,
 }
 
 impl RemoteEngine {
@@ -215,12 +231,17 @@ impl RemoteEngine {
             client: reqwest::blocking::Client::new(),
             max_response_bytes: MAX_RESPONSE_BYTES,
             server: Mutex::new(None),
+            capabilities_timeout: CAPABILITIES_TIMEOUT,
+            unanswered_window: UNANSWERED_WINDOW,
+            unanswered_since: Mutex::new(None),
         }
     }
 
     /// What the server says about itself at `GET /v1/engines`: its version, the protocol it
     /// speaks, and what its engines do. Asked once and kept; asked again after a failure, since a
-    /// server that was down may be up.
+    /// server that was down may be up. Asked here whatever [`Self::ask_bounded`] leaves alone, by
+    /// a caller that has no answer without it (`files`, `lakeleto engines --remote-url`); an
+    /// answer ends that window.
     pub fn server(&self, ctx: &RequestContext) -> Result<Arc<ServerInfo>> {
         if let Some(info) = self.lock_server().clone() {
             return Ok(info);
@@ -231,7 +252,14 @@ impl RemoteEngine {
             .map_err(|e| EngineError::Remote(format!("decoding response from {url}: {e}")))?;
         let info = Arc::new(info);
         *self.lock_server() = Some(info.clone());
+        *self.lock_unanswered() = None;
         Ok(info)
+    }
+
+    fn lock_unanswered(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.unanswered_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     fn lock_server(&self) -> std::sync::MutexGuard<'_, Option<Arc<ServerInfo>>> {
@@ -251,6 +279,67 @@ impl RemoteEngine {
     pub fn with_max_response_bytes(mut self, bytes: usize) -> Self {
         self.max_response_bytes = bytes;
         self
+    }
+
+    /// Override how long this engine waits for `GET /v1/engines` where it has an answer to give
+    /// without one ([`CAPABILITIES_TIMEOUT`]): its capabilities, its export limits, and whether
+    /// its server answers `HEAD /v1/export`. For the tests, which would otherwise wait the whole
+    /// of it for a server that does not answer, and for a caller whose server is known to be slow.
+    pub fn with_capabilities_timeout(mut self, wait: Duration) -> Self {
+        self.capabilities_timeout = wait;
+        self
+    }
+
+    /// Override how long a server that left an ask unanswered for the whole capabilities timeout
+    /// is left unasked ([`UNANSWERED_WINDOW`]). `Duration::ZERO` asks it each time.
+    pub fn with_unanswered_window(mut self, window: Duration) -> Self {
+        self.unanswered_window = window;
+        self
+    }
+
+    /// [`Self::server`] for a caller that has an answer to give without one: waiting no longer
+    /// than [`Self::with_capabilities_timeout`], or the caller's own deadline when that comes
+    /// first. A server that let one such ask wait the whole of that unanswered is not asked again
+    /// until [`Self::with_unanswered_window`] has passed: each caller in between is answered as
+    /// one whose ask failed, at once. Only the whole wait counts: a caller whose own deadline came
+    /// first, or that cancelled, learned nothing of the server, and a server that refused at once
+    /// cost no wait.
+    fn ask_bounded(&self, ctx: &RequestContext) -> Result<Arc<ServerInfo>> {
+        if let Some(info) = self.lock_server().clone() {
+            return Ok(info);
+        }
+        let since = *self.lock_unanswered();
+        if let Some(since) = since.filter(|since| since.elapsed() < self.unanswered_window) {
+            return Err(EngineError::Remote(format!(
+                "{} left GET /v1/engines unanswered for {:?} {:?} ago, and is not asked again \
+                 until {:?} after",
+                self.endpoint,
+                self.capabilities_timeout,
+                since.elapsed(),
+                self.unanswered_window
+            )));
+        }
+        let whole = ctx
+            .remaining()
+            .is_none_or(|left| left >= self.capabilities_timeout);
+        let wait = ctx.remaining().map_or(self.capabilities_timeout, |left| {
+            left.min(self.capabilities_timeout)
+        });
+        let asked = self.server(&ctx.clone().with_timeout(wait));
+        let unanswered = matches!(
+            asked,
+            Err(EngineError::Cancelled(crate::error::CancelReason::Deadline))
+        );
+        // Never over an answer another caller was given meanwhile, which [`Self::server`] keeps.
+        if unanswered
+            && whole
+            && ctx.check().is_ok()
+            && !self.unanswered_window.is_zero()
+            && self.lock_server().is_none()
+        {
+            *self.lock_unanswered() = Some(Instant::now());
+        }
+        asked
     }
 
     /// NB: `path` is given **without** a leading slash (`"v1/preview"`), unlike
@@ -513,10 +602,7 @@ impl RemoteEngine {
         // a server from before is then answered with no request sent, which would answer a caller
         // that has gone.
         ctx.check()?;
-        let wait = ctx
-            .remaining()
-            .map_or(CAPABILITIES_TIMEOUT, |left| left.min(CAPABILITIES_TIMEOUT));
-        match self.server(&ctx.clone().with_timeout(wait)) {
+        match self.ask_bounded(ctx) {
             Ok(server) => Ok(server
                 .protocol
                 .as_deref()
@@ -1051,8 +1137,7 @@ impl Engine for RemoteEngine {
         // Not "Lakeleto Cloud": this points at whatever speaks the `/v1/*` contract, which today
         // means a `lakeleto serve`. Naming the endpoint says more than a brand would.
         let engine = format!("remote (HTTP @ {})", self.endpoint);
-        let ctx = RequestContext::detached().with_timeout(CAPABILITIES_TIMEOUT);
-        match self.server(&ctx) {
+        match self.ask_bounded(&RequestContext::detached()) {
             Ok(server) => Capabilities {
                 engine,
                 formats: server.engine.formats.clone(),
@@ -1283,11 +1368,8 @@ impl Peer for RemoteEngine {
     /// than [`CAPABILITIES_TIMEOUT`]. A server that does not answer, or states no row limit, has
     /// none known; the bytes are then this client's cap alone.
     fn export_limits(&self, ctx: &RequestContext) -> PeerLimits {
-        let wait = ctx
-            .remaining()
-            .map_or(CAPABILITIES_TIMEOUT, |left| left.min(CAPABILITIES_TIMEOUT));
         let stated = self
-            .server(&ctx.clone().with_timeout(wait))
+            .ask_bounded(ctx)
             .ok()
             .and_then(|server| server.limits.clone())
             .unwrap_or_default();

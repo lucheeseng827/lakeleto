@@ -3080,3 +3080,178 @@ mod export_through_a_remote_engine {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 }
+
+/// A far server that takes `GET /v1/engines` and never answers costs whoever asks a wait each
+/// time, where one that refuses at once costs a round trip. After one ask has waited the whole
+/// [`RemoteEngine::with_capabilities_timeout`], the engine leaves it alone for a while, answering
+/// as for a server that did not answer; a caller that ran out of its own time says nothing of the
+/// server, and an answer ends the wait.
+mod a_far_server_that_does_not_answer {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Short, so a test of a server that does not answer is not a test of patience.
+    const WAIT: Duration = Duration::from_millis(150);
+
+    /// A far server whose `/v1/engines` holds every ask until `answers` is set, then answers
+    /// with a server at protocol 1.14 reading Parquet; each ask is counted in `asked`.
+    async fn quiet_far(asked: Arc<AtomicUsize>, answers: Arc<AtomicBool>) -> std::net::SocketAddr {
+        let app = axum::Router::new().route(
+            "/v1/engines",
+            axum::routing::get(move || {
+                let asked = asked.clone();
+                let answers = answers.clone();
+                async move {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    while !answers.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    axum::Json(serde_json::json!({
+                        "version": "0.7.0",
+                        "protocol": "1.14",
+                        "engine": {
+                            "engine": "reader",
+                            "formats": ["parquet"],
+                            "sql": false,
+                            "profile": true,
+                            "remote": false,
+                        },
+                        "sql_available": false,
+                        "limits": { "max_export_rows": 1000000, "max_export_bytes": 536870912 },
+                    }))
+                }
+            }),
+        );
+        serve_app(app).await
+    }
+
+    fn engine_for(far: std::net::SocketAddr) -> RemoteEngine {
+        RemoteEngine::new(format!("http://{far}"), None).with_capabilities_timeout(WAIT)
+    }
+
+    /// One `/v1/engines` of a server reading through a far server that does not answer asks it
+    /// once, and the next asks it nothing: the near server says capabilities unknown and states
+    /// no export row limit, as it does after any ask that failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_near_engines_waits_for_it_once() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let far = quiet_far(asked.clone(), Arc::new(AtomicBool::new(false))).await;
+        let remote: Arc<dyn Engine> =
+            tokio::task::spawn_blocking(move || Arc::new(engine_for(far)) as Arc<dyn Engine>)
+                .await
+                .unwrap();
+        std::mem::forget(remote.clone());
+        let near = router(
+            EngineRegistry::new(remote),
+            10_000,
+            None,
+            None,
+            true,
+            store(),
+        );
+        let before = asked.load(Ordering::SeqCst);
+        for round in 0..2 {
+            let resp = near
+                .clone()
+                .oneshot(Request::get("/v1/engines").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let engine = body["engine"]["engine"].as_str().unwrap();
+            assert!(engine.contains("capabilities unknown"), "{round}: {engine}");
+            assert!(
+                body["limits"]["max_export_rows"].is_null(),
+                "{round}: {body}"
+            );
+            assert_eq!(
+                asked.load(Ordering::SeqCst) - before,
+                1,
+                "after /v1/engines {round}: one wait for the far server in all"
+            );
+        }
+    }
+
+    /// Inside the window the far server is not asked, whichever answer is wanted; with no window
+    /// it is asked each time, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inside_the_window_it_is_not_asked_and_with_none_it_is_asked_each_time() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let far = quiet_far(asked.clone(), Arc::new(AtomicBool::new(false))).await;
+        tokio::task::spawn_blocking(move || {
+            let engine = engine_for(far);
+            for _ in 0..3 {
+                assert!(engine.capabilities().formats.is_empty());
+            }
+            let limits =
+                lakeleto::engine::Peer::export_limits(&engine, &RequestContext::detached());
+            assert_eq!(limits.max_rows, None);
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "one wait, then none");
+
+            let each_time = engine_for(far).with_unanswered_window(Duration::ZERO);
+            for _ in 0..3 {
+                assert!(each_time.capabilities().formats.is_empty());
+            }
+            assert_eq!(asked.load(Ordering::SeqCst), 4, "a wait for each ask");
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A caller whose own deadline came before the wait's end learned nothing of the server: the
+    /// next caller asks again, and is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caller_out_of_its_own_time_leaves_it_to_be_asked_again() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::new(AtomicBool::new(false));
+        let far = quiet_far(asked.clone(), answers.clone()).await;
+        tokio::task::spawn_blocking(move || {
+            let engine = RemoteEngine::new(format!("http://{far}"), None)
+                .with_capabilities_timeout(Duration::from_secs(5));
+            let hurried = RequestContext::detached().with_timeout(Duration::from_millis(50));
+            let limits = lakeleto::engine::Peer::export_limits(&engine, &hurried);
+            assert_eq!(limits.max_rows, None);
+            answers.store(true, Ordering::SeqCst);
+            assert_eq!(engine.capabilities().formats, ["parquet"]);
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An answer ends the window: [`RemoteEngine::server`], asked directly, asks whatever the
+    /// window, and what it is told is then every caller's answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_ends_the_window() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::new(AtomicBool::new(false));
+        let far = quiet_far(asked.clone(), answers.clone()).await;
+        tokio::task::spawn_blocking(move || {
+            let engine = engine_for(far);
+            assert!(engine.capabilities().formats.is_empty());
+            answers.store(true, Ordering::SeqCst);
+            assert!(
+                engine.capabilities().formats.is_empty(),
+                "inside the window, not asked"
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            let server = engine.server(&RequestContext::detached()).unwrap();
+            assert_eq!(server.protocol.as_deref(), Some("1.14"));
+            assert_eq!(engine.capabilities().formats, ["parquet"]);
+            let limits =
+                lakeleto::engine::Peer::export_limits(&engine, &RequestContext::detached());
+            assert_eq!(limits.max_rows, Some(1_000_000));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+    }
+}
