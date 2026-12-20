@@ -3030,8 +3030,10 @@ mod export_through_a_remote_engine {
             let token = lakeleto::CancelToken::new();
             token.cancel();
             let gone = RequestContext::detached().with_cancel(token);
-            let passed = RequestContext::detached()
-                .with_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            let a_second_ago = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let passed = RequestContext::detached().with_deadline(a_second_ago);
             for (what, ctx, reason) in [
                 ("cancelled", gone, lakeleto::CancelReason::Requested),
                 (
@@ -3222,6 +3224,22 @@ mod a_far_server_that_does_not_answer {
             answers.store(true, Ordering::SeqCst);
             assert_eq!(engine.capabilities().formats, ["parquet"]);
             assert_eq!(asked.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A wait too long to represent is no wait of the engine's own, not a panic: the ask runs
+    /// under the caller's deadline, or none, and is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_too_long_to_represent_is_none_of_its_own() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let far = quiet_far(asked.clone(), Arc::new(AtomicBool::new(true))).await;
+        tokio::task::spawn_blocking(move || {
+            let engine = RemoteEngine::new(format!("http://{far}"), None)
+                .with_capabilities_timeout(Duration::MAX);
+            assert_eq!(engine.capabilities().formats, ["parquet"]);
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
         })
         .await
         .unwrap();

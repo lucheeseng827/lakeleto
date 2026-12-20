@@ -214,9 +214,10 @@ impl RequestContext {
         Self::default()
     }
 
-    /// Stop after `after` from now.
+    /// Stop after `after` from now. A timeout too long for an `Instant` to hold
+    /// (`Duration::MAX`) is no deadline: it would never pass.
     pub fn with_timeout(mut self, after: Duration) -> Self {
-        self.deadline = Some(Instant::now() + after);
+        self.deadline = Instant::now().checked_add(after);
         self
     }
 
@@ -448,6 +449,15 @@ mod tests {
             ctx.check(),
             Err(EngineError::Cancelled(CancelReason::Deadline))
         ));
+    }
+
+    /// A timeout past what an `Instant` can hold is no deadline, not a panic: it never passes.
+    #[test]
+    fn a_timeout_too_long_to_represent_is_no_deadline() {
+        let ctx = RequestContext::detached().with_timeout(Duration::MAX);
+        assert_eq!(ctx.deadline(), None);
+        assert_eq!(ctx.remaining(), None);
+        assert!(ctx.check().is_ok());
     }
 
     #[test]

@@ -453,9 +453,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without answering cost each of them 5 seconds: two for a near `/v1/engines`, one for each
   dashboard `HEAD` of an export. After one ask waits the whole 5 seconds unanswered, the far server
   is not asked again for 30 seconds, and those answers are given at once as for a server that did
-  not answer. A server that refuses the ask is still asked again next time, as one warming up
-  should be; a caller whose own deadline ended sooner says nothing of the server; an answer ends
-  the 30 seconds. A table's files and `lakeleto engines --remote-url` still ask each time.
+  not answer. A refusal that arrives whole, its status and message within the wait, is still asked
+  again next time, as a server warming up should be; one whose body stalls for the whole wait
+  costs it as silence does, and counts as silence. A caller whose own deadline ended sooner says
+  nothing of the server; an answer ends the 30 seconds. A table's files and `lakeleto engines --remote-url` still ask each time.
 - **An export is the whole view or refused (protocol 1.14).** `GET /v1/export` sent the first
   1,000,000 rows of a larger view and said nothing, and in a build without the SQL engine (the
   release binaries have it) a sorted or filtered view of a table of 200,000 rows or more was the

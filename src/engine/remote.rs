@@ -283,7 +283,8 @@ impl RemoteEngine {
 
     /// Override how long this engine waits for `GET /v1/engines` where it has an answer to give
     /// without one ([`CAPABILITIES_TIMEOUT`]): its capabilities, its export limits, and whether
-    /// its server answers `HEAD /v1/export`. For the tests, which would otherwise wait the whole
+    /// its server answers `HEAD /v1/export`. A wait too long to represent (`Duration::MAX`) is
+    /// none of the engine's own: the ask then runs under the caller's deadline, or the client's. For the tests, which would otherwise wait the whole
     /// of it for a server that does not answer, and for a caller whose server is known to be slow.
     pub fn with_capabilities_timeout(mut self, wait: Duration) -> Self {
         self.capabilities_timeout = wait;
@@ -598,9 +599,8 @@ impl RemoteEngine {
     /// [`CAPABILITIES_TIMEOUT`] (it has no `/v1/engines`, say), is taken as one from before. Only
     /// a deadline that passed, or a caller that cancelled, is an error.
     fn answers_export_head(&self, ctx: &RequestContext) -> Result<bool> {
-        // First: [`Self::server`] answers from what it keeps without looking at the context, and
-        // a server from before is then answered with no request sent, which would answer a caller
-        // that has gone.
+        // Check the context before anything else: a kept answer is given without a request, so
+        // a caller that cancelled, or whose deadline passed, would otherwise be answered.
         ctx.check()?;
         match self.ask_bounded(ctx) {
             Ok(server) => Ok(server

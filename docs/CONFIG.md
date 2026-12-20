@@ -1514,8 +1514,9 @@ SQL over files and profiles, and whether it answers `/v1/rows` and `/v1/stats` (
 `filtered_stats`), from `GET /v1/engines`, asked once and kept. A server that
 doesn't answer `/v1/engines` within 5 seconds, because it is down or doesn't serve that route, is
 reported as capabilities unknown, with no formats and no SQL; its other routes are still called.
-One that refuses the ask is asked again next time. One that holds it for the whole 5 seconds
-without answering is not asked again for 30 seconds: until then the capabilities, the export's
+One whose refusal arrives whole, its status and message within the 5 seconds, is asked again
+next time. One that holds the ask for the whole 5 seconds without answering, or sends a status
+and then holds its body that long, is not asked again for 30 seconds: until then the capabilities, the export's
 row limit and whether it answers `HEAD /v1/export` are given at once as for a server that did
 not answer, so a near server's `/v1/engines` states no formats and no `max_export_rows` (and the
 web app writes no mart manifest) until then. A caller whose own deadline ends sooner learns
