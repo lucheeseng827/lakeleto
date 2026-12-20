@@ -113,7 +113,7 @@ build has, as `serve` does; the global `--engine`, `--remote-url` and `-o` flags
 | `--default-scan <N>` | `10000` | Rows `profile` scans when the call doesn't say. |
 | `--max-rows <N>` | `1000` | The most rows `preview` and `query` return in one call (at least 1). |
 | `--max-bytes <N>` | `32768` | The most bytes of JSON one call returns (at least 1024); rows, entries or columns past it are left out, and the result says `truncated`, even if none are left (a single row bigger than the room). Any tool's result whose other fields alone come within 256 bytes of the cap, such as a `preview`'s `columns` for thousands of columns, is refused as `too_large` rather than sent over it. |
-| `--timeout <secs>` | `30` | How long a call may run. The engines stop at the deadline; a call one doesn't stop is answered with a `deadline` error a second after it, and its late result is dropped. |
+| `--timeout <secs>` | `30` | How long a call may run. The engines stop at the deadline; a call one doesn't stop is answered with a `deadline` error a second after it, and its late result is dropped. A number too large for the clock to keep is no limit. |
 
 ### What `--root` confines
 

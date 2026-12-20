@@ -749,6 +749,21 @@ fn a_call_whose_engine_ignores_its_deadline_is_answered_when_it_passes() {
     assert!(elapsed >= Duration::from_millis(50) + GRACE, "{elapsed:?}");
 }
 
+/// `lakeleto mcp --timeout 18446744073709551615`: a timeout too long to keep is no deadline, as it
+/// is for the call's own context, and the call is answered when it ends rather than panicking the
+/// server on its first call.
+#[test]
+fn a_timeout_too_long_to_keep_is_no_deadline() {
+    let forever = Limits {
+        timeout: Duration::from_secs(u64::MAX),
+        ..limits()
+    };
+    let messages = session(tools(None, forever), &[call(1, SLEEP, json!({ "ms": 20 }))]);
+    let (is_error, out) = outcome(&messages, 1);
+    assert!(!is_error, "{out}");
+    assert_eq!(out["slept"], json!(20));
+}
+
 #[test]
 fn a_call_past_the_running_limit_is_refused_as_busy() {
     let mut messages: Vec<Value> = (1..=MAX_RUNNING as i64)

@@ -447,6 +447,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GET /v1/engines` still sends `limits.max_db_connections`, now always `null`.
 
 ### Fixed
+- **`lakeleto mcp --timeout` with a number too large to keep no longer panics.** A timeout past
+  what the clock can hold (`--timeout 18446744073709551615`) panicked the server on its first
+  tool call, where the deadline was added to the time. It is now no limit, as a request's own
+  context already takes it. `lakeleto flight` refuses such a timeout at start, as before, and
+  takes at most a week.
 - **A far server that never answers costs one wait, not one per request.** A server reading
   through another (`--remote-url`) asked the far server's `GET /v1/engines` again on each request
   that wanted its capabilities, its export row limit or its `HEAD`, and one that held the request

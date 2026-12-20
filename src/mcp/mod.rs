@@ -76,7 +76,10 @@ struct Pending {
     id: Value,
     /// `id` as JSON text: what a cancellation names the call by.
     key: String,
-    deadline: Instant,
+    /// When the loop answers for the call if its thread has not: its timeout and [`GRACE`] from
+    /// when it started. None for a timeout too long to keep, which is no deadline, as it is for
+    /// the call's own context.
+    deadline: Option<Instant>,
     cancel: CancelToken,
 }
 
@@ -119,7 +122,7 @@ where
         if !open && session.pending.is_empty() {
             break;
         }
-        let next = session.pending.values().map(|p| p.deadline).min();
+        let next = session.pending.values().filter_map(|p| p.deadline).min();
         let event = match next {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(event) => event,
@@ -227,7 +230,7 @@ impl Session {
             Pending {
                 id,
                 key,
-                deadline: Instant::now() + timeout + GRACE,
+                deadline: Instant::now().checked_add(timeout.saturating_add(GRACE)),
                 cancel,
             },
         );
@@ -239,7 +242,7 @@ impl Session {
         let late: Vec<u64> = self
             .pending
             .iter()
-            .filter(|(_, call)| call.deadline <= now)
+            .filter(|(_, call)| call.deadline.is_some_and(|at| at <= now))
             .map(|(seq, _)| *seq)
             .collect();
         late.iter()
