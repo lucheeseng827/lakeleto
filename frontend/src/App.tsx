@@ -159,6 +159,13 @@ export function Root() {
 }
 
 export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) {
+  // Whether this connection's page is still the one shown: `Root` mounts an App per connection,
+  // so a handler that awaits the server checks this before it acts on the answer.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const [workspaces, setWorkspaces] = useState<WsMeta[]>([]);
   const [wsId, setWsId] = useState<string | null>(null);
@@ -631,6 +638,9 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   const openMartInDagpane = async (mart: string, name: string) => {
     const token = sendsToken(conn);
     const caps = await capsForMart(conn.caps, () => conn.backend.engines());
+    // Another server connected while this one was asked (`Root` mounts an App per connection):
+    // its manifest and notice are not the page's now.
+    if (!mounted.current) return;
     const exportRows = caps.limits?.max_export_rows;
     if (!exportRows) {
       setNotice(null);
