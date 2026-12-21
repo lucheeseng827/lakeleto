@@ -461,7 +461,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not answer. A refusal that arrives whole, its status and message within the wait, is still asked
   again next time, as a server warming up should be; one whose body stalls for the whole wait
   costs it as silence does, and counts as silence. A caller whose own deadline ended sooner says
-  nothing of the server; an answer ends the 30 seconds. A table's files and `lakeleto engines --remote-url` still ask each time.
+  nothing of the server; an answer ends the 30 seconds. A table's files and
+  `lakeleto engines --remote-url` still ask each time.
+  The web app's **Open in dagpane** on a mart asks `/v1/engines` again when the answer it
+  connected with states no export row bound, so a page that connected while the far server was
+  silent writes the manifest once it answers, rather than only after reconnecting.
 - **An export is the whole view or refused (protocol 1.14).** `GET /v1/export` sent the first
   1,000,000 rows of a larger view and said nothing, and in a build without the SQL engine (the
   release binaries have it) a sorted or filtered view of a table of 200,000 rows or more was the

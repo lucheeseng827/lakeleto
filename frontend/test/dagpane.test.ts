@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  dagpaneManifest, exportIsWhole, exportUrl, manifestFileName, martDagpaneManifest, martExportUrl, martMaxRows, paneFor, tomlString,
+  capsForMart, dagpaneManifest, exportIsWhole, exportUrl, manifestFileName, martDagpaneManifest, martExportUrl, martMaxRows, paneFor, tomlString,
   type DagpaneInput, type MartDagpaneInput,
 } from "../src/dagpane.ts";
 
@@ -167,6 +167,22 @@ test("from a server that refuses a larger export, a mart's source takes its whol
   assert.match(text, /^# max_rows is the 1,000,000 rows this Lakeleto exports at most\. It refuses an export of a$/m);
   assert.ok(!text.includes("one under"));
   assert.match(martDagpaneManifest({ ...revenue, exportRows: 1, whole: true }), /max_rows = 1, /);
+});
+
+test("a mart's bound is asked for again when the page's answer stated none, and only then", async () => {
+  let asked = 0;
+  const stated = { limits: { max_export_rows: 1_000_000 } };
+  const none: { limits?: { max_export_rows?: number } } = {};
+  // Stated when the page connected: not asked again.
+  assert.equal(await capsForMart(stated, async () => { asked++; return stated; }), stated);
+  assert.equal(asked, 0);
+  // Not stated then, as by a server whose far server had not answered, and stated now.
+  assert.equal(await capsForMart(none, async () => { asked++; return stated; }), stated);
+  assert.equal(asked, 1);
+  // Still not stated: the answer stands, and the manifest is refused as before.
+  assert.equal(await capsForMart(none, async () => { asked++; return none; }), none);
+  // An ask that fails leaves the page's answer.
+  assert.equal(await capsForMart(none, async () => { throw new Error("down"); }), none);
 });
 
 test("an export is whole or refused from a server at protocol 1.14 or later that writes it itself", () => {

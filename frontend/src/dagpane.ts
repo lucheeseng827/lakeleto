@@ -183,6 +183,23 @@ export function exportIsWhole(caps: { protocol?: Engines["protocol"]; engine: Pi
   return v[0] > 1 || (v[0] === 1 && v[1] >= 14);
 }
 
+/** The capabilities a mart's manifest is bounded by: `caps`, the server's answer when this page
+ *  connected, or, when they state no export row bound, its answer asked again by `ask`. A server
+ *  that reads through another states none while the far server leaves it unanswered, and states
+ *  it again once that server answers; this page would otherwise keep the first answer until it
+ *  reconnects. An ask that fails leaves `caps`, which then refuse as before. */
+export async function capsForMart<C extends { limits?: { max_export_rows?: number } }>(
+  caps: C,
+  ask: () => Promise<C>,
+): Promise<C> {
+  if (caps.limits?.max_export_rows) return caps;
+  try {
+    return await ask();
+  } catch {
+    return caps;
+  }
+}
+
 /** The most rows the mart's source takes, or null when no bound tells the whole mart from part
  *  of it. From a server whose export is whole or refused, the most an export holds: a mart of
  *  more is refused by the server. From one before, one under: an export of the most may be the

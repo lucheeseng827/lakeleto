@@ -1518,8 +1518,9 @@ One whose refusal arrives whole, its status and message within the 5 seconds, is
 next time. One that holds the ask for the whole 5 seconds without answering, or sends a status
 and then holds its body that long, is not asked again for 30 seconds: until then the capabilities, the export's
 row limit and whether it answers `HEAD /v1/export` are given at once as for a server that did
-not answer, so a near server's `/v1/engines` states no formats and no `max_export_rows` (and the
-web app writes no mart manifest) until then. A caller whose own deadline ends sooner learns
+not answer, so a near server's `/v1/engines` states no formats and no `max_export_rows` until
+then, and the web app writes no mart manifest; its **Open in dagpane** asks `/v1/engines` again
+when the answer it connected with stated no bound, so it writes one once the far server answers. A caller whose own deadline ends sooner learns
 nothing of the server and leaves it to be asked again; an answer ends the 30 seconds. A table's
 files and `lakeleto engines --remote-url …` ask whatever the 30 seconds. `lakeleto engines
 --remote-url …` prints what the server says: its version, its protocol, and a row per engine. It
@@ -1792,8 +1793,9 @@ false). From any other, to one row under it: an export from a server before 1.14
 through another server (whose protocol this one does not state), stops at that many rows without
 saying so, and dagpane refuses one that may have been cut. A server whose `/v1/engines` does not
 say that number gets no manifest, nor one that cuts at a single row, since no bound could be
-right. It is offered only while `@latest` names a version, and reads nothing else to write the
-file. The file names the server's address and the mart's path as `/v1/mart` gives it: under
+right; when the answer the page connected with stated no number, the server is asked again first,
+since one reading through another states none while its far server does not answer. It is offered
+only while `@latest` names a version, and reads nothing else to write the file. The file names the server's address and the mart's path as `/v1/mart` gives it: under
 `--root`, relative to the root, so the file reads the mart from a server started anywhere with
 that root; without one, the path the tab was opened by. It holds no token. The tab writes
 nothing: a version is withdrawn with `lakeleto create-table <mart> --withdraw <version>`.

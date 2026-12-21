@@ -12,7 +12,7 @@ import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { DriftView } from "./drift";
 import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
-import { dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV } from "./dagpane";
+import { capsForMart, dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 import { ConnectDialog } from "./connect";
@@ -625,16 +625,19 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   // read. Its source takes the most an export holds when the server refuses a larger one (protocol
   // 1.14, its own export), and one row under it from a server that cuts one, so a cut-off export is
   // refused. A server that does not say how many that is gets no manifest, nor one that cuts at a
-  // single row, since no bound could be right.
-  const openMartInDagpane = (mart: string, name: string) => {
+  // single row, since no bound could be right. One that did not say when this page connected is
+  // asked again first (`capsForMart`): one reading through another says again once its far server
+  // answers.
+  const openMartInDagpane = async (mart: string, name: string) => {
     const token = sendsToken(conn);
-    const exportRows = conn.caps.limits?.max_export_rows;
+    const caps = await capsForMart(conn.caps, () => conn.backend.engines());
+    const exportRows = caps.limits?.max_export_rows;
     if (!exportRows) {
       setNotice(null);
       setErr("Open in dagpane needs to know the most rows this server exports, and it does not say (no limits.max_export_rows in /v1/engines), so a dashboard could not tell an export cut at that many from the whole mart.");
       return;
     }
-    const whole = exportIsWhole(conn.caps);
+    const whole = exportIsWhole(caps);
     if (martMaxRows(exportRows, whole) === null) {
       setNotice(null);
       setErr(`Open in dagpane needs a bound under the most rows this server exports, ${exportRows}, since it cuts a larger export without saying (a server before protocol 1.14, or one reading through another server); there is none under ${exportRows}, so a dashboard could not tell the whole mart from its first row.`);
