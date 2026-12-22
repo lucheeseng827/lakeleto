@@ -6,6 +6,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+More ways to draw an answer: area and donut charts, and looks and curves for the kinds there were.
+
 ### Added
 - **Two more charts, and looks for the ones there were.** A SQL result's chart can now be an
   **Area** (a line filled down to zero) or a **Donut** (a slice per row, as its share of the
@@ -2148,7 +2152,8 @@ one pluggable trait.
 - Release scaffolding: `LICENSE` (Apache-2.0), `NOTICE`, `CONTRIBUTING.md` (DCO),
   `SECURITY.md`, `CODE_OF_CONDUCT.md`, and this changelog.
 
-[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.0...v0.5.1
