@@ -363,6 +363,47 @@ found      added-column, type-change
     reference. A busy server's `429` and a folder past its bound's `413` are shown as the server
     words them.
 
+### Do two stores hold the same rows? (`checksum`)
+
+`lakeleto diff` needs to read both tables. When the other copy is in a database, or on a machine
+this one cannot reach, compare two numbers instead:
+
+```bash
+lakeleto checksum exports/orders.parquet
+```
+
+```text
+exports/orders.parquet
+  rows  3
+  sum   2698581415962850066
+  spec  0.1-draft (md5-60)
+
+columns
+  day    days since 1970-01-01
+  id     exact at 0 place(s)
+  name   text
+  score  rounded to 6 place(s)
+```
+
+`sum` adds up one digest per row. A row's digest is 60 bits of the MD5 of its values, each written
+in one form that every store can spell: a decimal as an integer at its scale, a date as days, a
+timestamp as microseconds. A database computes the same digest over its own table in SQL, so when
+both numbers match, both copies hold the same rows, and no row has left either.
+
+- **Order and width play no part.** The rows may come in any order, the columns too, and an `INT`
+  equals a `BIGINT`. A duplicated row counts twice.
+- **Compare like with like.** Two checksums mean the same only where every column was written in the
+  same form: a decimal at two places on one side and four on the other gives another sum. `-o json`
+  carries each column's form in `columns`, with the spec's version.
+- **Floats are rounded to 6 places**, so a change smaller than that is not seen.
+- **What it will not digest** is refused by name: a list, a struct, a map, binary, a time of day.
+  `--columns id,name` digests the columns it names alone.
+- **Name the columns where one copy has more.** A table landed from a database's changes often
+  has columns of its own beside them, such as a log position. They are digested too unless
+  `--columns` leaves them out, and then the numbers differ over the same rows.
+- **What it reads:** any file, folder or lakehouse table this machine reads. A database's own table
+  is the database's to compute.
+
 ### Is the table still what it was? (`check`)
 
 `lakeleto check` is a gate for a CI job or a pipeline step: it measures a table and compares it

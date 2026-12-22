@@ -68,6 +68,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     contract here, of AdventureWorks' tables, is 192 KB and 11,521 values.
 
 ### Added
+- **`lakeleto checksum <table>`: a table as two numbers another store can check.** Its row count
+  and the sum of its rows' digests, over every row, by a written form of each value that a
+  database can compute in its own SQL. So a Parquet export and the Postgres table it came from
+  give the same two numbers when they hold the same rows, whatever the order of the rows and the
+  columns and however wide each column was written. `-o json` adds the form each column was
+  written in, which two checksums must share to be compared.
+  - A column with no such form (a list, a struct, binary) is refused by name; `--columns` digests
+    the others.
+  - It reads files and lakehouse tables, through the SQL engine (the release binaries have it). A
+    database's table is refused, as is a `--remote-url` server, whose queries are capped.
+  - The spec is in `src/row_digest`. No crate is added: the hash is one DataFusion links already.
 - **A chart has a colour.** A **colour** select beside a chart's columns picks one of eight
   palette colours: blue, the accent, by default, and orange, aqua, yellow, pink, green, violet
   and red. Each colour has its own shade for the light and the dark theme, and the order keeps

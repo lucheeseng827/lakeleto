@@ -3395,6 +3395,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "liblzma",
+ "md-5 0.11.0",
  "object_store",
  "opentelemetry-proto",
  "parquet",

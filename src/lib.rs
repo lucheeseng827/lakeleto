@@ -41,6 +41,10 @@ pub mod check;
 /// `check` reports as the rows of a table: `create-table --check-report`.
 #[cfg(feature = "parquet-out")]
 pub mod check_table;
+/// `lakeleto checksum`: a table's row count and the sum of its rows' digests, which a database can
+/// compute for its own copy in SQL.
+#[cfg(feature = "sql")]
+pub mod checksum;
 pub mod cli;
 pub mod confine;
 pub mod context;
@@ -89,6 +93,13 @@ pub mod observe;
 pub mod otel;
 pub mod protocol;
 pub mod render;
+/// The row-digest spec `lakeleto checksum` computes by: one digest per row, the same on every
+/// store that holds the row.
+///
+/// This directory is a copy. Its source is kept, and run against live engines, in the spec's own
+/// repository: a change made here alone is overwritten by the next copy.
+#[cfg(feature = "sql")]
+pub mod row_digest;
 pub mod shift;
 pub mod snapshot;
 pub mod source;

@@ -337,6 +337,22 @@ pub enum Cmd {
         fail_on: Vec<crate::diff::FailOn>,
     },
 
+    /// A table as two numbers: its row count, and the sum of its rows' digests, read from every
+    /// row. A row's digest is a hash of one written form of its values, which a database can
+    /// compute in its own SQL, so a file and a database table that hold the same rows give the
+    /// same two numbers, whatever the order of the rows or the columns. A column of a type with no
+    /// such form (a list, a struct, binary) is refused by name; `--columns` digests the others.
+    /// `-o table` (the default) or `json`.
+    #[cfg(feature = "sql")]
+    Checksum {
+        /// The table: a file, a directory, or an object-store or catalog URI.
+        path: PathBuf,
+        /// Digest these columns alone, named as the table spells them. Comma-separated or
+        /// repeated.
+        #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+        columns: Vec<String>,
+    },
+
     /// The schema variants across the files of a directory of Parquet files, from their footers:
     /// which files and partitions hold each, how each differs from a reference — columns added,
     /// dropped, retyped or reordered — and every column the files give more than one type, which
@@ -1140,6 +1156,30 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 code = crate::diff::EXIT_FOUND;
             }
         }
+        #[cfg(feature = "sql")]
+        Cmd::Checksum { path, columns } => {
+            // A server caps what a query returns, and the sum of some rows is no checksum.
+            if uses_remote(cli) {
+                return Err(EngineError::UnsupportedOperation {
+                    engine: "remote".to_string(),
+                    op: "read a table's checksum".to_string(),
+                    hint: "run `lakeleto checksum` where the table is: on that machine, or over a \
+                           path or object-store URI this machine can read"
+                        .to_string(),
+                });
+            }
+            let source = source_for(cli, path)?;
+            let report = crate::checksum::checksum(&ctx, &engines_for(cli)?, &source, columns)?;
+            let text = match output {
+                Output::Json => {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Other(format!("encode the checksum: {e}")))?
+                        + "\n"
+                }
+                _ => crate::checksum::render_text(&report),
+            };
+            write!(sink, "{text}")?;
+        }
         Cmd::Drift {
             path,
             reference,
@@ -1809,10 +1849,10 @@ fn check_output(cmd: &Cmd, output: Output, out: bool, stdout_is_terminal: bool) 
             output.name()
         ));
     }
-    // A drift is a report with two forms.
-    if name == "drift" && !matches!(output, Output::Table | Output::Json) {
+    // Each is a report with two forms.
+    if matches!(name, "drift" | "checksum") && !matches!(output, Output::Table | Output::Json) {
         return refuse(format!(
-            "`drift` prints a report: `-o table` or `json`, not `{}`",
+            "`{name}` prints a report: `-o table` or `json`, not `{}`",
             output.name()
         ));
     }
@@ -1981,6 +2021,8 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Profile { .. } => "profile",
         Cmd::Info { .. } => "info",
         Cmd::Diff { .. } => "diff",
+        #[cfg(feature = "sql")]
+        Cmd::Checksum { .. } => "checksum",
         Cmd::Drift { .. } => "drift",
         #[cfg(feature = "openlineage")]
         Cmd::Lineage { .. } => "lineage",
