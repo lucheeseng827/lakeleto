@@ -1,16 +1,18 @@
 // chart — one chart of one answer (0.6, ADR-0003 item a). A SQL tab's result, or a cached run,
-// drawn as a bar, line, scatter or histogram, by hand in SVG on viz.tsx's primitives: no chart
-// library, as the app is embedded in the binary. Not a dashboard: no layout, inputs or sharing —
+// drawn as a bar, line, area, scatter, donut or histogram, by hand in SVG on viz.tsx's primitives:
+// no chart library, as the app is embedded in the binary. A bar, line, area or point can be drawn
+// in a look (a gradient, a hatch, dots, dashes, a glow) and a line in a curve: SVG defs of the
+// series' own colour, which change how a mark is painted and no value it shows. Not a dashboard: no layout, inputs or sharing —
 // those are dagpane's. The chart's settings live with its tab and its saved query.
 // A chart is drawn from a list of series, each in a colour of the palette (ADR-0004, step 1): its
 // own answer, then up to four saved queries laid over it, each run when the tab runs (step 2).
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import type { Bin, Column, Row } from "./api";
 import {
-  across, addLayer, answerOf, axisNameOf, chartFits, continuous, DAY, defaultChart, evenBins, kindsFor, labelOf, layerRefusal, layerSlots,
-  LAYER_ROWS, LAYERS_MAX, layerXRefusal, legendOf, layersToRun, nextChart, niceStep, numberLabel, plotSeries, removeLayer, roundBins, scaleOf,
-  seriesOf, slotColor, SLOTS, ticks, valueOf, type ChartKind, type ChartSpec, type Layer, type LayerAnswer,
-  type Plotted, type ResultMode, type Series, type SeriesRows, type Slot,
+  across, addLayer, answerOf, arcPath, areaPathOf, axisNameOf, chartFits, continuous, curvesFor, DAY, defaultChart, donutSlices, evenBins, kindsFor, labelOf,
+  layered, layerRefusal, layerSlots, LAYER_ROWS, LAYERS_MAX, layerXRefusal, legendOf, layersToRun, looksFor, nextChart, niceStep, numberLabel, pathOf,
+  plotSeries, removeLayer, roundBins, scaleOf, seriesOf, slotColor, SLOTS, ticks, valueOf, zeroBased, type ChartKind, type ChartSpec, type Curve,
+  type Layer, type LayerAnswer, type Look, type Plotted, type ResultMode, type Series, type SeriesRows, type Slot,
 } from "./chartmath";
 import { Banner, Button, Select } from "./components";
 import { HistogramDetail } from "./viz";
@@ -22,6 +24,154 @@ interface Point { x: number; y: number; label: string; ylabel: string; }
 const W = 760, H = 320, L = 64, R = 16, T = 12, B = 44;
 const PW = W - L - R, PH = H - T - B;
 
+/** A kind drawn along an x and up a y. */
+type AxisKind = Exclude<ChartKind, "histogram" | "donut">;
+/** A mark of a series where it is drawn: its centre, its hover text, and a bar's left edge. */
+interface Dot { cx: number; cy: number; tip: string; bx: number; }
+
+/** An id for a chart's SVG defs that no other chart on the page has. React's ids hold colons,
+ *  which a `url(#…)` reference would need escaped. */
+const useDefsId = () => "c" + useId().replace(/[^A-Za-z0-9_-]/g, "");
+
+/** The defs a series' look needs, in its own colour: a gradient, a pattern or a filter, named
+ *  `id`. The look is one of a fixed set of names and the colour a palette variable, so nothing
+ *  the user typed is written here. */
+function LookDefs({ id, kind, look, color, y0 }: { id: string; kind: ChartKind; look?: Look; color: string; y0: number }) {
+  if (!look || look === "dashed") return null;
+  if (look === "glow") {
+    // In the plot's own units: a level line has a box of no height, which a filter sized by its
+    // mark's box would draw as nothing.
+    return (
+      <filter id={id} filterUnits="userSpaceOnUse" x={0} y={0} width={W} height={H}>
+        <feGaussianBlur in="SourceGraphic" stdDeviation={5} result="blur" />
+        <feMerge><feMergeNode in="blur" /><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+      </filter>
+    );
+  }
+  if (look === "gradient") {
+    // A bar fades along its own length, from its value's end to the baseline: down for a bar
+    // above zero, up (the second gradient) for one below. An area fades towards its baseline
+    // from both sides: from the top of the plot down to it, and from the bottom up to it, so
+    // an area under zero is filled as one over it is.
+    return kind === "bar" ? (<>
+      <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" style={{ stopColor: color, stopOpacity: 1 }} /><stop offset="1" style={{ stopColor: color, stopOpacity: 0.25 }} />
+      </linearGradient>
+      <linearGradient id={`${id}-below`} x1="0" y1="1" x2="0" y2="0">
+        <stop offset="0" style={{ stopColor: color, stopOpacity: 1 }} /><stop offset="1" style={{ stopColor: color, stopOpacity: 0.25 }} />
+      </linearGradient>
+    </>) : (
+      <linearGradient id={id} gradientUnits="userSpaceOnUse" x1={0} y1={T} x2={0} y2={T + PH}>
+        <stop offset="0" style={{ stopColor: color, stopOpacity: 0.55 }} />
+        <stop offset={Math.min(1, Math.max(0, (y0 - T) / PH))} style={{ stopColor: color, stopOpacity: 0.02 }} />
+        <stop offset="1" style={{ stopColor: color, stopOpacity: 0.55 }} />
+      </linearGradient>
+    );
+  }
+  if (look === "hatched") {
+    return (
+      <pattern id={id} patternUnits="userSpaceOnUse" width={7} height={7} patternTransform="rotate(45)">
+        <rect width={7} height={7} fill={color} opacity={0.14} />
+        <line x1={0} y1={0} x2={0} y2={7} stroke={color} strokeWidth={2.5} />
+      </pattern>
+    );
+  }
+  return (
+    <pattern id={id} patternUnits="userSpaceOnUse" width={7} height={7}>
+      <rect width={7} height={7} fill={color} opacity={0.1} />
+      <circle cx={3.5} cy={3.5} r={1.3} fill={color} />
+    </pattern>
+  );
+}
+
+/** One series' marks: bars from the baseline `y0`, a line or an area through its points in the
+ *  chart's curve, points, each in the series' colour and the chart's look. With no look and no
+ *  curve a bar, a line and a point are drawn as they were before there were any. */
+function Marks({ kind, look, curve, id, color, dots, bw, y0, ring }: {
+  kind: AxisKind; look?: Look; curve?: Curve; id: string; color: string; dots: Dot[]; bw: number; y0: number;
+  /** Points ringed in the surface colour, to part those of several series. */
+  ring?: boolean;
+}) {
+  const paint = look && look !== "dashed" && look !== "glow" ? `url(#${id})` : null;
+  const glow = look === "glow" ? `url(#${id})` : undefined;
+  const xy = dots.map((d) => ({ x: d.cx, y: d.cy }));
+  const lined = kind === "line" || kind === "area";
+  return (
+    <g filter={glow}>
+      {kind === "bar" && dots.map((d, i) => (
+        <rect key={i} x={d.bx} width={Math.max(1, bw)} y={Math.min(y0, d.cy)} height={Math.max(1, Math.abs(d.cy - y0))}
+          fill={paint ? (look === "gradient" && d.cy > y0 ? `url(#${id}-below)` : paint) : color}
+          stroke={look === "hatched" ? color : undefined}>
+          <title>{d.tip}</title>
+        </rect>
+      ))}
+      {kind === "area" && <path d={areaPathOf(xy, y0, curve)} fill={paint ?? color} fillOpacity={paint ? 1 : 0.22} stroke="none" />}
+      {lined && <path d={pathOf(xy, curve)} fill="none" stroke={color} strokeWidth={2} strokeDasharray={look === "dashed" ? "7 5" : undefined} />}
+      {(kind === "scatter" || (lined && dots.length <= 300)) && dots.map((d, i) => (
+        <circle key={i} cx={d.cx} cy={d.cy} r={kind === "scatter" ? 3.5 : 2.5} fill={color} opacity={kind === "scatter" ? 0.7 : 1}
+          stroke={ring ? "var(--bg)" : undefined} strokeWidth={ring ? (kind === "scatter" ? 1 : 0) : undefined}>
+          <title>{d.tip}</title>
+        </circle>
+      ))}
+    </g>
+  );
+}
+
+const share = (s: number) => `${(100 * s).toFixed(s < 0.1 ? 1 : 0)}%`;
+const DR = 150, R1 = 132, R0 = 84;
+
+/** A donut of `rows`: a slice to each row with a positive number, as its share of their sum, with
+ *  the sum in the middle and every slice's name, number and share listed beside it. Past seven
+ *  slices the smallest are one grey slice. Shares of a whole only: to compare close values, bars
+ *  read better, and the kind select is one click away. */
+function Donut({ spec, columns, rows, note }: { spec: ChartSpec; columns: Column[]; rows: Row[]; note?: string }) {
+  const id = useDefsId();
+  const xCol = columns.find((c) => c.name === spec.x)!, yCol = columns.find((c) => c.name === spec.y)!;
+  const { slices, total, left } = donutSlices(xCol, yCol, rows);
+  const leftOut = left > 0 ? ` · ${left.toLocaleString()} left out, with no ${spec.y} above zero: a slice has a size` : "";
+  if (!slices.length) {
+    return <figure style={{ margin: 0 }}><div style={caption}>No row has a {spec.y} above zero to draw a slice of.</div><figcaption style={caption}>0 rows drawn{leftOut}{note ? ` · ${note}` : ""}</figcaption></figure>;
+  }
+  const drawn = rows.length - left;
+  const folded = slices[slices.length - 1].color === "var(--muted)" ? drawn - (slices.length - 1) : 0;
+  const sum = total.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return (
+    <figure style={{ margin: 0 }}>
+      <div style={{ display: "flex", gap: 24, alignItems: "center", flexWrap: "wrap" }}>
+        <svg viewBox={`0 0 ${2 * DR} ${2 * DR}`} width={2 * DR} style={{ maxWidth: "100%", flex: "none", display: "block" }}
+          role="img" aria-label={`donut chart of ${spec.y} by ${spec.x}, ${slices.length} slices of ${sum}`}>
+          <defs><LookDefs id={id} kind="donut" look={spec.look} color="" y0={0} /></defs>
+          {/* The glow is a filter in the plot's units, sized for the wide plot: here it need only cover the ring. */}
+          <g filter={spec.look === "glow" ? `url(#${id})` : undefined}>
+            {slices.map((s, i) => (
+              <path key={i} d={arcPath(DR, DR, R0, R1, s.from, s.to)} fill={s.color} fillRule="evenodd" stroke="var(--bg)" strokeWidth={2} strokeLinejoin="round">
+                <title>{`${spec.x}: ${s.label}\n${spec.y}: ${s.ylabel}\n${share(s.share)} of ${sum}`}</title>
+              </path>
+            ))}
+          </g>
+          <text x={DR} y={DR + 2} textAnchor="middle" fill="var(--fg)" style={{ fontFamily: "var(--font-sans)", fontSize: 24, fontWeight: 600 }}>{sum}</text>
+          <text x={DR} y={DR + 22} textAnchor="middle" fill="var(--muted)" style={{ fontFamily: "var(--font-sans)", fontSize: 12 }}>{yCol.name.length > 22 ? yCol.name.slice(0, 21) + "…" : yCol.name}</text>
+        </svg>
+        <table style={{ borderCollapse: "collapse", fontSize: "var(--text-12)", color: "var(--fg)" }} aria-label={`the slices: ${spec.x}, ${spec.y} and share`}>
+          <tbody>
+            {slices.map((s, i) => (
+              <tr key={i}>
+                <td style={{ padding: "3px 8px 3px 0" }}>{swatch(s.color)}</td>
+                <td style={{ padding: "3px 16px 3px 0", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={s.label}>{s.label}</td>
+                <td style={{ padding: "3px 16px 3px 0", textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{s.value.toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
+                <td style={{ padding: "3px 0", textAlign: "right", color: "var(--muted)", fontVariantNumeric: "tabular-nums" }}>{share(s.share)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <figcaption style={caption}>
+        {drawn.toLocaleString()} row{drawn === 1 ? "" : "s"} drawn{folded ? `, the ${folded.toLocaleString()} smallest as one slice` : ""}{leftOut}{note ? ` · ${note}` : ""}
+      </figcaption>
+    </figure>
+  );
+}
+
 /** One chart of `rows`, as `spec` says. `note` says how much of the answer the rows are. */
 export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns: Column[]; rows: Row[]; note?: string }) {
   const xCol = columns.find((c) => c.name === spec.x)!;
@@ -29,6 +179,8 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
   const series = seriesOf(spec);
   const { color } = series[0];
   const legend = <Legend entries={legendOf(series)} />;
+  const id = useDefsId();
+  if (spec.kind === "donut") return <Donut spec={spec} columns={columns} rows={rows} note={note} />;
   if (spec.kind === "histogram") {
     const values = rows.map((r) => valueOf(r[spec.x], sx)).filter((v): v is number => v !== null);
     const label = labelOf(sx);
@@ -50,15 +202,16 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
     if (y === null || x === null) return;
     points.push({ x, y, label: raw === null || raw === undefined ? "·" : String(raw), ylabel: String(r[yCol.name]) });
   });
-  if (spec.kind === "line" && continuous(sx)) points.sort((a, b) => a.x - b.x);
+  const kind: AxisKind = spec.kind;
+  if ((kind === "line" || kind === "area") && continuous(sx)) points.sort((a, b) => a.x - b.x);
   const left = rows.length - points.length;
   if (!points.length) {
     return <figure style={{ margin: 0 }}><div style={caption}>No row has both {spec.x} and {spec.y} to draw.</div><Caption drawn={0} left={left} what={`${spec.x} or ${spec.y}`} note={note} /></figure>;
   }
 
-  // y: bars stand on zero, so their axis includes it; lines and points span their values.
+  // y: bars and areas stand on zero, so their axis includes it; lines and points span their values.
   let ylo = Math.min(...points.map((p) => p.y)), yhi = Math.max(...points.map((p) => p.y));
-  if (spec.kind === "bar") { ylo = Math.min(0, ylo); yhi = Math.max(0, yhi); }
+  if (zeroBased(kind)) { ylo = Math.min(0, ylo); yhi = Math.max(0, yhi); }
   if (ylo === yhi) { ylo -= 1; yhi += 1; }
   // The axis runs from a tick to a tick, so the highest and lowest values sit under a label.
   const ystep = niceStep(yhi - ylo, 5);
@@ -67,7 +220,7 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
   const yAt = (v: number) => T + PH - ((v - ylo) / (yhi - ylo)) * PH;
 
   // x: a number or a time along a scale; categories (and bars) one band per row, in row order.
-  const banded = spec.kind === "bar" || !continuous(sx);
+  const banded = kind === "bar" || !continuous(sx);
   let xlo = 0, xhi = 1;
   if (!banded) {
     xlo = Math.min(...points.map((p) => p.x)); xhi = Math.max(...points.map((p) => p.x));
@@ -87,29 +240,16 @@ export function Chart({ spec, columns, rows, note }: { spec: ChartSpec; columns:
     <figure style={{ margin: 0 }}>
       {legend}
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: W, display: "block", fontFamily: "var(--font-mono)", fontSize: 10 }}
-        role="img" aria-label={`${spec.kind} chart of ${spec.y} by ${spec.x}, ${points.length} points`}>
+        role="img" aria-label={`${kind} chart of ${spec.y} by ${spec.x}, ${points.length} points`}>
+        <defs><LookDefs id={id} kind={kind} look={spec.look} color={color} y0={yAt(0)} /></defs>
         {yat.map((t) => (
           <g key={"y" + t}>
             <line x1={L} x2={L + PW} y1={yAt(t)} y2={yAt(t)} stroke="var(--line)" />
             <text x={L - 6} y={yAt(t) + 3} textAnchor="end" fill="var(--muted)">{numberLabel(t, ystep)}</text>
           </g>
         ))}
-        {spec.kind === "bar" && points.map((p, i) => {
-          const y0 = yAt(0), y1 = yAt(p.y);
-          return (
-            <rect key={i} x={L + band * i + band * 0.1} width={Math.max(1, band * 0.8)} y={Math.min(y0, y1)} height={Math.max(1, Math.abs(y1 - y0))} fill={color}>
-              <title>{tip(p)}</title>
-            </rect>
-          );
-        })}
-        {spec.kind === "line" && (
-          <path d={points.map((p, i) => `${i ? "L" : "M"}${xAt(p, i).toFixed(1)},${yAt(p.y).toFixed(1)}`).join(" ")} fill="none" stroke={color} strokeWidth={2} />
-        )}
-        {(spec.kind === "scatter" || (spec.kind === "line" && points.length <= 300)) && points.map((p, i) => (
-          <circle key={i} cx={xAt(p, i)} cy={yAt(p.y)} r={spec.kind === "scatter" ? 3.5 : 2.5} fill={color} opacity={spec.kind === "scatter" ? 0.7 : 1}>
-            <title>{tip(p)}</title>
-          </circle>
-        ))}
+        <Marks kind={kind} look={spec.look} curve={spec.curve} id={id} color={color} bw={band * 0.8} y0={yAt(0)}
+          dots={points.map((p, i) => ({ cx: xAt(p, i), cy: yAt(p.y), tip: tip(p), bx: L + band * i + band * 0.1 }))} />
         <line x1={L} x2={L + PW} y1={T + PH + 0.5} y2={T + PH + 0.5} stroke="var(--muted)" />
         {banded
           ? points.map((p, i) => (i % every === 0 ? (
@@ -139,7 +279,8 @@ interface Drawn { series: Series; rows: SeriesRows; longer: boolean; }
 /** A chart of more than one series (ADR-0004, step 2): the chart's own answer and the saved
  *  queries laid over it, along one x and up one y. A chart of one series is `Chart`, drawn as it
  *  always was. Bars of a band stand side by side, in series order. */
-function LayeredChart({ kind, drawn, note }: { kind: Exclude<ChartKind, "histogram">; drawn: Drawn[]; note?: string }) {
+function LayeredChart({ kind, look, curve, drawn, note }: { kind: AxisKind; look?: Look; curve?: Curve; drawn: Drawn[]; note?: string }) {
+  const id = useDefsId();
   const { banded, bands, series } = plotSeries(kind, drawn.map((d) => d.rows));
   const sx = scaleOf(drawn[0].rows.x.data_type);
   const marks = series.flatMap((p) => p.marks);
@@ -151,7 +292,7 @@ function LayeredChart({ kind, drawn, note }: { kind: Exclude<ChartKind, "histogr
 
   // y: as `Chart`, across every series.
   let ylo = Math.min(...marks.map((m) => m.y)), yhi = Math.max(...marks.map((m) => m.y));
-  if (kind === "bar") { ylo = Math.min(0, ylo); yhi = Math.max(0, yhi); }
+  if (zeroBased(kind)) { ylo = Math.min(0, ylo); yhi = Math.max(0, yhi); }
   if (ylo === yhi) { ylo -= 1; yhi += 1; }
   const ystep = niceStep(yhi - ylo, 5);
   ylo = Math.floor(ylo / ystep) * ystep; yhi = Math.ceil(yhi / ystep) * ystep;
@@ -179,6 +320,7 @@ function LayeredChart({ kind, drawn, note }: { kind: Exclude<ChartKind, "histogr
     <figure style={{ margin: 0 }}>
       {legend}
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: W, display: "block", fontFamily: "var(--font-mono)", fontSize: 10 }} role="img" aria-label={what}>
+        <defs>{drawn.map((d, j) => <LookDefs key={j} id={`${id}-${j}`} kind={kind} look={look} color={d.series.color} y0={yAt(0)} />)}</defs>
         {yat.map((t) => (
           <g key={"y" + t}>
             <line x1={L} x2={L + PW} y1={yAt(t)} y2={yAt(t)} stroke="var(--line)" />
@@ -189,25 +331,8 @@ function LayeredChart({ kind, drawn, note }: { kind: Exclude<ChartKind, "histogr
           const d = drawn[j], { color, label } = d.series;
           const tip = (m: Plotted["marks"][number]) => `${label}\n${d.rows.x.name}: ${m.label}\n${d.rows.y.name}: ${m.ylabel}`;
           return (
-            <g key={j}>
-              {kind === "bar" && p.marks.map((m, i) => {
-                const y0 = yAt(0), y1 = yAt(m.y);
-                return (
-                  <rect key={i} x={L + band * m.x + band * 0.1 + each * j} width={Math.max(1, each - gap)} y={Math.min(y0, y1)} height={Math.max(1, Math.abs(y1 - y0))} fill={color}>
-                    <title>{tip(m)}</title>
-                  </rect>
-                );
-              })}
-              {kind === "line" && (
-                <path d={p.marks.map((m, i) => `${i ? "L" : "M"}${xAt(m.x).toFixed(1)},${yAt(m.y).toFixed(1)}`).join(" ")} fill="none" stroke={color} strokeWidth={2} />
-              )}
-              {(kind === "scatter" || (kind === "line" && p.marks.length <= 300)) && p.marks.map((m, i) => (
-                <circle key={i} cx={xAt(m.x)} cy={yAt(m.y)} r={kind === "scatter" ? 3.5 : 2.5} fill={color} opacity={kind === "scatter" ? 0.7 : 1}
-                  stroke="var(--bg)" strokeWidth={kind === "scatter" ? 1 : 0}>
-                  <title>{tip(m)}</title>
-                </circle>
-              ))}
-            </g>
+            <Marks key={j} kind={kind} look={look} curve={curve} id={`${id}-${j}`} color={color} bw={each - gap} y0={yAt(0)} ring
+              dots={p.marks.map((m) => ({ cx: xAt(m.x), cy: yAt(m.y), tip: tip(m), bx: L + band * m.x + band * 0.1 + each * j }))} />
           );
         })}
         <line x1={L} x2={L + PW} y1={T + PH + 0.5} y2={T + PH + 0.5} stroke="var(--muted)" />
@@ -288,8 +413,11 @@ function Caption({ drawn, left, what, note }: { drawn: number; left: number; wha
 }
 
 const KINDS: { value: ChartKind; label: string }[] = [
-  { value: "bar", label: "Bar" }, { value: "line", label: "Line" }, { value: "scatter", label: "Scatter" }, { value: "histogram", label: "Histogram" },
+  { value: "bar", label: "Bar" }, { value: "line", label: "Line" }, { value: "area", label: "Area" }, { value: "scatter", label: "Scatter" },
+  { value: "donut", label: "Donut" }, { value: "histogram", label: "Histogram" },
 ];
+const LOOK_NAMES: Record<Look, string> = { gradient: "Gradient", hatched: "Hatched", dotted: "Dotted", dashed: "Dashed", glow: "Glow" };
+const CURVE_NAMES: Record<Curve, string> = { smooth: "Smooth", step: "Steps" };
 
 /** What a chart needs to lay saved queries over its answer (ADR-0004, step 2). */
 export interface LayerProps {
@@ -330,8 +458,8 @@ export function ResultPane({ columns, rows, mode, chart, onMode, onChart, table,
   // clears the answers), when the chart is first shown, and when a layer is added. A layer whose
   // saved query is gone is not run.
   const nameOf = (id: string) => layers?.queries.find((q) => q.id === id)?.name;
-  const layered = mode === "chart" && layers && spec && spec.kind !== "histogram" ? spec.layers ?? [] : [];
-  const want = layers ? layersToRun(layered, layers.answers, (id) => nameOf(id) !== undefined).join("\n") : "";
+  const laid = mode === "chart" && layers && spec && layered(spec.kind) ? spec.layers ?? [] : [];
+  const want = layers ? layersToRun(laid, layers.answers, (id) => nameOf(id) !== undefined).join("\n") : "";
   useEffect(() => { if (want && layers) layers.onRun(want.split("\n")); }, [want]); // eslint-disable-line react-hooks/exhaustive-deps
   const xCol = spec ? columns.find((c) => c.name === spec.x) : undefined;
   return (
@@ -353,24 +481,35 @@ export function ResultPane({ columns, rows, mode, chart, onMode, onChart, table,
           )}
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: "6px 0 10px" }}>
             <Select value={spec.kind} onChange={(v) => set({ kind: v as ChartKind })} options={kinds} title="chart kind" />
-            <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>{spec.kind === "histogram" ? "of" : "x"}</span>
+            {curvesFor(spec.kind).length > 0 && (
+              <Select value={spec.curve ?? ""} onChange={(v) => set({ curve: (v || undefined) as Curve | undefined })} title="how the line joins its points"
+                options={[{ value: "", label: "Straight" }, ...curvesFor(spec.kind).map((c) => ({ value: c, label: CURVE_NAMES[c] }))]} />
+            )}
+            {looksFor(spec.kind).length > 0 && (
+              <Select value={spec.look ?? ""} onChange={(v) => set({ look: (v || undefined) as Look | undefined })} title="how the marks are drawn: the values and the axes stay as they are"
+                options={[{ value: "", label: "Plain" }, ...looksFor(spec.kind).map((l) => ({ value: l, label: LOOK_NAMES[l] }))]} />
+            )}
+            <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>{spec.kind === "histogram" ? "of" : spec.kind === "donut" ? "slices" : "x"}</span>
             <Select value={spec.x} onChange={(v) => set({ x: v })} title="the column along x"
               options={columns.filter((c) => spec.kind !== "histogram" || continuous(scaleOf(c.data_type))).map((c) => c.name)} />
             {spec.kind !== "histogram" && (<>
-              <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>y</span>
-              <Select value={spec.y ?? ""} onChange={(v) => set({ y: v })} title="the number up y" options={numbers.map((c) => c.name)} />
+              <span style={{ color: "var(--muted)", fontSize: "var(--text-12)" }}>{spec.kind === "donut" ? "sized by" : "y"}</span>
+              <Select value={spec.y ?? ""} onChange={(v) => set({ y: v })} title={spec.kind === "donut" ? "the number each slice is a share of" : "the number up y"} options={numbers.map((c) => c.name)} />
             </>)}
-            <span style={{ color: "var(--muted)", fontSize: "var(--text-12)", display: "inline-flex", alignItems: "center", gap: 6 }}>colour {swatch(slotColor(spec.color))}</span>
-            <Select value={spec.color ?? "s1"} onChange={(v) => set({ color: v as Slot })} title="the chart's colour"
-              options={SLOTS.map((s) => ({ value: s.slot, label: s.name }))} />
-            {layers && spec.kind !== "histogram" && (
+            {/* A donut's slices take the palette in order, so it has no one colour to pick. */}
+            {spec.kind !== "donut" && (<>
+              <span style={{ color: "var(--muted)", fontSize: "var(--text-12)", display: "inline-flex", alignItems: "center", gap: 6 }}>colour {swatch(slotColor(spec.color))}</span>
+              <Select value={spec.color ?? "s1"} onChange={(v) => set({ color: v as Slot })} title="the chart's colour"
+                options={SLOTS.map((s) => ({ value: s.slot, label: s.name }))} />
+            </>)}
+            {layers && layered(spec.kind) && (
               <Button size="sm" onClick={() => setAdding(true)} disabled={adding || !layers.queries.length || (spec.layers?.length ?? 0) >= LAYERS_MAX}
                 title={!layers.queries.length ? "save a query first: a layer is a saved query's answer, drawn over this chart"
                   : (spec.layers?.length ?? 0) >= LAYERS_MAX ? `a chart lays at most ${LAYERS_MAX} saved queries over its own answer`
                     : "lay a saved query's answer over this chart, along the same x"}>+ Layer</Button>
             )}
           </div>
-          {adding && layers && xCol && spec.kind !== "histogram" && (
+          {adding && layers && xCol && layered(spec.kind) && (
             <LayerPicker chartX={xCol} queries={layers.queries} answers={layers.answers} onRun={layers.onRun}
               onAdd={(l) => { setAdding(false); set({ layers: addLayer(spec, l) }); }} onCancel={() => setAdding(false)} />
           )}
@@ -395,7 +534,7 @@ function LayersOver({ spec, columns, rows, note, layers, nameOf, set }: {
   const own = <Chart spec={ownOnly(spec)} columns={columns} rows={rows} note={note} />;
   const count = `${all.length} layer${all.length === 1 ? "" : "s"}`;
   if (!layers) return <>{own}<div style={caption}>This chart's {count} {all.length === 1 ? "is" : "are"} drawn when its query runs in a tab, not over a kept result: this is its own answer only.</div></>;
-  if (spec.kind === "histogram") return <>{own}<div style={caption}>This chart's {count} {all.length === 1 ? "is" : "are"} not drawn on a histogram: change its kind to draw {all.length === 1 ? "it" : "them"}.</div></>;
+  if (spec.kind === "histogram" || spec.kind === "donut") return <>{own}<div style={caption}>This chart's {count} {all.length === 1 ? "is" : "are"} not drawn on a {spec.kind}: change its kind to draw {all.length === 1 ? "it" : "them"}.</div></>;
 
   const xCol = columns.find((c) => c.name === spec.x)!;
   const yCol = columns.find((c) => c.name === spec.y)!;
@@ -416,7 +555,7 @@ function LayersOver({ spec, columns, rows, note, layers, nameOf, set }: {
   const recolour = (i: number, color: Slot) => set({ layers: all.map((l, j) => (j === i ? { ...l, color } : l)) });
   return (
     <>
-      {drawn.length > 1 ? <LayeredChart kind={spec.kind as Exclude<ChartKind, "histogram">} drawn={drawn} note={note} /> : own}
+      {drawn.length > 1 ? <LayeredChart kind={spec.kind} look={spec.look} curve={spec.curve} drawn={drawn} note={note} /> : own}
       <div role="list" aria-label="layers" style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 10 }}>
         {all.map((l, i) => (
           <div key={i} role="listitem" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: "var(--text-12)" }}>

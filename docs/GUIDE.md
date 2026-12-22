@@ -894,13 +894,42 @@ change it:
 - **Bar** — a bar per row, in the result's order, standing on zero. The chart for
   `SELECT city, sum(amount) AS revenue FROM t GROUP BY city ORDER BY revenue DESC`.
 - **Line** — a number over a date, a time or a number, joined in x's order.
+- **Area** — a line with the space under it filled down to zero, so its axis starts there, as a
+  bar's does. For a quantity whose size matters over time, not only its direction.
 - **Scatter** — a point per row: a number against a number, a date or a time.
+- **Donut** — a slice per row, each row's number as its share of their sum, with the sum in the
+  middle and every slice's name, number and share listed beside the ring.
+  - A slice has a size, so a row whose number is zero, negative or missing is left out, and the
+    caption counts those.
+  - Past eight rows, the seven largest keep their own slice and the rest are one grey slice
+    named for how many they are. For more parts than that, or parts close in size, bars read
+    better.
+  - Its slices take the palette in order, so it has no colour select and draws no layers.
 - **Histogram** — one number, date or time column binned as the Profile tab bins it: round
   widths for a number, even ones for a date or a time.
 
-Over a text column, a line or scatter puts a row at each step, in the result's order. y is
-always a number column, and only the kinds the result's columns can draw are offered.
-Hover a bar or a point for its row's values.
+Over a text column, a line, an area or a scatter puts a row at each step, in the result's order.
+y is always a number column, and only the kinds the result's columns can draw are offered.
+Hover a bar, a point or a slice for its row's values.
+
+Two more selects appear beside the kind when it has them. Neither changes a value or an axis,
+only how the marks are painted, and both are kept with the chart:
+
+| Kind | Line | Look |
+|---|---|---|
+| Bar | | Plain, Gradient, Hatched, Glow |
+| Line | Straight, Smooth, Steps | Plain, Dashed, Glow |
+| Area | Straight, Smooth, Steps | Plain, Gradient, Hatched, Dotted |
+| Scatter | | Plain, Glow |
+| Donut | | Plain, Glow |
+
+- **Smooth** is a curve through every point that never rises above or dips below the two values
+  it joins, so it shows no peak the data does not have. **Steps** hold each value level around
+  its own x and turn halfway to the next.
+- **Gradient** fades a bar from its value's end towards zero, and an area from the top of the
+  plot to zero. **Hatched** and **Dotted** fill with lines or dots of the series' colour.
+  **Glow** puts a soft halo of the mark's own colour behind it.
+- A chart with layers draws every series in the same line and look, each in its own colour.
 
 - **It draws the rows the tab holds:** the first 200 of a SQL result, the first 500 of a cached
   run. The caption says how many it drew, how many it left out for having no value to draw, and
@@ -936,8 +965,10 @@ dagpane run revenue-by-city.dagpane.toml      # serves the dashboard at http://1
   source** first, open the source from **Connections**, and save the query from that tab. Its
   `{{variables}}` are the workspace's, put in by the server.
 - **Its chart, as dagpane draws it:** a bar is a bar; a line over numbers, dates or times is a
-  line, its points in x's order; a line over text is bars. dagpane draws no scatter or histogram,
-  so those, and a query with no chart, are the result as a table. The file says which, and why.
+  line, its points in x's order; a line over text is bars. An area is the line along its top,
+  and a donut is bars of the same numbers. dagpane draws no scatter or histogram, so those, and
+  a query with no chart, are the result as a table. The file says which, and why. A look or a
+  curve is Lakeleto's own and is not carried over.
 - **A token is named, never written.** On a server started with `--token`, set `LAKELETO_TOKEN`
   to it before running dagpane; dagpane sends it in a header, and over a network only over
   `https`.

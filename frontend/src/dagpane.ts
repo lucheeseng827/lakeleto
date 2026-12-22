@@ -90,6 +90,13 @@ export function paneFor(chart: ChartSpec | null | undefined, columns: Column[]):
         return { pane: `line = { x_column = ${x}, y_column = ${y} }`, sortBy: chart.x };
       }
       return { pane: `bar = { label_column = ${x}, value_column = ${y} }`, note: `The saved chart is a line over ${chart.x}, which dagpane draws only over numbers, dates and times, so the pane is bars in the result's order.` };
+    case "area":
+      if (xScale === "number" || xScale === "date" || xScale === "time") {
+        return { pane: `line = { x_column = ${x}, y_column = ${y} }`, sortBy: chart.x, note: "The saved chart is an area, which dagpane draws as a line: the pane is the line along its top." };
+      }
+      return { pane: `bar = { label_column = ${x}, value_column = ${y} }`, note: `The saved chart is an area over ${chart.x}, which dagpane draws only over numbers, dates and times, so the pane is bars in the result's order.` };
+    case "donut":
+      return { pane: `bar = { label_column = ${x}, value_column = ${y} }`, note: "The saved chart is a donut, which dagpane does not draw, so the pane is bars of the same numbers, in the result's order." };
     case "scatter":
       return { pane: table, note: "The saved chart is a scatter, which dagpane does not draw, so the pane is the result as a table." };
     case "histogram":

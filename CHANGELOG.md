@@ -6,6 +6,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Two more charts, and looks for the ones there were.** A SQL result's chart can now be an
+  **Area** (a line filled down to zero) or a **Donut** (a slice per row, as its share of the
+  sum, with every slice's name, number and share listed beside it). And a bar, line, area,
+  scatter or donut can be drawn in a look, picked beside its kind:
+  - **Bar:** gradient, hatched or glow. **Line:** dashed or glow. **Area:** gradient, hatched or
+    dotted. **Scatter** and **Donut:** glow.
+  - A line or an area can join its points **smooth** or in **steps** as well as straight. The
+    smooth curve never goes above or below the two values it joins, so it invents no peak.
+  - A look changes how a mark is painted, never a value or an axis. Plain and straight stay
+    the default, and a chart saved before this draws exactly as it did.
+  - A donut leaves out rows whose number is zero, negative or missing, and says how many. Past
+    eight rows the seven largest keep a slice each and the rest are one grey slice.
+  - Still drawn by the app as SVG, with no chart library: the web bundle grows by about 9 KB.
+  - **Open in dagpane** writes an area as a line pane and a donut as bars, and says so in the
+    file. An app from before this release reads a saved area or donut as a chart it cannot
+    draw, and draws the result's first chart instead.
+
 ## [0.7.0] - 2026-12-23
 
 Bounded and streamed: SQL spills to disk instead of growing without end, and reads an Iceberg or

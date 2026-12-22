@@ -46,7 +46,7 @@ orders; the rest are of 0.4.0 reading a folder of Parquet, CSV and TSV files.
 |---|---|---|
 | [![Lakeleto grid view](docs/screenshots/lakeleto-grid.webp)](docs/screenshots/lakeleto-grid.webp) | [![Lakeleto schema view](docs/screenshots/lakeleto-schema.webp)](docs/screenshots/lakeleto-schema.webp) | [![Lakeleto profile view](docs/screenshots/lakeleto-profile.webp)](docs/screenshots/lakeleto-profile.webp) |
 
-| Chart — a SQL result as a bar, line, scatter or histogram, kept with its query | Chart over time — a line of a result's dates, in their order | Mart — a table refreshed by versions; `@latest` is the newest that passed its checks |
+| Chart — a SQL result as a bar, line, area, scatter, donut or histogram, kept with its query | Chart over time — a line of a result's dates, in their order | Mart — a table refreshed by versions; `@latest` is the newest that passed its checks |
 |---|---|---|
 | [![Lakeleto chart of a SQL result](docs/screenshots/lakeleto-chart.webp)](docs/screenshots/lakeleto-chart.webp) | [![Lakeleto line chart over weeks](docs/screenshots/lakeleto-chart-line.webp)](docs/screenshots/lakeleto-chart-line.webp) | [![Lakeleto mart versions](docs/screenshots/lakeleto-mart.webp)](docs/screenshots/lakeleto-mart.webp) |
 
@@ -247,7 +247,7 @@ Point at a file or a folder and you get, with no setup:
 - **Profile** — per-column null %, distinct count, min/max, sample values, and each column's
   distribution: a histogram for numbers, dates and times, the most frequent values for the rest.
 - **SQL** — run read-only `SELECT …` over the table (the current file is the table `t`), and
-  press **Chart** to see the answer as a bar, line, scatter or histogram. **Save query** keeps
+  press **Chart** to see the answer as a bar, line, area, scatter, donut or histogram. **Save query** keeps
   the chart with it.
 - **Marts** — a table kept by `lakeleto create-table <mart> --version` opens on its versions:
   which one `@latest` is, which failed its checks or was withdrawn, and the checks each passed.

@@ -210,3 +210,20 @@ test("a mart's manifest is named for it, and its name is TOML wherever it goes",
   assert.match(odd, /^title = "rev \\"q3\\"\\n# not a comment"$/m);
   assert.ok(!/^# not a comment/m.test(odd));
 });
+
+test("an area is a line pane, and a donut is bars: each says what the saved chart was", () => {
+  const cols = [col("week", "Date32"), col("n", "Int64"), col("city", "Utf8")];
+  const area = paneFor({ kind: "area", x: "week", y: "n", look: "gradient", curve: "smooth" }, cols);
+  assert.equal(area.pane, 'line = { x_column = "week", y_column = "n" }');
+  assert.equal(area.sortBy, "week");
+  assert.match(area.note!, /is an area, which dagpane draws as a line/);
+  // An area over text, like a line over text: bars in the result's order.
+  const text = paneFor({ kind: "area", x: "city", y: "n" }, cols);
+  assert.equal(text.pane, 'bar = { label_column = "city", value_column = "n" }');
+  assert.equal(text.sortBy, undefined);
+  const donut = paneFor({ kind: "donut", x: "city", y: "n" }, cols);
+  assert.equal(donut.pane, 'bar = { label_column = "city", value_column = "n" }');
+  assert.match(donut.note!, /is a donut, which dagpane does not draw, so the pane is bars/);
+  // A look or a curve is Lakeleto's own: a plain line pane has no note.
+  assert.equal(paneFor({ kind: "line", x: "week", y: "n", look: "glow", curve: "step" }, cols).note, undefined);
+});

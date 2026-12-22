@@ -5,7 +5,28 @@
 // TypeScript with no build step, which is why it imports nothing but types.
 import type { Bin, Column, Row } from "./api";
 
-export type ChartKind = "bar" | "line" | "scatter" | "histogram";
+export type ChartKind = "bar" | "line" | "area" | "scatter" | "donut" | "histogram";
+/** How a chart's marks are drawn, when not plain: a fill fading to its baseline, a fill of
+ *  diagonal lines or of dots, a dashed stroke, or a soft glow of the mark's own colour. A look
+ *  changes no value and no axis; each kind has the ones that suit its marks ([`looksFor`]). */
+export type Look = "gradient" | "hatched" | "dotted" | "dashed" | "glow";
+/** How a line or an area joins its points, when not straight: a smooth curve that stays within
+ *  the values it joins, or steps that hold each value across its place. */
+export type Curve = "smooth" | "step";
+const LOOKS: Record<ChartKind, readonly Look[]> = {
+  bar: ["gradient", "hatched", "glow"], line: ["dashed", "glow"], area: ["gradient", "hatched", "dotted"],
+  scatter: ["glow"], donut: ["glow"], histogram: [],
+};
+/** The looks `kind` can be drawn in, besides plain. */
+export const looksFor = (kind: ChartKind): readonly Look[] => LOOKS[kind];
+/** The curves `kind` can join its points by, besides straight. */
+export const curvesFor = (kind: ChartKind): readonly Curve[] => (kind === "line" || kind === "area" ? ["smooth", "step"] : []);
+/** Whether `kind`'s marks stand on zero, so its y axis includes it: a bar's length and an area's
+ *  height are read from the baseline, and one cut off above zero overstates every difference. */
+export const zeroBased = (kind: ChartKind) => kind === "bar" || kind === "area";
+/** Whether `kind` draws saved queries laid over it: a chart along one x and up one y does. A
+ *  histogram counts one column, and a donut's slices are shares of one answer. */
+export const layered = (kind: ChartKind) => kind !== "histogram" && kind !== "donut";
 /** A colour of the chart palette: slot 1 to 8, `--series-1` to `--series-8` in styles.css, each
  *  defined for the light and the dark theme so a chart reads in both. Slot 1 is the accent. Only
  *  a slot is kept, never a colour the user typed: what is kept goes into the SVG. */
@@ -23,7 +44,7 @@ export interface Layer { query: string; x: string; y: string; color?: Slot; labe
 /** A chart's settings, kept with its tab and its saved query: its kind, the columns it draws, the
  *  colour and legend name of its series, and the saved queries laid over it. With no colour it is
  *  drawn in the accent, as every chart was before there was a palette. */
-export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; layers?: Layer[]; }
+export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; layers?: Layer[]; look?: Look; curve?: Curve; }
 /** The longest legend name kept. */
 export const LABEL_MAX = 80;
 /** The most saved queries one chart lays over its own answer: four, five series in all, which the
@@ -177,7 +198,7 @@ export function plotSeries(kind: ChartKind, all: SeriesRows[]): { banded: boolea
     return {
       banded, bands: [], series: read.map(({ kept, empty }) => {
         const marks = kept.map((k) => ({ x: k.key as number, y: k.y, label: label(k.raw), ylabel: k.ylabel }));
-        if (kind === "line") marks.sort(byX);
+        if (kind === "line" || kind === "area") marks.sort(byX);
         return { marks, empty, repeats: 0 };
       }),
     };
@@ -360,7 +381,7 @@ export function evenBins(values: number[], print: (edge: number, step: number) =
   return counts.map((count, i) => ({ lo: print(lo + i * step, step), hi: print(i === bins - 1 ? hi : lo + (i + 1) * step, step), count }));
 }
 
-const KIND_NAMES: readonly ChartKind[] = ["bar", "line", "scatter", "histogram"];
+const KIND_NAMES: readonly ChartKind[] = ["bar", "line", "area", "scatter", "donut", "histogram"];
 
 /** A chart's settings read back from storage — a tab's view or a saved query's `viz`, which the
  *  server keeps without reading and which an older or newer app may have written — or `undefined`
@@ -375,9 +396,14 @@ export function asChart(c: unknown): ChartSpec | undefined {
   const color = SLOTS.find((s) => s.slot === o.color && s.slot !== "s1")?.slot;
   const label = typeof o.label === "string" ? o.label.trim().slice(0, LABEL_MAX) : "";
   const layers = asLayers(o.layers);
+  // A look or a curve is one of this kind's names or it is dropped: the name picks what is drawn,
+  // and is never itself written into the SVG.
+  const look = looksFor(o.kind as ChartKind).find((l) => l === o.look);
+  const curve = curvesFor(o.kind as ChartKind).find((c) => c === o.curve);
   return {
     kind: o.kind as ChartKind, x: o.x, ...(typeof o.y === "string" ? { y: o.y } : {}),
     ...(color ? { color } : {}), ...(label ? { label } : {}), ...(layers.length ? { layers } : {}),
+    ...(look ? { look } : {}), ...(curve ? { curve } : {}),
   };
 }
 
@@ -423,6 +449,10 @@ export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Colum
   // Layers stay through a change of kind or column: a histogram doesn't draw them, and a layer whose x
   // no longer fits the chart's is refused under the chart with the reason, until it is removed.
   if (next.layers && !next.layers.length) delete next.layers;
+  // A look and a curve stay through a change of kind when the new kind has them; plain and
+  // straight are stored as nothing.
+  if (!next.look || !looksFor(next.kind).includes(next.look)) delete next.look;
+  if (!next.curve || !curvesFor(next.kind).includes(next.curve)) delete next.curve;
   if (next.kind === "histogram") {
     if (!spans.some((c) => c.name === next.x)) next.x = (spans.find((c) => c.name === spec.y) ?? spans[0] ?? { name: next.x }).name;
     delete next.y;
@@ -432,4 +462,117 @@ export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Colum
     next.y = (numbers.find((c) => c.name !== next.x) ?? numbers[0])?.name;
   }
   return next;
+}
+
+/** A point of a line, in the plot's own units. */
+export interface XY { x: number; y: number; }
+const at = (p: XY) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+/** The SVG path through `points`, in their order: straight from each to the next; in steps that
+ *  turn halfway between two points, so each value is level around its own x; or a smooth curve
+ *  through every point. The smooth curve is a monotone cubic (Fritsch and Carlson's): between two
+ *  points it never goes above the higher or below the lower, so it shows no peak or dip the data
+ *  does not have. Two points at one x are joined straight. */
+export function pathOf(points: XY[], curve?: Curve): string {
+  if (!points.length) return "";
+  const out = [`M${at(points[0])}`];
+  if (curve === "step") {
+    for (let i = 1; i < points.length; i++) {
+      out.push(`H${((points[i - 1].x + points[i].x) / 2).toFixed(1)}`, `V${points[i].y.toFixed(1)}`);
+    }
+    if (points.length > 1) out.push(`H${points[points.length - 1].x.toFixed(1)}`);
+    return out.join(" ");
+  }
+  if (curve !== "smooth" || points.length < 3) {
+    for (let i = 1; i < points.length; i++) out.push(`L${at(points[i])}`);
+    return out.join(" ");
+  }
+  const n = points.length;
+  const dx: number[] = [], slope: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    dx.push(points[i + 1].x - points[i].x);
+    slope.push(dx[i] > 0 ? (points[i + 1].y - points[i].y) / dx[i] : 0);
+  }
+  // A tangent at each point: the mean of the slopes either side, flat at a peak or a dip, then
+  // held to three times the smaller of them, which keeps each piece between its two ends.
+  const m: number[] = [slope[0]];
+  for (let i = 1; i < n - 1; i++) m.push(slope[i - 1] * slope[i] <= 0 ? 0 : (slope[i - 1] + slope[i]) / 2);
+  m.push(slope[n - 2]);
+  for (let i = 0; i < n - 1; i++) {
+    if (slope[i] === 0) { m[i] = 0; m[i + 1] = 0; continue; }
+    const a = m[i] / slope[i], b = m[i + 1] / slope[i];
+    if (a < 0) m[i] = 0;
+    if (b < 0) m[i + 1] = 0;
+    const reach = Math.hypot(Math.max(0, a), Math.max(0, b));
+    if (reach > 3) { m[i] = (3 * Math.max(0, a) / reach) * slope[i]; m[i + 1] = (3 * Math.max(0, b) / reach) * slope[i]; }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const p = points[i], q = points[i + 1];
+    if (dx[i] <= 0) { out.push(`L${at(q)}`); continue; }
+    const third = dx[i] / 3;
+    out.push(`C${at({ x: p.x + third, y: p.y + m[i] * third })} ${at({ x: q.x - third, y: q.y - m[i + 1] * third })} ${at(q)}`);
+  }
+  return out.join(" ");
+}
+/** The path of an area: the line through `points`, closed down to `base` (the y of the baseline)
+ *  under its last and its first point. */
+export function areaPathOf(points: XY[], base: number, curve?: Curve): string {
+  if (!points.length) return "";
+  const first = points[0], last = points[points.length - 1];
+  return `${pathOf(points, curve)} L${last.x.toFixed(1)},${base.toFixed(1)} L${first.x.toFixed(1)},${base.toFixed(1)} Z`;
+}
+
+/** The most slices of a donut that keep their own name and colour. Past it, the smallest are one
+ *  grey slice: eight colours are what the palette holds apart, and a ring of thin slivers reads
+ *  as none of them. */
+export const DONUT_SLICES = 7;
+/** A slice of a donut: a row's label and number, its share of the slices' sum, where it starts and
+ *  ends round the ring (in turns, from twelve o'clock, clockwise), and its colour. */
+export interface Slice { label: string; value: number; ylabel: string; share: number; from: number; to: number; color: string; }
+/** A donut's slices: each row whose `y` is a number above zero, in row order, as its share of
+ *  their sum. A slice has a size, so a zero, a negative or a missing number is left out and
+ *  counted (`left`). Each slice takes the next palette colour. With more than [`DONUT_SLICES`] + 1
+ *  rows, the largest [`DONUT_SLICES`] keep their place, name and colour, and the rest are one last
+ *  slice in grey, named for how many they are. */
+export function donutSlices(x: Column, y: Column, rows: Row[]): { slices: Slice[]; total: number; left: number } {
+  const kept: { label: string; value: number; ylabel: string }[] = [];
+  for (const r of rows) {
+    const v = valueOf(r[y.name], "number");
+    if (v === null || !(v > 0)) continue;
+    const raw = r[x.name];
+    kept.push({ label: raw === null || raw === undefined ? "·" : String(raw), value: v, ylabel: String(r[y.name]) });
+  }
+  const left = rows.length - kept.length;
+  const total = kept.reduce((a, k) => a + k.value, 0);
+  if (!kept.length) return { slices: [], total: 0, left };
+  let shown = kept, others: typeof kept = [];
+  if (kept.length > DONUT_SLICES + 1) {
+    // The largest keep their place; of equal values, the earlier row does.
+    const order = kept.map((k, i) => ({ v: k.value, i })).sort((a, b) => b.v - a.v || a.i - b.i);
+    const keep = new Set(order.slice(0, DONUT_SLICES).map((o) => o.i));
+    shown = kept.filter((_, i) => keep.has(i));
+    others = kept.filter((_, i) => !keep.has(i));
+  }
+  const parts = shown.map((k, i) => ({ ...k, color: slotColor(SLOTS[i].slot) }));
+  if (others.length) {
+    const value = others.reduce((a, k) => a + k.value, 0);
+    parts.push({ label: `${others.length} others`, value, ylabel: String(value), color: "var(--muted)" });
+  }
+  let from = 0;
+  const slices = parts.map((p, i) => {
+    // The last slice ends on the whole turn, whatever the shares before it rounded to.
+    const to = i === parts.length - 1 ? 1 : from + p.value / total;
+    const slice: Slice = { label: p.label, value: p.value, ylabel: p.ylabel, share: p.value / total, from, to, color: p.color };
+    from = to;
+    return slice;
+  });
+  return { slices, total, left };
+}
+/** The path of a ring segment about (`cx`, `cy`) between the radii `r0` and `r1`, from `from` to
+ *  `to` turns clockwise from twelve o'clock. A whole turn is drawn as two halves: an arc from a
+ *  point back to itself draws nothing. */
+export function arcPath(cx: number, cy: number, r0: number, r1: number, from: number, to: number): string {
+  if (to - from >= 1 - 1e-9) return `${arcPath(cx, cy, r0, r1, from, from + 0.5)} ${arcPath(cx, cy, r0, r1, from + 0.5, from + 1)}`;
+  const pt = (r: number, t: number) => at({ x: cx + r * Math.sin(2 * Math.PI * t), y: cy - r * Math.cos(2 * Math.PI * t) });
+  const large = to - from > 0.5 ? 1 : 0;
+  return `M${pt(r1, from)} A${r1},${r1} 0 ${large} 1 ${pt(r1, to)} L${pt(r0, to)} A${r0},${r0} 0 ${large} 0 ${pt(r0, from)} Z`;
 }

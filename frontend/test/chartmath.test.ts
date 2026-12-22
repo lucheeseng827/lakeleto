@@ -8,8 +8,9 @@ process.env.TZ = "Asia/Kolkata";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addLayer, answerOf, asChart, chartFits, layersToRun, DAY, defaultChart, evenBins, kindsFor, LABEL_MAX, layerRefusal, layerSlots, LAYERS_MAX, layerXRefusal,
-  legendOf, nextChart, plotSeries, removeLayer, roundBins, seriesOf, SLOTS, ticks, valueOf, type ChartSpec, type Layer,
+  addLayer, answerOf, arcPath, areaPathOf, asChart, chartFits, curvesFor, layersToRun, DAY, defaultChart, DONUT_SLICES, donutSlices, evenBins, kindsFor, LABEL_MAX,
+  layered, layerRefusal, layerSlots, LAYERS_MAX, layerXRefusal, legendOf, looksFor, nextChart, pathOf, plotSeries, removeLayer, roundBins, seriesOf, SLOTS,
+  ticks, valueOf, zeroBased, type ChartSpec, type Layer,
 } from "../src/chartmath.ts";
 
 const col = (name: string, data_type: string) => ({ name, data_type, nullable: true });
@@ -122,7 +123,7 @@ test("a chart fits when its columns are there, of kinds it can draw", () => {
 test("only the kinds the columns can draw are offered", () => {
   assert.deepEqual(kindsFor([col("s", "Utf8")]), []);
   assert.deepEqual(kindsFor([col("s", "Utf8"), col("d", "Date32")]), ["histogram"]);
-  assert.deepEqual(kindsFor([col("s", "Utf8"), col("n", "Int64")]), ["bar", "line", "scatter", "histogram"]);
+  assert.deepEqual(kindsFor([col("s", "Utf8"), col("n", "Int64")]), ["bar", "line", "area", "scatter", "donut", "histogram"]);
 });
 
 test("changing the kind always lands on a chart that fits", () => {
@@ -370,4 +371,148 @@ test("a chart runs each layer's saved query once, when it has no answer and is s
   assert.deepEqual(layersToRun(layers, { "q-1": { busy: true }, "q-2": { error: "boom" } }, known), ["constructor"]);
   assert.deepEqual(layersToRun(layers, { "q-1": { columns: [], rows: [], longer: false }, "q-2": { gone: true }, constructor: { busy: true } }, known), []);
   assert.deepEqual(layersToRun([], {}, known), []);
+});
+
+// ---- kinds and looks added after 0.7: an area, a donut, and how a bar, line, area or point is drawn
+
+test("an area and a donut are read back, and a pie still is not", () => {
+  assert.deepEqual(asChart({ kind: "area", x: "week", y: "n" }), { kind: "area", x: "week", y: "n" });
+  assert.deepEqual(asChart({ kind: "donut", x: "city", y: "orders" }), { kind: "donut", x: "city", y: "orders" });
+  assert.equal(asChart({ kind: "pie", x: "city", y: "orders" }), undefined);
+  const cols = [col("city", "Utf8"), col("orders", "Int64")];
+  assert.ok(chartFits({ kind: "area", x: "city", y: "orders" }, cols));
+  assert.ok(chartFits({ kind: "donut", x: "city", y: "orders" }, cols));
+  assert.ok(!chartFits({ kind: "donut", x: "city", y: "city" }, cols), "a donut's slices are a number");
+});
+
+test("each kind has its own looks and curves, and plain is none", () => {
+  assert.deepEqual(looksFor("bar"), ["gradient", "hatched", "glow"]);
+  assert.deepEqual(looksFor("line"), ["dashed", "glow"]);
+  assert.deepEqual(looksFor("area"), ["gradient", "hatched", "dotted"]);
+  assert.deepEqual(looksFor("scatter"), ["glow"]);
+  assert.deepEqual(looksFor("donut"), ["glow"]);
+  assert.deepEqual(looksFor("histogram"), []);
+  assert.deepEqual(curvesFor("line"), ["smooth", "step"]);
+  assert.deepEqual(curvesFor("area"), ["smooth", "step"]);
+  for (const k of ["bar", "scatter", "donut", "histogram"] as const) assert.deepEqual(curvesFor(k), [], k);
+  // Bars and areas stand on zero; a donut and a histogram draw no layers.
+  assert.deepEqual((["bar", "line", "area", "scatter", "donut", "histogram"] as const).filter(zeroBased), ["bar", "area"]);
+  assert.deepEqual((["bar", "line", "area", "scatter", "donut", "histogram"] as const).filter(layered), ["bar", "line", "area", "scatter"]);
+});
+
+test("a look or a curve is kept only on a kind that draws it", () => {
+  const bar: ChartSpec = { kind: "bar", x: "city", y: "orders", look: "hatched" };
+  assert.deepEqual(asChart(bar), bar);
+  assert.deepEqual(asChart({ kind: "line", x: "week", y: "n", look: "glow", curve: "smooth" }), { kind: "line", x: "week", y: "n", look: "glow", curve: "smooth" });
+  // What this app can't draw is dropped and the rest is kept: the chart draws plain and straight.
+  assert.deepEqual(asChart({ kind: "bar", x: "city", y: "orders", look: "dashed", curve: "step" }), { kind: "bar", x: "city", y: "orders" });
+  assert.deepEqual(asChart({ kind: "line", x: "week", y: "n", look: "url(#x)", curve: 7 }), { kind: "line", x: "week", y: "n" });
+  assert.deepEqual(asChart({ kind: "line", x: "week", y: "n", look: "plain", curve: "straight" }), { kind: "line", x: "week", y: "n" });
+
+  // A change of kind keeps a look the new kind has, and drops one it has not.
+  const cols = [col("week", "Date32"), col("n", "Int64")];
+  const line: ChartSpec = { kind: "line", x: "week", y: "n", look: "glow", curve: "smooth", color: "s3" };
+  assert.deepEqual(nextChart(line, { kind: "area" }, cols, null), { kind: "area", x: "week", y: "n", curve: "smooth", color: "s3" });
+  assert.deepEqual(nextChart(line, { kind: "bar" }, cols, null), { kind: "bar", x: "week", y: "n", look: "glow", color: "s3" });
+  assert.deepEqual(nextChart(line, { kind: "histogram" }, cols, null), { kind: "histogram", x: "week", color: "s3" });
+  // Picking plain, or a straight line, stores nothing.
+  assert.deepEqual(nextChart(line, { look: undefined, curve: undefined }, cols, null), { kind: "line", x: "week", y: "n", color: "s3" });
+});
+
+/** Every number in a path, in order. */
+const numbers = (d: string) => (d.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+
+test("a straight line joins its points, and a step holds each value across its place", () => {
+  const pts = [{ x: 0, y: 10 }, { x: 10, y: 0 }, { x: 30, y: 20 }];
+  assert.equal(pathOf(pts), "M0.0,10.0 L10.0,0.0 L30.0,20.0");
+  // A step turns halfway between two points, so each value is level around its own x.
+  assert.equal(pathOf(pts, "step"), "M0.0,10.0 H5.0 V0.0 H20.0 V20.0 H30.0");
+  assert.equal(pathOf([{ x: 4, y: 2 }], "smooth"), "M4.0,2.0");
+  assert.equal(pathOf([]), "");
+});
+
+test("a smooth line passes through every point and never goes past the values it joins", () => {
+  // A plateau between two zeros: a spline that overshot would rise above 10 or dip under 0.
+  const pts = [{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 10 }, { x: 30, y: 0 }, { x: 40, y: 0 }];
+  const d = pathOf(pts, "smooth");
+  assert.ok(d.startsWith("M0.0,0.0 C"), d);
+  const segments = d.split(" C").slice(1).map(numbers);
+  assert.equal(segments.length, pts.length - 1);
+  segments.forEach((seg, i) => {
+    const [x1, y1, x2, y2, x, y] = seg;
+    assert.deepEqual([x, y], [pts[i + 1].x, pts[i + 1].y], "ends on the next point");
+    const lo = Math.min(pts[i].y, pts[i + 1].y), hi = Math.max(pts[i].y, pts[i + 1].y);
+    for (const cy of [y1, y2]) assert.ok(cy >= lo - 1e-9 && cy <= hi + 1e-9, `control y ${cy} outside ${lo}..${hi} in segment ${i}`);
+    for (const cx of [x1, x2]) assert.ok(cx >= pts[i].x && cx <= pts[i + 1].x, `control x ${cx} in segment ${i}`);
+  });
+  // Two points at one x (two rows with the same time) are joined straight, with no NaN.
+  const twice = pathOf([{ x: 0, y: 0 }, { x: 5, y: 4 }, { x: 5, y: 9 }, { x: 9, y: 1 }], "smooth");
+  assert.ok(!/NaN|Infinity/.test(twice), twice);
+});
+
+test("an area is its line closed down to the baseline", () => {
+  const pts = [{ x: 0, y: 10 }, { x: 10, y: 0 }];
+  assert.equal(areaPathOf(pts, 50), "M0.0,10.0 L10.0,0.0 L10.0,50.0 L0.0,50.0 Z");
+  assert.ok(areaPathOf(pts, 50, "step").endsWith(" L10.0,50.0 L0.0,50.0 Z"));
+  assert.equal(areaPathOf([], 50), "");
+});
+
+test("a donut's slices are the rows with a positive number, in row order, each a share of their sum", () => {
+  const x = col("city", "Utf8"), y = col("orders", "Int64");
+  const rows = [{ city: "Pune", orders: 30 }, { city: "Oslo", orders: 0 }, { city: "Lima", orders: 50 }, { city: null, orders: 20 }, { city: "Rome", orders: -5 }, { city: "Kyiv", orders: null }];
+  const { slices, total, left } = donutSlices(x, y, rows);
+  assert.equal(total, 100);
+  assert.equal(left, 3, "zero, negative and missing are left out: a slice has a size");
+  assert.deepEqual(slices.map((s) => [s.label, s.value, s.share]), [["Pune", 30, 0.3], ["Lima", 50, 0.5], ["·", 20, 0.2]]);
+  // Each slice starts where the last ended, and they go once round.
+  assert.deepEqual(slices.map((s) => [s.from, s.to]), [[0, 0.3], [0.3, 0.8], [0.8, 1]]);
+  // A colour to each slice, in palette order: the palette is the slices', so the chart's own colour is not used.
+  assert.deepEqual(slices.map((s) => s.color), ["var(--series-1)", "var(--series-2)", "var(--series-3)"]);
+  assert.deepEqual(donutSlices(x, y, []), { slices: [], total: 0, left: 0 });
+});
+
+test("past seven slices, the smallest are one slice named for how many they are", () => {
+  const x = col("k", "Utf8"), y = col("v", "Int64");
+  const values = [5, 40, 1, 30, 2, 20, 3, 10, 4, 25];
+  const rows = values.map((v, i) => ({ k: `k${i}`, v }));
+  const { slices, total } = donutSlices(x, y, rows);
+  assert.equal(DONUT_SLICES, 7);
+  assert.equal(total, 140);
+  assert.equal(slices.length, DONUT_SLICES + 1);
+  // The seven largest keep their row order and a palette colour each; the other three are last, in grey.
+  assert.deepEqual(slices.slice(0, 7).map((s) => s.label), ["k0", "k1", "k3", "k5", "k7", "k8", "k9"]);
+  const other = slices[7];
+  assert.equal(other.label, "3 others");
+  assert.equal(other.value, 1 + 2 + 3);
+  assert.equal(other.color, "var(--muted)");
+  assert.ok(!slices.slice(0, 7).some((s) => s.color === "var(--muted)"));
+  assert.equal(new Set(slices.map((s) => s.color)).size, 8, "no two slices share a colour");
+  assert.ok(Math.abs(slices.reduce((a, s) => a + s.share, 0) - 1) < 1e-9);
+  assert.equal(slices[7].to, 1);
+  // Exactly eight rows: the eighth is still one slice of its own name, not "1 others".
+  const eight = donutSlices(x, y, rows.slice(0, 8)).slices;
+  assert.equal(eight.length, 8);
+  assert.ok(eight.every((s) => /^k\d$/.test(s.label)), eight.map((s) => s.label).join());
+});
+
+test("a slice is a ring segment, and a whole ring is two halves", () => {
+  // A quarter, from twelve o'clock clockwise: out along the outer arc, back along the inner.
+  const q = arcPath(100, 100, 40, 80, 0, 0.25);
+  assert.equal(q, "M100.0,20.0 A80,80 0 0 1 180.0,100.0 L140.0,100.0 A40,40 0 0 0 100.0,60.0 Z");
+  // More than half takes the large arc.
+  assert.ok(arcPath(100, 100, 40, 80, 0, 0.75).includes("A80,80 0 1 1"));
+  // One slice of the whole: an arc from a point to itself draws nothing, so it is drawn as two halves.
+  const whole = arcPath(100, 100, 40, 80, 0, 1);
+  assert.equal(whole.match(/A80,80/g)?.length, 2, whole);
+  assert.ok(!/NaN/.test(whole));
+});
+
+test("an area's points lie in x's order, like a line's", () => {
+  const x = col("n", "Int64"), y = col("v", "Int64");
+  const rows = [{ n: 3, v: 1 }, { n: 1, v: 2 }, { n: 2, v: 3 }];
+  for (const kind of ["line", "area"] as const) {
+    const { banded, series } = plotSeries(kind, [{ x, y, rows }, { x, y, rows }]);
+    assert.ok(!banded);
+    assert.deepEqual(series[0].marks.map((m) => m.x), [1, 2, 3], kind);
+  }
 });
