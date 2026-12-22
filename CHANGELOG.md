@@ -6,6 +6,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+Bounded and streamed: SQL spills to disk instead of growing without end, and reads an Iceberg or
+Delta table or a Parquet directory a data file at a time. A server reading through another
+(`--remote-url`) serves the grid, hands on its exports and streams its queries, and the web app
+connects to a server you name. `lakeleto checksum` gives a table as two numbers a database can
+check for its own copy ([guide](docs/GUIDE.md#do-two-stores-hold-the-same-rows-checksum)). Also in
+this release: YAML, MessagePack, CBOR and Avro files; traces to an OpenTelemetry collector; who
+wrote a table and who reads it (OpenLineage); `lakeleto observe` to a Pulse monitor; MCP on
+`serve`'s own port; saved queries laid over a chart; and contracts checked by Covenant 0.3. The
+release binaries gain `openlineage`, `observe` and `flight`. A server with no token now answers
+only the names it is reached by on this machine: read Security before upgrading one reached by
+another name.
+
 ### Security
 - **A server with no token answers only the names it is reached by on this machine.** Before,
   `lakeleto serve` with no `--token` answered a request addressed to any name, so a web page
@@ -2116,7 +2130,8 @@ one pluggable trait.
 - Release scaffolding: `LICENSE` (Apache-2.0), `NOTICE`, `CONTRIBUTING.md` (DCO),
   `SECURITY.md`, `CODE_OF_CONDUCT.md`, and this changelog.
 
-[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.4.1...v0.5.0
