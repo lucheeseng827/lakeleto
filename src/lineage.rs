@@ -58,10 +58,7 @@ const LINEAGE_PATH: &str = "/api/v1/lineage";
 /// The code that sent an event: Lakeleto's release repository at this version's tag, as
 /// Covenant names its own (releases are tagged on the mirror, not in the monorepo).
 fn producer() -> String {
-    format!(
-        "https://github.com/lucheeseng827/lakeleto/tree/v{}",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("{}/tree/v{}", crate::RELEASES, env!("CARGO_PKG_VERSION"))
 }
 
 /// An endpoint events may be sent to: [`Endpoint`](crate::endpoint::Endpoint)'s rule (`https`

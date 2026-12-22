@@ -63,6 +63,10 @@ pub mod flight;
 pub(crate) mod format;
 #[cfg(feature = "iceberg")]
 pub mod iceberg;
+
+/// Lakeleto's release repository, where its releases are tagged: what a report or an event names
+/// as what wrote it.
+pub(crate) const RELEASES: &str = "https://github.com/lucheeseng827/lakeleto";
 /// PNG/ICO encoding for the installer icon sets (see `examples/gen_icons.rs`).
 #[cfg(feature = "serve")]
 pub mod icon;
