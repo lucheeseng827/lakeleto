@@ -363,6 +363,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     server for want of them says so.
 
 ### Changed
+- **A Parquet directory's footers are read once while its files stand as they are.** Each window
+  of a directory (the grid's scroll, a schema, the SQL engine's plan) opened every file's footer to
+  lay it out, and a window read late in it opened each file before it again to skip it: 20 windows
+  of a 40-file directory opened 1,010 footers, now 60. The layout and each file's row count are
+  kept for the 16 directories read last, by the root a caller is confined to, with the stamps of
+  the files the walk opened, and a listing that differs in any file's name, size or last change
+  walks again; on Unix so does any write or permission change, which moves a file's status change
+  time. Elsewhere a file rewritten in place to the same size within the clock's resolution is not
+  seen until something else changes.
 - **The image's signature is no longer a tag on Docker Hub.** It is attached to
   the image's digest, so the tag list holds versions only. Checking one with
   `cosign verify` needs cosign 3 or later. The signature tags of 0.6.0 and before are removed:

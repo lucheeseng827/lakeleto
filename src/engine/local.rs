@@ -60,6 +60,15 @@ pub struct LocalReaderEngine {
     /// catalog reference is.
     #[cfg(feature = "catalog")]
     catalogs: Arc<crate::catalog::Catalogs>,
+    /// How many Parquet footers the dataset reads have opened: the walk that lays a directory
+    /// out, and each file a window reads. What the layout cache saves, counted where it is spent.
+    footers_read: std::sync::atomic::AtomicUsize,
+    /// Directory layouts already walked ([`Self::dataset_layout`]).
+    layouts: std::sync::Mutex<LayoutCache>,
+    /// Run once as the next walk starts: how a test changes a file between the stamp a call takes
+    /// and the footers its walk reads.
+    #[cfg(test)]
+    before_walk: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for LocalReaderEngine {
@@ -72,6 +81,10 @@ impl Default for LocalReaderEngine {
             default_store_options: Some(crate::objstore::StoreOptions::from_env()),
             #[cfg(feature = "catalog")]
             catalogs: crate::catalog::Catalogs::configured(),
+            footers_read: std::sync::atomic::AtomicUsize::new(0),
+            layouts: std::sync::Mutex::new(LayoutCache::default()),
+            #[cfg(test)]
+            before_walk: std::sync::Mutex::new(None),
         }
     }
 }
@@ -747,7 +760,7 @@ impl LocalReaderEngine {
     ) -> Result<(SchemaRef, Option<u64>)> {
         let files = crate::source::list_parquet_files(&source.path);
         let layout = self.dataset_layout(ctx, source, &files)?;
-        Ok((layout.full, layout.rows))
+        Ok((layout.full.clone(), layout.rows))
     }
 
     /// The physical layout of a multi-file Parquet dataset: the union of every file's data columns
@@ -760,12 +773,58 @@ impl LocalReaderEngine {
     ///
     /// `files` are the directory's, as [`crate::source::list_parquet_files`] lists them: a read
     /// lists them once and reads the files it laid out, never a file listed after.
+    ///
+    /// A layout is walked once per directory as it stands and kept ([`LayoutCache`]): a later call
+    /// whose listing names the same files, each the same size and last changed at the same time,
+    /// for a caller confined to the same root, is given it without opening a footer. A file added,
+    /// removed, renamed or rewritten walks again, and on Unix so does any change to a file's
+    /// contents or permissions, which moves its status change time ([`FileStamp`]). Elsewhere a
+    /// file rewritten in place within the clock's resolution and to the same size is not seen until
+    /// something else changes. A layout is kept with the stamps of the files its walk opened.
     fn dataset_layout(
         &self,
         ctx: &RequestContext,
         source: &Source,
         files: &[std::path::PathBuf],
-    ) -> Result<DatasetLayout> {
+    ) -> Result<Arc<DatasetLayout>> {
+        // A caller that has gone is told so, kept layout or not.
+        ctx.check()?;
+        let key = (
+            ctx.root().map(std::path::Path::to_path_buf),
+            source.path.clone(),
+        );
+        if let Some(stamp) = stamp_files(files) {
+            if let Some(layout) = self.lock_layouts().get(&key, &stamp) {
+                return Ok(layout);
+            }
+        }
+        // Walked without the lock held: another dataset's window does not wait on this one. Kept
+        // with the stamps of the files the walk opened, not of the listing before it: a file
+        // replaced in between, then put back as it was, is not given the other version's layout.
+        let (layout, read) = self.walk_dataset(ctx, source, files)?;
+        let layout = Arc::new(layout);
+        if let Some(read) = read {
+            self.lock_layouts().put(key, read, layout.clone());
+        }
+        Ok(layout)
+    }
+
+    fn lock_layouts(&self) -> std::sync::MutexGuard<'_, LayoutCache> {
+        self.layouts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`Self::dataset_layout`]'s walk: every file's footer, opened once, and each opened file's
+    /// [`FileStamp`] (none when one cannot be read, and the layout is then not kept).
+    fn walk_dataset(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        files: &[std::path::PathBuf],
+    ) -> Result<(DatasetLayout, Option<Vec<FileStamp>>)> {
+        #[cfg(test)]
+        if let Some(change) = self.before_walk.lock().unwrap().take() {
+            change();
+        }
         if files.is_empty() {
             return Err(EngineError::UnsupportedFormat {
                 detail: format!("{} contains no .parquet files", source.display()),
@@ -775,11 +834,23 @@ impl LocalReaderEngine {
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut part_keys: Vec<String> = Vec::new();
         let mut total: i64 = 0;
+        let mut file_rows: Vec<u64> = Vec::with_capacity(files.len());
+        let mut read: Option<Vec<FileStamp>> = Some(Vec::with_capacity(files.len()));
         for f in files {
+            self.footers_read
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let file = crate::confine::open(ctx.root(), f)?;
+            // The file this footer is read from, not whatever the path names by the time the
+            // layout is kept.
+            match (file.metadata(), read.as_mut()) {
+                (Ok(meta), Some(stamps)) => stamps.push(FileStamp::of(f, &meta)),
+                _ => read = None,
+            }
             let builder =
-                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
-                    .map_err(EngineError::parquet)?;
-            total += builder.metadata().file_metadata().num_rows().max(0);
+                ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
+            let rows = builder.metadata().file_metadata().num_rows().max(0);
+            total += rows;
+            file_rows.push(rows as u64);
             for field in builder.schema().fields() {
                 match index.get(field.name()) {
                     None => {
@@ -814,12 +885,14 @@ impl LocalReaderEngine {
         for k in &part_keys {
             fields.push(Field::new(k, DataType::Utf8, true));
         }
-        Ok(DatasetLayout {
+        let layout = DatasetLayout {
             full: Arc::new(ArrowSchema::new(fields)),
             data,
             part_keys,
             rows: (total >= 0).then_some(total as u64),
-        })
+            file_rows,
+        };
+        Ok((layout, read))
     }
 
     /// Read a `offset..offset+limit` window from a multi-file Parquet dataset: walk the files in
@@ -837,13 +910,21 @@ impl LocalReaderEngine {
         let mut batches = Vec::new();
         let mut to_skip = offset;
         let mut remaining = limit;
-        for f in &files {
+        for (i, f) in files.iter().enumerate() {
             if remaining == 0 {
                 break;
             }
             // Per file, not per row: a dataset can be thousands of files, and this is the
             // boundary at which abandoning the read costs nothing already read.
             ctx.check()?;
+            // A file the window starts after is skipped by the row count its walk kept, unopened.
+            let kept = layout.file_rows[i] as usize;
+            if to_skip >= kept {
+                to_skip -= kept;
+                continue;
+            }
+            self.footers_read
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut builder =
                 ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
                     .map_err(EngineError::parquet)?;
@@ -875,7 +956,7 @@ impl LocalReaderEngine {
             remaining = remaining.saturating_sub(got);
             to_skip = 0;
         }
-        Ok((layout.full, batches))
+        Ok((layout.full.clone(), batches))
     }
 
     /// Read a `offset..offset+limit` window from a (possibly pruned) Iceberg [`TablePlan`]:
@@ -1535,6 +1616,91 @@ struct DatasetLayout {
     part_keys: Vec<String>,
     /// Summed row count across files, when known.
     rows: Option<u64>,
+    /// Each file's row count from its footer, in the listing's order: what a window skips a file
+    /// by without opening it.
+    file_rows: Vec<u64>,
+}
+
+/// The most directory layouts one engine keeps: the least recently used goes first.
+const LAYOUTS_KEPT: usize = 16;
+
+/// A listed file as its layout's walk saw it: a listing that differs in any of these walks again.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// Where the system keeps the file (device, inode) and when its status last changed, to the
+    /// nanosecond: another file put at the path, or a change to its permissions, which leaves its
+    /// size and last change alone, changes these. No program sets the status change time.
+    #[cfg(unix)]
+    node: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &std::path::Path, meta: &std::fs::Metadata) -> FileStamp {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            node: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// Every listed file's [`FileStamp`], as its path names it now, or none when one cannot be read:
+/// the walk then says what is wrong with the file.
+fn stamp_files(files: &[std::path::PathBuf]) -> Option<Vec<FileStamp>> {
+    files
+        .iter()
+        .map(|f| std::fs::metadata(f).ok().map(|m| FileStamp::of(f, &m)))
+        .collect()
+}
+
+/// A kept layout's key: the root a caller is confined to, and the directory.
+type LayoutKey = (Option<std::path::PathBuf>, std::path::PathBuf);
+
+/// A kept layout: the [`FileStamp`]s of the files its walk opened, the layout, and when it
+/// was last used.
+type KeptLayout = (Vec<FileStamp>, Arc<DatasetLayout>, u64);
+
+/// Directory layouts already walked, by [`LayoutKey`].
+#[derive(Default)]
+struct LayoutCache {
+    kept: std::collections::HashMap<LayoutKey, KeptLayout>,
+    tick: u64,
+}
+
+impl LayoutCache {
+    /// The layout kept for `key`, if it was walked from a listing stamped `stamp`.
+    fn get(&mut self, key: &LayoutKey, stamp: &[FileStamp]) -> Option<Arc<DatasetLayout>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (kept, layout, used) = self.kept.get_mut(key)?;
+        if kept.as_slice() != stamp {
+            return None;
+        }
+        *used = tick;
+        Some(layout.clone())
+    }
+
+    fn put(&mut self, key: LayoutKey, stamp: Vec<FileStamp>, layout: Arc<DatasetLayout>) {
+        if self.kept.len() >= LAYOUTS_KEPT && !self.kept.contains_key(&key) {
+            let oldest = self
+                .kept
+                .iter()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.kept.remove(&oldest);
+            }
+        }
+        self.tick += 1;
+        self.kept.insert(key, (stamp, layout, self.tick));
+    }
 }
 
 /// Append the constant Hive partition columns to a data batch already unified to `layout.data`,
@@ -2236,7 +2402,7 @@ pub(crate) struct PlannedDataset {
     files: Vec<std::path::PathBuf>,
     /// Each file's `key=value` directories, outermost first ([`crate::source::hive_partitions`]).
     parts: Vec<Vec<(String, String)>>,
-    layout: DatasetLayout,
+    layout: Arc<DatasetLayout>,
 }
 
 #[cfg(feature = "sql")]
@@ -2901,5 +3067,316 @@ mod catalog_tests {
         );
         assert!(matches!(missing, EngineError::Io(_)), "{missing}");
         assert!(!missing.to_string().contains("reading"), "{missing}");
+    }
+}
+
+#[cfg(test)]
+mod layout_cache_tests {
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    /// `files` Parquet files of `rows` rows each under `dir`, each an Int64 column `n` counting on
+    /// from the file before: file `i` holds `i*rows ..`.
+    fn write_dataset(dir: &Path, files: usize, rows: usize) {
+        for i in 0..files {
+            write_part(&dir.join(format!("part-{i:04}.parquet")), i * rows, rows);
+        }
+    }
+
+    fn write_part(path: &Path, first: usize, rows: usize) {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "n",
+            DataType::Int64,
+            false,
+        )]));
+        let n = arrow_array::Int64Array::from_iter_values((first..first + rows).map(|v| v as i64));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(n)]).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(File::create(path).unwrap(), schema, None)
+            .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    fn opened(engine: &LocalReaderEngine) -> usize {
+        engine.footers_read.load(Ordering::Relaxed)
+    }
+
+    /// The first `n` value of a window, which says which rows it read.
+    fn first_n(batches: &[RecordBatch]) -> i64 {
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// Scrolling a directory of Parquet files a window at a time walks its footers once: each
+    /// window then opens only the files it reads, skipping the ones before it by the row counts
+    /// the walk kept. Here 40 files of 10 rows and 20 windows of 10 rows, each window one file:
+    /// the walk's 40 opens, then one per window.
+    #[test]
+    fn scrolling_a_dataset_walks_its_footers_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path(), 40, 10);
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        for w in 0..20 {
+            let (_, batches) = engine
+                .read_dataset_window(&ctx, &source, w * 10, 10)
+                .unwrap();
+            assert_eq!(
+                first_n(&batches),
+                (w * 10) as i64,
+                "window {w} read its own rows"
+            );
+        }
+        assert_eq!(opened(&engine), 40 + 20);
+    }
+
+    /// The footers opened by one window at offset 0 of `source`: the walk's, if the layout was
+    /// walked again, and the first file's.
+    fn opens_for_a_window(
+        engine: &LocalReaderEngine,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> usize {
+        let before = opened(engine);
+        engine.read_dataset_window(ctx, source, 0, 1).unwrap();
+        opened(engine) - before
+    }
+
+    /// A file added, removed, renamed or rewritten since the walk walks the directory again, and
+    /// what a window reads is the directory as it now stands.
+    #[test]
+    fn a_change_to_the_files_walks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path(), 4, 10);
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            4 + 1,
+            "the first walks"
+        );
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            1,
+            "the second does not"
+        );
+
+        write_part(&dir.path().join("part-0004.parquet"), 40, 10);
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            5 + 1,
+            "a file added"
+        );
+        let (_, rows) = engine.dataset_schema(&ctx, &source).unwrap();
+        assert_eq!(rows, Some(50));
+
+        std::fs::remove_file(dir.path().join("part-0004.parquet")).unwrap();
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            4 + 1,
+            "a file removed"
+        );
+
+        std::fs::rename(
+            dir.path().join("part-0003.parquet"),
+            dir.path().join("part-0009.parquet"),
+        )
+        .unwrap();
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            4 + 1,
+            "a file renamed"
+        );
+
+        // Rewritten with more rows: a size of its own.
+        write_part(&dir.path().join("part-0000.parquet"), 0, 25);
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            4 + 1,
+            "a file rewritten"
+        );
+        let (_, rows) = engine.dataset_schema(&ctx, &source).unwrap();
+        assert_eq!(rows, Some(55));
+        let (_, batches) = engine.read_dataset_window(&ctx, &source, 24, 2).unwrap();
+        assert_eq!(
+            first_n(&batches),
+            24,
+            "the window reads the rewritten file's rows"
+        );
+
+        // Touched: the same bytes, a later change.
+        let file = File::options()
+            .write(true)
+            .open(dir.path().join("part-0001.parquet"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(file);
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            4 + 1,
+            "a file touched"
+        );
+    }
+
+    /// A file replaced while the walk reads it, and put back as it was (its bytes and its last
+    /// change, as `cp -p` or `rsync -t` would), is not given the layout of the version the walk
+    /// read: that layout is kept with the stamps of what it read.
+    #[test]
+    fn a_file_replaced_during_the_walk_and_put_back_walks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("part-0000.parquet");
+        write_part(&first, 0, 20);
+        write_part(&dir.path().join("part-0001.parquet"), 20, 10);
+        let original = std::fs::read(&first).unwrap();
+        let changed = std::fs::metadata(&first).unwrap().modified().unwrap();
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        let during = first.clone();
+        *engine.before_walk.lock().unwrap() = Some(Box::new(move || write_part(&during, 100, 10)));
+        let (_, rows) = engine.dataset_schema(&ctx, &source).unwrap();
+        assert_eq!(rows, Some(20), "the walk read the other version");
+
+        std::fs::write(&first, &original).unwrap();
+        File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(changed)
+            .unwrap();
+        let (_, rows) = engine.dataset_schema(&ctx, &source).unwrap();
+        assert_eq!(
+            rows,
+            Some(30),
+            "the original's layout, not the version the walk read"
+        );
+        let (_, batches) = engine.read_dataset_window(&ctx, &source, 15, 1).unwrap();
+        assert_eq!(first_n(&batches), 15);
+    }
+
+    /// A change to a file's permissions, which leaves its size and last change alone, walks again:
+    /// the walk then says whether the file can still be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_change_walks_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path(), 2, 10);
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        assert_eq!(opens_for_a_window(&engine, &ctx, &source), 2 + 1);
+        let first = dir.path().join("part-0000.parquet");
+        let mut perms = std::fs::metadata(&first).unwrap().permissions();
+        perms.set_mode(0o400);
+        std::fs::set_permissions(&first, perms).unwrap();
+        assert_eq!(
+            opens_for_a_window(&engine, &ctx, &source),
+            2 + 1,
+            "a permission change"
+        );
+    }
+
+    /// A layout walked for a caller confined to one root is not another root's: each walks, each
+    /// confined to its own.
+    #[test]
+    fn a_layout_is_kept_for_the_root_it_was_walked_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_dataset(&data, 3, 10);
+        let source = Source::with_format(&data, Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let open = RequestContext::detached();
+        let rooted = RequestContext::detached().with_root(Some(dir.path()));
+        assert_eq!(opens_for_a_window(&engine, &open, &source), 3 + 1);
+        assert_eq!(
+            opens_for_a_window(&engine, &rooted, &source),
+            3 + 1,
+            "another root walks"
+        );
+        assert_eq!(opens_for_a_window(&engine, &rooted, &source), 1);
+        assert_eq!(opens_for_a_window(&engine, &open, &source), 1);
+    }
+
+    /// A caller that has gone is told so, kept layout or not.
+    #[test]
+    fn a_kept_layout_does_not_answer_a_caller_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path(), 2, 10);
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        engine
+            .dataset_schema(&RequestContext::detached(), &source)
+            .unwrap();
+        let token = crate::context::CancelToken::new();
+        token.cancel();
+        let gone = RequestContext::detached().with_cancel(token);
+        let err = engine.dataset_schema(&gone, &source).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::Cancelled(crate::error::CancelReason::Requested)
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// An engine keeps the layouts of [`LAYOUTS_KEPT`] directories, the least recently used
+    /// going first.
+    #[test]
+    fn the_least_recently_used_layout_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources: Vec<Source> = (0..=LAYOUTS_KEPT)
+            .map(|i| {
+                let d = dir.path().join(format!("d{i}"));
+                std::fs::create_dir(&d).unwrap();
+                write_dataset(&d, 1, 1);
+                Source::with_format(d, Format::Parquet)
+            })
+            .collect();
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        for source in &sources[..LAYOUTS_KEPT] {
+            engine.dataset_schema(&ctx, source).unwrap();
+        }
+        // The first is used again, so the second is the least recently used.
+        engine.dataset_schema(&ctx, &sources[0]).unwrap();
+        engine.dataset_schema(&ctx, &sources[LAYOUTS_KEPT]).unwrap();
+        assert_eq!(engine.lock_layouts().kept.len(), LAYOUTS_KEPT);
+        let before = opened(&engine);
+        engine.dataset_schema(&ctx, &sources[0]).unwrap();
+        assert_eq!(opened(&engine), before, "the first is still kept");
+        engine.dataset_schema(&ctx, &sources[1]).unwrap();
+        assert_eq!(opened(&engine), before + 1, "the second was not");
+    }
+
+    /// The queue's own scale: 4,000 files scrolled 20 windows walk their footers once. Slow in a
+    /// debug build, as drift's `four_thousand_files` is.
+    #[test]
+    #[ignore]
+    fn four_thousand_files_walk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path(), 4_000, 5);
+        let source = Source::with_format(dir.path(), Format::Parquet);
+        let engine = LocalReaderEngine::default();
+        let ctx = RequestContext::detached();
+        for w in 0..20 {
+            let (_, batches) = engine
+                .read_dataset_window(&ctx, &source, w * 200, 200)
+                .unwrap();
+            assert_eq!(first_n(&batches), (w * 200) as i64);
+        }
+        // The walk, then the 40 files each 200-row window spans.
+        assert_eq!(opened(&engine), 4_000 + 20 * 40);
     }
 }
