@@ -2,23 +2,17 @@
 // in view, and the one after them, are asked for. They are kept until enough are held, then the
 // ones farthest from view are dropped, so a table of any length scrolls in bounded memory.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Backend, Column, Filters, Row, RowsResp, Sort } from "./api";
+import type { Backend, Column, Row } from "./api";
+import {
+  absorb, evictFarthest, extent, fail, firstRead, readKeyOf, rowAt, WINDOW, windowRequest, windowsToAsk,
+  type Read, type RowQuery,
+} from "./windowplan.ts";
 
-/** Rows per request. */
-export const WINDOW = 200;
-/** Windows held at once (8,000 rows). Past that, the ones farthest from view are dropped. */
-const KEEP = 40;
-/** Requests in flight at once. */
-const IN_FLIGHT = 2;
+export { WINDOW, type RowQuery } from "./windowplan.ts";
+
 /** How often a scroll asks for windows, at most: a drag across a large table asks for the rows
  *  where it stops, not for every window it passes. */
 const THROTTLE_MS = 80;
-/** How long a window that couldn't be read waits before it is asked for again: this, doubled for
- *  each failure since, up to 30 seconds. */
-const RETRY_MS = 3000;
-const retryAfter = (tries: number) => Math.min(RETRY_MS * 2 ** (tries - 1), 30_000);
-
-export interface RowQuery { path: string; sort: Sort | null; filters: Filters; flatten: boolean; jsonPath: string | null; }
 
 export interface RowWindows {
   /** Has the query's first window been read? */
@@ -50,56 +44,6 @@ export interface RowWindows {
   windowError: string | null;
 }
 
-/** The rows one query has read. */
-interface Read {
-  query: RowQuery;
-  /** Another way of reading the source: another table. */
-  readKey: string;
-  gen: number;
-  columns: Column[];
-  windows: Map<number, Row[]>;
-  /** Windows that couldn't be read: when last, and how many times running. */
-  failed: Map<number, { at: number; tries: number }>;
-  /** The table's row count, when the server knows it. */
-  total: number | null;
-  /** What the server counted otherwise: a lower bound. */
-  matched: number;
-  /** Rows known to exist. */
-  seen: number;
-  /** Where the rows end, once a window came back short. */
-  end: number | null;
-  scanned: number;
-  bounded: boolean;
-}
-
-/** What reads the source: another value is another table, whatever its sort and filters. */
-const readKeyOf = (q: RowQuery) => JSON.stringify([q.path, q.flatten, q.jsonPath]);
-
-/** Keep window `w`'s rows, and what the reply says about the table's length. */
-function absorb(read: Read, w: number, r: RowsResp) {
-  read.windows.set(w, r.rows);
-  read.failed.delete(w);
-  if (!read.columns.length) read.columns = r.columns;
-  read.scanned = r.scanned_rows;
-  read.bounded = r.bounded;
-  read.seen = Math.max(read.seen, r.offset + r.num_rows);
-  if (r.total_known) read.total = r.matched_rows;
-  else read.matched = Math.max(read.matched, r.matched_rows);
-  // A short window is the last one. Windows are only asked for up to one past the rows already
-  // seen, so it starts where those end, and its end is the table's.
-  if (r.num_rows < WINDOW) read.end = Math.max(read.seen, r.offset + r.num_rows);
-}
-
-/** How many rows the grid spans for `read`, whether that is the table's count, and how many are
- *  known to exist. */
-function extent(read: Read): { count: number; exact: boolean; seen: number } {
-  if (read.total != null) return { count: read.total, exact: true, seen: read.total };
-  const seen = Math.max(read.seen, read.matched);
-  if (read.bounded) return { count: seen, exact: false, seen };
-  if (read.end != null) return { count: read.end, exact: true, seen: read.end };
-  return { count: seen + WINDOW, exact: false, seen };
-}
-
 /** The rows of `query`, read as the grid asks for them; `null` reads nothing. */
 export function useRowWindows(backend: Backend, query: RowQuery | null): RowWindows {
   const key = query && JSON.stringify([query.path, query.sort, query.filters, query.flatten, query.jsonPath]);
@@ -126,40 +70,22 @@ export function useRowWindows(backend: Backend, query: RowQuery | null): RowWind
   const pump = useCallback(() => {
     const read = shown.current;
     if (!read || read.gen !== gen.current || next.current != null) return;
-    const { count } = extent(read);
-    const [start, end] = wanted.current;
-    if (count === 0 || end <= start) return;
-    const first = Math.floor(start / WINDOW);
-    const last = Math.min(Math.floor((Math.min(end, count) - 1) / WINDOW) + 1, Math.floor((count - 1) / WINDOW));
-    // Nearest the middle of the view first; the window after the view last, as a read-ahead.
-    const mid = (first + last - 1) / 2;
-    const order: number[] = [];
-    for (let w = first; w <= last; w++) order.push(w);
-    order.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
     const now = Date.now();
-    let wake = Infinity;
-    for (const w of order) {
-      if (inflight.current.size >= IN_FLIGHT) break;
-      if (read.windows.has(w) || inflight.current.has(w)) continue;
-      const failed = read.failed.get(w);
-      const ready = failed ? failed.at + retryAfter(failed.tries) : now;
-      if (ready > now) { wake = Math.min(wake, ready); continue; }
+    const { ask, wake } = windowsToAsk(read, wanted.current, inflight.current, now);
+    for (const w of ask) {
       inflight.current.add(w);
       const g = read.gen;
-      backendRef.current.rows({ ...read.query, offset: w * WINDOW, limit: WINDOW })
+      backendRef.current.rows(windowRequest(read, w))
         .then((r) => {
           if (g !== gen.current) return;
           absorb(read, w, r);
           setWindowError(null);
           // Past the windows to keep, drop the farthest from view.
-          const at = (wanted.current[0] + wanted.current[1]) / 2 / WINDOW;
-          const far = [...read.windows.keys()].sort((a, b) => Math.abs(b - at) - Math.abs(a - at));
-          for (const f of far) { if (read.windows.size <= KEEP) break; read.windows.delete(f); }
+          evictFarthest(read, wanted.current);
         })
         .catch((e) => {
           if (g !== gen.current) return;
-          const tries = (read.failed.get(w)?.tries ?? 0) + 1;
-          read.failed.set(w, { at: Date.now(), tries });
+          fail(read, w, Date.now());
           setWindowError((e as Error).message);
         })
         .finally(() => {
@@ -196,12 +122,7 @@ export function useRowWindows(backend: Backend, query: RowQuery | null): RowWind
     backendRef.current.rows({ ...query, offset: 0, limit: WINDOW })
       .then((r) => {
         if (g !== gen.current) return;
-        const read: Read = {
-          query, readKey: readKeyOf(query), gen: g, columns: r.columns, windows: new Map(), failed: new Map(),
-          total: null, matched: 0, seen: 0, end: null, scanned: 0, bounded: false,
-        };
-        absorb(read, 0, r);
-        shown.current = read;
+        shown.current = firstRead(query, g, r);
         // The grid goes back to the top for these rows, so the windows wanted are the top's, not
         // those of wherever the last rows were scrolled to.
         wanted.current = [0, wanted.current[1] - wanted.current[0]];
@@ -240,7 +161,7 @@ export function useRowWindows(backend: Backend, query: RowQuery | null): RowWind
   // above drops it.
   const read = shown.current && query && shown.current.readKey === readKeyOf(query) ? shown.current : null;
   const { count, exact, seen } = read ? extent(read) : { count: 0, exact: true, seen: 0 };
-  const row = (i: number) => read?.windows.get(Math.floor(i / WINDOW))?.[i % WINDOW];
+  const row = (i: number): Row | undefined => (read ? rowAt(read, i) : undefined);
   return {
     ready: read != null, columns: read?.columns ?? [], count, exact, seen, row, want,
     scanned: read?.scanned ?? 0, bounded: read?.bounded ?? false, epoch,
