@@ -352,7 +352,7 @@ jobs:
               "target/aarch64-apple-darwin/release/$bin"
             lipo -info "target/release/$bin"
           done
-          # The .dmg step needs the space: v0.7.0's ended "No space left on device".
+          # The binaries are out; the build directories are gigabytes nothing after this reads.
           rm -rf target/x86_64-apple-darwin target/aarch64-apple-darwin
           df -h .
 
@@ -385,6 +385,13 @@ jobs:
       - name: Warn when not notarized
         if: env.APPLE_ID == '' || env.APPLE_TEAM_ID == '' || env.APPLE_APP_PASSWORD == ''
         run: echo "::warning::Apple notarization credentials unset - shipping a NOT NOTARIZED .dmg; first launch needs a network round-trip to Apple, and Gatekeeper blocks it offline"
+
+      # A run started by hand from main to rebuild a tag packages with main's script, so a fix
+      # to it reaches a tag that could not be packaged. On a tag push the two are the same.
+      - name: Take the packaging script from the workflow's own commit
+        run: |
+          git fetch --depth 1 origin "$GITHUB_WORKFLOW_SHA"
+          git checkout FETCH_HEAD -- packaging/macos
 
       - name: Build the .dmg
         # Invoked through bash rather than as ./script: the monorepo is authored on

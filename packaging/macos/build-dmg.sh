@@ -104,7 +104,13 @@ cp -R "$app" "$staging/"
 # The drag-to-install affordance: the .dmg window shows the app and a shortcut to
 # /Applications, so "install" is one drag with nothing to read.
 ln -s /Applications "$staging/Applications"
-hdiutil create -volname "Lakeleto $VERSION" \
+# The size is ours to give: the one hdiutil works out from the folder came up short for v0.7.0
+# and v0.7.1 ("No space left on device", on the image's volume, with 43 GB free on the disk).
+# It is the files' length, not the blocks they take: a file with holes grows when copied in.
+# UDZO compresses the unused part away.
+bytes=$(find "$staging" -type f -exec stat -f %z {} + | awk '{ n += $1 } END { print n }')
+size_mb=$(( bytes * 5 / 4 / 1048576 + 64 ))
+hdiutil create -volname "Lakeleto $VERSION" -size "${size_mb}m" \
     -srcfolder "$staging" -ov -format UDZO "$dmg"
 
 if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
