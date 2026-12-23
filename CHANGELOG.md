@@ -6,6 +6,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **`lakeleto checksum` follows version 1.0 of the row-digest spec**, and says `spec  1.0` where it
+  said `0.1-draft`. None of its numbers changes in any 1.x. They are the ones 0.7 gave, except for a
+  table with one of these:
+  - Some doubles from 8.5 billion up. Where two shortest decimals are equally close, as `.2` and `.3`
+    are to 1125899906842624.25, the even one is now taken. Postgres and DuckDB print that one, so a
+    file with such a value no longer differs from the table it was copied from.
+  - A capital letter past Z in a column's name. Only A to Z are lower-cased now, so `É` and `é` are
+    two columns, as they are to Postgres and DuckDB.
+- **`lakeleto checksum` refuses an infinite date or timestamp.** Arrow and Parquet have none, and
+  DuckDB writes one as the largest number of the type. It was summed as that number, a day in the
+  year 5881580, where a database refuses it. In a column of nanoseconds that number is also
+  2262-04-11 23:47:16.854775807, pandas' `Timestamp.max`, so a table that marks an open end with it
+  has no checksum either.
+- **`lakeleto checksum` takes a decimal of more than 38 digits' precision**, as BigQuery's
+  `BIGNUMERIC` is exported. It is compared at 18 places at most, and a value of more than 38 digits
+  once scaled is refused.
+
 ## [0.7.1] - 2026-12-23
 
 More ways to draw an answer: area and donut charts, and looks and curves for the kinds there were.

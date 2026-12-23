@@ -376,7 +376,7 @@ lakeleto checksum exports/orders.parquet
 exports/orders.parquet
   rows  3
   sum   2698581415962850066
-  spec  0.1-draft (md5-60)
+  spec  1.0 (md5-60)
 
 columns
   day    days since 1970-01-01
@@ -394,7 +394,8 @@ both numbers match, both copies hold the same rows, and no row has left either.
   equals a `BIGINT`. A duplicated row counts twice.
 - **Compare like with like.** Two checksums mean the same only where every column was written in the
   same form: a decimal at two places on one side and four on the other gives another sum. `-o json`
-  carries each column's form in `columns`, with the spec's version.
+  carries each column's form in `columns`, with the spec's version. `exact at 6 place(s)` and
+  `rounded to 6 place(s)` are the same form; the second says that a value could have had more.
 - **Floats are rounded to 6 places**, so a change smaller than that is not seen.
 - **What it will not digest** is refused by name: a list, a struct, a map, binary, a time of day.
   `--columns id,name` digests the columns it names alone.

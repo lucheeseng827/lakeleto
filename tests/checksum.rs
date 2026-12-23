@@ -6,9 +6,10 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use arrow_array::types::{ArrowPrimitiveType, Decimal256Type};
 use arrow_array::{
-    ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    ArrayRef, Date32Array, Decimal128Array, Decimal256Array, Float64Array, Int32Array, Int64Array,
+    LargeStringArray, ListArray, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use parquet::arrow::ArrowWriter;
 
@@ -164,6 +165,46 @@ fn a_column_s_width_is_no_difference() {
         ],
     );
     assert_eq!(checksum(&narrow, &[]), checksum(&wide, &[]));
+}
+
+/// BigQuery exports a `BIGNUMERIC` as a decimal of 76 digits, 38 of them places. Its digits past
+/// the 18th place are rounded, and what is left has to fit 38 digits as any number has.
+#[test]
+fn a_decimal_wider_than_38_digits_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let wide = |digits: String, scale| {
+        let value: <Decimal256Type as ArrowPrimitiveType>::Native = digits.parse().unwrap();
+        let column = Decimal256Array::from(vec![Some(value), None]);
+        parquet(
+            &path,
+            vec![(
+                "amount",
+                Arc::new(column.with_precision_and_scale(76, scale).unwrap()),
+            )],
+        );
+    };
+    let narrow = |digits: i128, scale| {
+        let column = Decimal128Array::from(vec![Some(digits), None]);
+        parquet(
+            &path,
+            vec![(
+                "amount",
+                Arc::new(column.with_precision_and_scale(38, scale).unwrap()),
+            )],
+        );
+        checksum(&path, &[])
+    };
+    // 1.5 and a 5 in the 19th place.
+    let (cents, long) = (narrow(150, 2), narrow(1_500_000_000_000_000_001, 18));
+    wide("150".into(), 2);
+    assert_eq!(checksum(&path, &[]), cents);
+    wide(format!("15{}5{}", "0".repeat(17), "0".repeat(19)), 38);
+    assert_eq!(checksum(&path, &[]), long);
+    wide(format!("1{}", "0".repeat(38)), 0);
+    let (code, _, stderr) = run(&[arg(&path)]);
+    assert!(code != 0 && stderr.contains("`amount`"), "{code} {stderr}");
+    assert!(stderr.contains("38 digits"), "{stderr}");
 }
 
 #[test]

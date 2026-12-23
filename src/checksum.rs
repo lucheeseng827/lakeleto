@@ -35,7 +35,8 @@ pub struct ChecksumReport {
     pub spec: String,
     pub digest: String,
     /// Each column digested, and the form its values were written in. Two checksums compare only
-    /// where they wrote every column in the same form.
+    /// where they wrote every column in the same form. `exact at` and `rounded to` one number of
+    /// places are the same form.
     pub columns: BTreeMap<String, String>,
 }
 
@@ -78,7 +79,7 @@ pub fn checksum(
         .map_err(|e| EngineError::Other(format!("{e}; `--columns` digests the ones it names")))?;
     let mut sum = Checksum::default();
     for batch in rows {
-        arrow::add(&mut sum, &batch?, &columns).map_err(EngineError::Other)?;
+        arrow::add(&mut sum, &batch?, &columns).map_err(|e| EngineError::Other(e.to_string()))?;
     }
     Ok(ChecksumReport {
         report_version: REPORT_VERSION,
