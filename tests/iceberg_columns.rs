@@ -2279,3 +2279,169 @@ fn a_day_or_an_hour_before_1970_may_be_recorded_as_the_next() {
         }
     }
 }
+
+/// `lakeleto checksum --state` of `source`: how many files it has, and how many were read for it.
+/// Its numbers are those of a reading of every row.
+#[cfg(feature = "sql")]
+fn summed(
+    source: &Source,
+    only: &[&str],
+    state: &mut Option<lakeleto::checksum::State>,
+) -> (u64, u64) {
+    use lakeleto::checksum::{checksum, checksum_since};
+    let sql = Arc::new(lakeleto::engine::sql::DataFusionEngine::default());
+    let engines = lakeleto::EngineRegistry::new(sql.clone()).with_sql(sql);
+    let only: Vec<String> = only.iter().map(|c| c.to_string()).collect();
+    let ctx = RequestContext::detached();
+    let (mut report, now) = checksum_since(&ctx, &engines, source, &only, state.as_ref()).unwrap();
+    let files = report.files.take().unwrap();
+    assert_eq!(report, checksum(&ctx, &engines, source, &only).unwrap());
+    assert_eq!(now.sums.files.len() as u64, files.total);
+    // The rows' files are the first ones: with nothing in them, they are not to be opened.
+    let data = source.path.join("data");
+    let held: Vec<_> = (0..files.total)
+        .map(|n| data.join(format!("{n}.parquet")))
+        .map(|path| (fs::read(&path).unwrap(), path))
+        .collect();
+    held.iter()
+        .for_each(|(_, path)| fs::write(path, "").unwrap());
+    let (again, same) = checksum_since(&ctx, &engines, source, &only, Some(&now)).unwrap();
+    assert_eq!((again.sum, again.files.unwrap().read), (report.sum, 0));
+    assert_eq!(same, now);
+    assert!(checksum(&ctx, &engines, source, &only).is_err());
+    (held.iter()).for_each(|(bytes, path)| fs::write(path, bytes).unwrap());
+    *state = Some(now);
+    (files.total, files.read)
+}
+
+/// A file is read again when other rows of it are deleted, and when the table says otherwise what
+/// its columns are; and no other is.
+#[test]
+#[cfg(feature = "sql")]
+fn a_checksum_reads_the_files_that_are_not_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = |ids: &[i64]| with_id("id", 1, longs(ids));
+    let region = |name: &str, n: usize| with_id("region", 2, texts(&vec![name; n]));
+    let base = || {
+        vec![
+            File::rows(vec![id(&[1, 2]), region("eu", 2)]).at(0, vec![(text_type(), text("eu"))]),
+            File::rows(vec![id(&[3, 4]), region("us", 2)]).at(0, vec![(text_type(), text("us"))]),
+        ]
+    };
+    let more =
+        || vec![File::rows(vec![id(&[5]), region("eu", 1)]).at(0, vec![(text_type(), text("eu"))])];
+    let deleted = || {
+        let eu = File::deletes(&[1], vec![id(&[1])]).at(0, vec![(text_type(), text("eu"))]);
+        let place = File {
+            content: 1,
+            seq: 2,
+            ..File::rows(vec![
+                without_id("file_path", texts(&["data/1.parquet"])),
+                without_id("pos", longs(&[0])),
+            ])
+        }
+        .at(0, vec![(text_type(), text("us"))]);
+        (vec![eu], vec![place])
+    };
+    let fields = |name: &str| {
+        json!([
+            {"id": 1, "name": name, "required": false, "type": "long"},
+            {"id": 2, "name": "region", "required": false, "type": "string"},
+        ])
+    };
+    let of = |name: &str, files: Vec<Vec<File>>| {
+        let files = files.into_iter().flatten().collect();
+        table(dir.path(), fields(name), identity_on(2), files)
+    };
+    let mut state = None;
+    let source = of("id", vec![base()]);
+    assert_eq!(summed(&source, &[], &mut state), (2, 2));
+    assert_eq!(summed(&source, &[], &mut state), (2, 0));
+    let source = of("id", vec![base(), more()]);
+    assert_eq!(summed(&source, &[], &mut state), (3, 1));
+    // One of a partition's keys reaches the files of the partition.
+    let source = of("id", vec![base(), more(), deleted().0]);
+    assert_eq!(summed(&source, &[], &mut state), (3, 2));
+    // One of a file's places reaches the file.
+    let source = of("id", vec![base(), more(), deleted().0, deleted().1]);
+    assert_eq!(summed(&source, &[], &mut state), (3, 1));
+    // The same deletes, listed the other way round.
+    let source = of("id", vec![base(), more(), deleted().1, deleted().0]);
+    assert_eq!(summed(&source, &[], &mut state), (3, 0));
+
+    let source = of("key", vec![base(), more(), deleted().0, deleted().1]);
+    assert_eq!(summed(&source, &[], &mut state), (3, 3));
+    assert_eq!(summed(&source, &["key"], &mut state), (3, 3));
+    assert_eq!(summed(&source, &["key"], &mut state), (3, 0));
+    let source = of("key", vec![base()]);
+    assert_eq!(summed(&source, &["key"], &mut state), (2, 2));
+}
+
+/// What a file does not hold comes from the table's metadata, and is as much a part of its rows.
+#[test]
+#[cfg(feature = "sql")]
+fn a_checksum_follows_what_the_metadata_says_of_a_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = None;
+    let mut of = |default: i64, mapped: &str, region: &str| {
+        let fields = json!([
+            {"id": 1, "name": "id", "required": false, "type": "long"},
+            {"id": 2, "name": "region", "required": false, "type": "string"},
+            {"id": 3, "name": "qty", "required": false, "type": "long", "initial-default": default},
+        ]);
+        let mapping = json!([{"field-id": 1, "names": [mapped]}]).to_string();
+        let mut more = identity_on(2);
+        more["properties"] = json!({"schema.name-mapping.default": mapping});
+        let columns = vec![
+            without_id("a", longs(&[1, 2])),
+            without_id("b", longs(&[3, 4])),
+        ];
+        let file = File::rows(columns).at(0, vec![(text_type(), text(region))]);
+        summed(
+            &table(dir.path(), fields, more, vec![file]),
+            &[],
+            &mut state,
+        )
+    };
+    assert_eq!(of(7, "a", "eu"), (1, 1));
+    assert_eq!(of(7, "a", "eu"), (1, 0));
+    assert_eq!(of(8, "a", "eu"), (1, 1));
+    assert_eq!(of(8, "b", "eu"), (1, 1));
+    assert_eq!(of(8, "b", "us"), (1, 1));
+    assert_eq!(of(8, "b", "us"), (1, 0));
+}
+
+/// A nested column is not digested, and its type is part of the table's schema all the same.
+#[test]
+#[cfg(feature = "sql")]
+fn a_state_is_found_again_beside_a_nested_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = || {
+        vec![
+            with_id("x", 5, longs(&[1, 2])),
+            with_id("y", 6, longs(&[3, 4])),
+        ]
+    };
+    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = inner().into_iter().unzip();
+    let pair: ArrayRef = Arc::new(StructArray::new(Fields::from(fields), arrays, None));
+    let source = table(
+        dir.path(),
+        json!([
+            {"id": 1, "name": "id", "required": false, "type": "long"},
+            {"id": 4, "name": "at", "required": false, "type": {"type": "struct", "fields": [
+                {"id": 5, "name": "x", "required": false, "type": "long"},
+                {"id": 6, "name": "y", "required": false, "type": "long"},
+            ]}},
+        ]),
+        json!({}),
+        vec![File::rows(vec![
+            with_id("id", 1, longs(&[1, 2])),
+            with_id("at", 4, pair),
+        ])],
+    );
+    let mut state = None;
+    assert_eq!(summed(&source, &["id"], &mut state), (1, 1));
+    for _ in 0..8 {
+        assert_eq!(summed(&source, &["id"], &mut state), (1, 0));
+    }
+}

@@ -34,7 +34,6 @@ use crate::diff::{compare_schemas, SchemaDiff, StatsMethod};
 use crate::engine::registry::{EngineRegistry, Need};
 use crate::engine::{ColumnSchema, NamedSource};
 use crate::error::{EngineError, Result};
-use crate::place::Place;
 use crate::source::{Format, Source};
 
 /// The version of the [`Fingerprint`] a baseline file holds. A baseline of another version is
@@ -489,45 +488,16 @@ pub fn read_baseline(path: &Path, missing_ok: bool) -> Result<Option<Fingerprint
         .map_err(|e| bad(e.to_string()))
 }
 
-/// Write `fingerprint` to `path` whole or not at all: into a file beside it, synced to disk, then
-/// renamed over it, so a reader never finds half a baseline and a failed write leaves the old one.
-/// The directories it is in are made when they are missing.
+/// Write `fingerprint` to `path` whole or not at all, with the directories it is in.
 ///
 /// # Errors
 ///
-/// Whatever writing or renaming fails with, and a path that is there and is no file, such as
-/// `/dev/null` or `/dev/stdin`: a rename would put one in its place. A symbolic link is followed as
-/// [`Place::of`] does.
+/// Whatever writing fails with; a path that is there and is no file, such as `/dev/null`, and a link
+/// that is not followed ([`crate::place`]).
 pub fn write_baseline(path: &Path, fingerprint: &Fingerprint) -> Result<()> {
-    let refused = |why: String| EngineError::Other(format!("the baseline {}{why}", path.display()));
-    let path = &match Place::of(path).map_err(|e| refused(format!(": {e}")))? {
-        Place::Path(at) if !std::fs::metadata(&at).is_ok_and(|m| !m.is_file()) => at,
-        _ => return Err(refused(" is there, and is not a file".to_string())),
-    };
-    let mut text = serde_json::to_string_pretty(fingerprint)
+    let text = serde_json::to_string_pretty(fingerprint)
         .map_err(|e| EngineError::Other(format!("writing the baseline: {e}")))?;
-    text.push('\n');
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "baseline".to_string());
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let written = (|| {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        // On disk before it takes the baseline's name: a crash never leaves an empty baseline.
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(e.into());
-    }
-    Ok(())
+    crate::place::replace(path, &(text + "\n"), "the baseline")
 }
 
 // ---- the gates ------------------------------------------------------------------------------

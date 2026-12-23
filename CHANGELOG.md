@@ -7,6 +7,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`lakeleto checksum --state FILE` reads only the data files that are new or have other rows
+  deleted,** for an Iceberg, Delta or DuckLake table that is digested again and again. The file keeps
+  each data file's sum under a digest of all that it follows from, and no value, name or path of the table's
+  ([guide](docs/GUIDE.md#do-two-stores-hold-the-same-rows-checksum)). `-o json` has `files`, with how
+  many there are and how many were read.
+
 - **Notes.** A workspace holds notes: Markdown written beside the queries, about what a result
   shows and why (protocol `1.17`).
   - **In the web app:** a Notes section in the sidebar, grouped by folder as saved queries
@@ -124,7 +130,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     has: a `LargeUtf8` or `LargeList` inside it is a `Utf8` or a `List`, and `"UTC"` is `"+00:00"`.
     `lakeleto check` takes the two for one type in a baseline from an earlier version. Where the
     fields themselves are others than in the first file (one added, dropped, widened, or required
-    in one of the two), it says that the column changed until that baseline is taken again.
+    in one of the two), it says that the column changed until that baseline is taken again. So it does
+    with a baseline taken by this version through a `--remote-url` server of an earlier one, once
+    that server is upgraded.
   - The field ids inside such a column are in its type, so `lakeleto check` finds one that was
     dropped and added again under its name, given a baseline that has them.
 - **An Iceberg file is read by its Parquet schema alone,** not by the Arrow schema some writers
@@ -154,6 +162,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chosen by another column's bounds.
 - **A partition field over several columns** (format version 3) keeps its place, so the fields
   after it prune by their own values.
+- **`lakeleto check --update` keeps the baseline's permissions,** and two that write one baseline at
+  the same time in containers of their own no longer fail: each was process 1, and so gave its
+  temporary file the other's name.
 - **`--out` no longer replaces a device.** `--out /dev/null` or `--out /dev/stdout`, run as root (as
   in most containers), renamed the finished file over the device, which was then gone for everything
   else on the machine; run by anyone else it failed. A device or a named pipe is now written to as

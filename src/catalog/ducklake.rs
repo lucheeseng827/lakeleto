@@ -1286,6 +1286,7 @@ mod imp {
                 size: f.size,
                 deletes: deletes.remove(&f.id).unwrap_or_default(),
                 seq: 0,
+                added: Some(f.id),
                 stats: FileStats {
                     record_count: f.records,
                     ..Default::default()
@@ -1309,6 +1310,7 @@ mod imp {
                     size: Some(bytes.len() as u64),
                     deletes: BTreeSet::new(),
                     seq: 0,
+                    added: None,
                     stats: FileStats {
                         record_count: rows as i64,
                         ..Default::default()

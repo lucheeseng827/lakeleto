@@ -2225,6 +2225,26 @@ impl PlannedTable for PlannedIceberg {
     }
 }
 
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+impl crate::engine::sql::by_file::KnownFiles for PlannedIceberg {
+    fn id(&self) -> Option<&str> {
+        self.plan.table_uuid.as_deref()
+    }
+
+    fn unread(&self) -> Option<String> {
+        let n = self.plan.skipped_non_parquet;
+        (n > 0).then(|| format!("{n} of the table's data files are not Parquet, and are not read"))
+    }
+
+    fn keys(&self, all: crate::engine::sql::by_file::Key) -> Vec<crate::engine::sql::by_file::Key> {
+        // A table whose metadata has no schema is read by position, by its first file's.
+        self.plan.file_keys(match &self.plan.schema {
+            Some(_) => all,
+            None => all.with(format!("{:?}", self.schema)),
+        })
+    }
+}
+
 /// A Delta table planned once, for a reader that reads it a data file at a time: SQL's
 /// ([`crate::engine::sql`]), which reads the files in partitions as each query asks for them.
 ///
@@ -2385,6 +2405,39 @@ impl PlannedTable for PlannedDelta {
             },
         )?;
         Ok(more)
+    }
+}
+
+#[cfg(all(feature = "delta", feature = "sql"))]
+impl crate::engine::sql::by_file::KnownFiles for PlannedDelta {
+    fn id(&self) -> Option<&str> {
+        self.plan.table_id.as_deref()
+    }
+
+    /// Nothing: a table with a file this reader does not read is refused as it is planned.
+    fn unread(&self) -> Option<String> {
+        None
+    }
+
+    fn keys(&self, all: crate::engine::sql::by_file::Key) -> Vec<crate::engine::sql::by_file::Key> {
+        let all = all.with(format!("{:?}", self.plan.schema));
+        let key = |file: &crate::engine::delta::AddFile| {
+            let crate::engine::delta::AddFile {
+                path,
+                partition_values,
+                size,
+                modified_ms,
+                // Said of the rows, and not gone by in reading them. A checkpoint may drop them.
+                num_records: _,
+                stats: _,
+            } = file;
+            let values: std::collections::BTreeMap<_, _> = partition_values.iter().collect();
+            all.clone()
+                .with(path.as_os_str().as_encoded_bytes())
+                .with(format!("{size:?} {modified_ms:?}"))
+                .with(format!("{values:?}"))
+        };
+        self.plan.files.iter().map(key).collect()
     }
 }
 

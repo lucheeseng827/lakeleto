@@ -405,6 +405,38 @@ both numbers match, both copies hold the same rows, and no row has left either.
 - **What it reads:** any file, folder or lakehouse table this machine reads. A database's own table
   is the database's to compute.
 
+**An Iceberg, Delta or DuckLake table that is checked again and again** need not be read in full.
+`--state` keeps the sum of each data file, and the next run opens only the files whose sum it does not
+have:
+
+```bash
+lakeleto checksum warehouse/orders --state checks/orders.sums.json
+```
+
+```text
+warehouse/orders
+  rows  48210933
+  sum   27786910034519027743216540
+  spec  1.0 (md5-60)
+  files 412 (3 read, 409 known)
+```
+
+- **A file is read again when its rows may be others:** when more of them are deleted, when the
+  table's schema, partitioning or name mapping changes, and after an upgrade of Lakeleto. The table's
+  metadata and delete files are read every time.
+- **A file that is known is not opened**, so one that was damaged, lost or written over in place since
+  is not noticed. Nor is one that a Delta log removed and added again with the same path, size and
+  modification time. Run it without `--state` now and then.
+- **Give each table a state of its own, and each set of `--columns`.** One of another Iceberg or Delta
+  table is refused. A state has only the files of the last run, so a run over other columns reads them all,
+  and so does one that names a table on this machine by another path.
+- **The state holds the table's id, and each data file's row count and sum**, and no value, name or
+  path. The sum of a file with one row is that row's digest, which a guess at the row can be held to, so
+  the file keeps the permissions it is given, though not its owner, who is whoever ran last: run it as
+  one user. What is in it is believed: let only the job write it.
+- When it cannot be written, the numbers are printed all the same and the exit is `1`.
+- A Parquet folder has no metadata that says when a file changed, so it is always read in full.
+
 ### Is the table still what it was? (`check`)
 
 `lakeleto check` is a gate for a CI job or a pipeline step: it measures a table and compares it

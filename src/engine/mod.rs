@@ -183,6 +183,59 @@ pub struct TableFiles {
     pub updated_ms: Option<i64>,
 }
 
+/// A count of rows, and the sum of their digests ([`crate::checksum`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowSum {
+    pub rows: u64,
+    /// Written as text: it passes what a JSON number holds exactly.
+    #[serde(with = "as_text")]
+    pub sum: u128,
+}
+
+mod as_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(sum: &u128, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(sum)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<u128, D::Error> {
+        let text = String::deserialize(from)?;
+        text.parse()
+            .map_err(|_| serde::de::Error::custom(format!("{text:?} is no sum")))
+    }
+}
+
+/// The sums of a table's data files, as an earlier [`Engine::file_sums`] found them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownSums {
+    /// The id the table's metadata gave it, when it gave one.
+    pub table: Option<String>,
+    /// By [`FileSum::key`].
+    pub files: std::collections::BTreeMap<String, RowSum>,
+}
+
+/// One data file's part of a table's checksum ([`Engine::file_sums`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSum {
+    /// What the sum follows from, in hex: the file, and all that the table's metadata says of
+    /// reading it. The same key has the same sum.
+    pub key: String,
+    pub sum: RowSum,
+    /// Whether the file was read for it, and not known.
+    pub read: bool,
+}
+
+/// A table's checksum by its data files ([`Engine::file_sums`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSums {
+    /// The id the table's metadata gives it, when it gives one.
+    pub table: Option<String>,
+    /// Each column digested, and the form its values were written in.
+    pub columns: std::collections::BTreeMap<String, String>,
+    pub files: Vec<FileSum>,
+}
+
 /// A whole-table profile: the per-column stats plus how much was actually scanned.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct TableProfile {
@@ -551,6 +604,26 @@ pub trait Engine: Send + Sync {
             hint: "a snapshot is compared where its table is read: run `lakeleto diff` on a \
                    machine that reads it"
                 .to_string(),
+        })
+    }
+
+    /// The checksum of `source`'s rows by its data files, over `only` those columns when any is
+    /// named, without opening a file whose sum is `known`. Only a table format's metadata tells its
+    /// files apart. Default: refused.
+    fn file_sums(
+        &self,
+        _ctx: &RequestContext,
+        source: &Source,
+        _only: &[String],
+        _known: &KnownSums,
+    ) -> Result<FileSums> {
+        Err(EngineError::UnsupportedOperation {
+            engine: self.name().to_string(),
+            op: format!("take the checksum of {} by its files", source.display()),
+            hint:
+                "an Iceberg, Delta or DuckLake table has metadata that says what each of its files \
+                   adds; of anything else every row is read, without `--state`"
+                    .to_string(),
         })
     }
 

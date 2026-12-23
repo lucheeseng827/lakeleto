@@ -1,6 +1,10 @@
-//! Where a path that a command is to write to leads, with its symbolic links followed.
+//! Where a path that a command is to write to leads, with its symbolic links followed, and a file
+//! written there whole or not at all.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::error::{EngineError, Result};
 
 /// Where a path to write to leads.
 #[derive(Debug, PartialEq)]
@@ -64,6 +68,199 @@ impl Place {
         Err(std::io::Error::other(
             "too many symbolic links, one to another",
         ))
+    }
+}
+
+/// Write `text` to `path` whole or not at all, as [`NewFile`] does, so a reader never finds half of
+/// it and a failed write leaves the old one. The directories it is in are made when they are missing.
+///
+/// # Errors
+///
+/// Whatever writing or renaming fails with, and a path that is there and is no file, such as
+/// `/dev/null` or `/dev/stdin`: a rename would put one in its place. `what` and the path name it. A
+/// symbolic link is followed as [`Place::of`] does.
+pub(crate) fn replace(path: &Path, text: &str, what: &'static str) -> Result<()> {
+    let named = |e: std::io::Error| error(what, path, e);
+    let at = match Place::of(path).map_err(named)? {
+        Place::Path(at) if !std::fs::metadata(&at).is_ok_and(|m| !m.is_file()) => at,
+        _ => return Err(error(what, path, "is there, and is not a file")),
+    };
+    if let Some(parent) = at.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(named)?;
+    }
+    let mut file = NewFile::create(what, &at)?;
+    file.writer().write_all(text.as_bytes()).map_err(named)?;
+    file.commit()
+}
+
+/// What went wrong with the file at `path`, which `what` says it is.
+pub(crate) fn error(what: &str, path: &Path, why: impl std::fmt::Display) -> EngineError {
+    EngineError::Other(format!("{what} {}: {why}", path.display()))
+}
+
+/// A different 64-bit value on every call, from the random keys std seeds a `HashMap` with: no
+/// crate needed for a name that only has to differ from its neighbours.
+fn random_suffix() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// A file written under a temporary name beside its destination, and renamed over it only when it is
+/// whole: `--out`'s, a baseline, a checksum's state.
+///
+/// What fails removes the temporary file and leaves the destination as it was, which matters
+/// most for the binary formats: a Parquet file cut off before its footer is not a shorter file but
+/// an unreadable one. Beside the destination because a rename is only atomic within one file
+/// system. A run killed outright (Ctrl-C included, as the CLI has no signal handler) still leaves
+/// the destination as it was, but the hidden temporary file stays behind.
+///
+/// On Unix the temporary file is private (0600) from the moment it exists, and at the rename it
+/// takes the destination's permission bits, as a destination a shell redirect truncates keeps
+/// them: a report made private stays private. A new destination gets what a plain create gives
+/// it. Ownership, ACLs and the setuid, setgid and sticky bits are not carried over. A mounted
+/// share can let no one but its owner change a file's bits. A new destination then has the share's,
+/// and one that was there with other bits is left as it was, with an error.
+///
+/// A symbolic link has been followed before ([`Place::of`]), as a redirect follows it: the file it
+/// leads to is replaced or made, and the link stays.
+pub(crate) struct NewFile {
+    /// What the file is, for what is said of it: `--out`, `the state`.
+    what: &'static str,
+    pub(crate) dest: PathBuf,
+    pub(crate) tmp: PathBuf,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    committed: bool,
+    /// The permission bits a file created plainly here gets, the umask applied: what a
+    /// destination that does not exist yet is given at the rename.
+    #[cfg(unix)]
+    created_mode: u32,
+}
+
+impl NewFile {
+    /// Refuse a directory or a path that names no file, then create the temporary file beside
+    /// `dest`.
+    pub(crate) fn create(what: &'static str, dest: &Path) -> Result<NewFile> {
+        NewFile::create_with(what, dest, random_suffix)
+    }
+
+    /// [`NewFile::create`], drawing each temporary name's suffix from `suffix`, which a test
+    /// chooses.
+    pub(crate) fn create_with(
+        what: &'static str,
+        dest: &Path,
+        mut suffix: impl FnMut() -> u64,
+    ) -> Result<NewFile> {
+        let named = |why: String| error(what, dest, why);
+        if dest.is_dir() {
+            return Err(named("is a directory".to_string()));
+        }
+        if dest.file_name().is_none() {
+            return Err(named("names no file".to_string()));
+        }
+        // The process ID alone is not a unique name: a run killed before its rename leaves its file
+        // behind, and in a container lakeleto is PID 1 on every run, so the next run would find
+        // that file and stop. Two containers writing to one volume can both be PID 1 at the same
+        // time, too. So the name carries a random suffix, the file is created exclusively, and a
+        // name already taken is a reason to draw another, never to delete a file that may be in
+        // use. Any other failure, such as a directory that does not exist, is final. The name is
+        // the same length whatever the destination is called, so a destination named as long as
+        // the file system allows still has a temporary name beside it.
+        let mut created = None;
+        for _ in 0..8 {
+            let tmp = dest.with_file_name(format!(
+                ".lakeleto.{}-{:016x}.tmp",
+                std::process::id(),
+                suffix()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => {
+                    created = Some((tmp, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(named(e.to_string())),
+            }
+        }
+        let (tmp, file) = created
+            .ok_or_else(|| named("eight temporary names beside it were all taken".to_string()))?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut out = NewFile {
+            what,
+            dest: dest.to_path_buf(),
+            tmp,
+            file: Some(std::io::BufWriter::new(file)),
+            committed: false,
+            #[cfg(unix)]
+            created_mode: 0,
+        };
+        // Built first, so that if this fails the file is removed as the value drops.
+        #[cfg(unix)]
+        out.make_private().map_err(|e| named(e.to_string()))?;
+        Ok(out)
+    }
+
+    /// Note what a plain create gave the file, then make it private: no one else reads the output
+    /// while it is written, or after a killed run leaves it behind.
+    #[cfg(unix)]
+    fn make_private(&mut self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = self.file.as_ref().expect("made private once").get_ref();
+        let created = file.metadata()?.permissions().mode() & 0o777;
+        self.created_mode = created;
+        match file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+            done => done,
+        }
+    }
+
+    /// Where the output is written until [`NewFile::commit`].
+    pub(crate) fn writer(&mut self) -> &mut std::io::BufWriter<std::fs::File> {
+        self.file
+            .as_mut()
+            .expect("written only before it is committed")
+    }
+
+    /// Flush the file to disk and rename it over the destination.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        let named = |why: String| error(self.what, &self.dest, why);
+        let file = self.file.take().expect("committed once");
+        let file = file
+            .into_inner()
+            .map_err(|e| named(e.error().to_string()))?;
+        file.sync_all().map_err(|e| named(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = match std::fs::metadata(&self.dest) {
+                Ok(existing) => existing.permissions().mode() & 0o777,
+                Err(_) => self.created_mode,
+            };
+            let has = file.metadata().map_err(|e| named(e.to_string()))?;
+            if has.permissions().mode() & 0o777 != mode {
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| named(e.to_string()))?;
+            }
+        }
+        // Closed before the rename, which Windows refuses on a file that is still open.
+        drop(file);
+        std::fs::rename(&self.tmp, &self.dest).map_err(|e| named(e.to_string()))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.tmp);
+        }
     }
 }
 

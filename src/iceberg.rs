@@ -153,6 +153,10 @@ pub struct DataFileEntry {
     /// Data sequence number — an equality delete applies to this file only if its sequence
     /// number is strictly greater (so re-inserted rows written *after* a delete survive).
     pub seq: i64,
+    /// What tells this file from one that had its path before: the snapshot that added it, or a
+    /// DuckLake file's number in its catalog. In a format version 1 table nothing else may, for its
+    /// sequence numbers are all 0.
+    pub added: Option<i64>,
     /// Manifest statistics for file skipping (bounds, null counts, record count).
     pub stats: FileStats,
     /// Partition tuple (one slot per partition-spec field, in order; `None` where the value is of
@@ -339,6 +343,8 @@ pub struct TablePlan {
     /// no rows of it? A DuckLake catalog's is. An Iceberg plan leaves this `false`, and one with no
     /// data files is refused.
     pub schema_complete: bool,
+    /// The table's `table-uuid`, when its metadata has one that is not all zeros.
+    pub table_uuid: Option<String>,
 }
 
 /// What a table's metadata says about reading a column out of a data file that has none of its
@@ -1010,6 +1016,80 @@ fn fixed(bytes: &[u8], n: i32) -> Option<ArrayRef> {
     Some(Arc::new(array))
 }
 
+#[cfg(feature = "sql")]
+impl TablePlan {
+    /// Each data file's key, begun with `all` ([`crate::engine::sql::by_file::KnownFiles::keys`]):
+    /// the table's schema and [`ColumnRules`], and of the file all that its entry says and what each
+    /// equality delete that reaches it holds.
+    pub(crate) fn file_keys(
+        &self,
+        all: crate::engine::sql::by_file::Key,
+    ) -> Vec<crate::engine::sql::by_file::Key> {
+        use crate::engine::sql::by_file::Key;
+        use std::collections::BTreeMap;
+        fn sorted<T>(of: &HashMap<i32, T>) -> BTreeMap<&i32, &T> {
+            of.iter().collect()
+        }
+        // Not `Debug` of the whole: a map says its entries in another order each time.
+        let ColumnRules {
+            fields,
+            defaults,
+            names,
+            specs,
+            any_cast,
+        } = &self.columns;
+        let names = names.as_ref().map(|n| n.as_ref().map(sorted));
+        let all = all
+            .with(format!("{:?}", self.schema))
+            .with(format!("{:?}", sorted(fields)))
+            .with(format!("{:?}", sorted(defaults)))
+            .with(format!("{names:?}"))
+            .with(format!("{:?}", sorted(specs)))
+            .with(format!("{any_cast}"));
+        let deletes: Vec<String> = (self.equality_deletes.iter())
+            .map(|delete| {
+                let mut keys: Vec<&String> = delete.keys.iter().collect();
+                keys.sort_unstable();
+                let of = Key::default().with(format!("{:?}", delete.field_ids));
+                keys.into_iter().fold(of, |key, k| key.with(k)).hex()
+            })
+            .collect();
+        let key = |file: &DataFileEntry| {
+            let DataFileEntry {
+                path,
+                size,
+                deletes: positions,
+                seq,
+                added,
+                stats,
+                partition,
+                spec_id,
+                contents,
+            } = file;
+            let positions: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let mut key = all
+                .clone()
+                .with(path.as_os_str().as_encoded_bytes())
+                .with(format!("{size:?} {seq} {added:?} {spec_id:?}"))
+                .with(stats.record_count.to_string())
+                .with(format!("{partition:?}"))
+                .with(contents.as_deref().unwrap_or_default())
+                .with(positions);
+            // In no order of the manifests', which a rewrite of them changes.
+            let mut reach: Vec<&String> = (self.equality_deletes.iter().zip(&deletes))
+                .filter(|(delete, _)| delete.reaches(file, self.single_partition_spec))
+                .map(|(_, held)| held)
+                .collect();
+            reach.sort_unstable();
+            for delete in reach {
+                key = key.with(delete);
+            }
+            key
+        };
+        self.files.iter().map(key).collect()
+    }
+}
+
 impl DataFileEntry {
     /// The file's row count as its manifest records it, when it records one. Writers record every
     /// data file's, so a table can be counted, and a file before a window skipped, without opening
@@ -1662,6 +1742,7 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
                     size: e.file_size,
                     deletes: BTreeSet::new(),
                     seq,
+                    added: e.snapshot.or(listed.added),
                     stats: std::mem::take(&mut e.stats),
                     partition: std::mem::take(&mut e.partition),
                     spec_id,
@@ -1790,6 +1871,9 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
         format_version,
         committed_ms,
         schema_complete: false,
+        table_uuid: (meta.get("table-uuid").and_then(|v| v.as_str()))
+            .filter(|uuid| uuid.contains(|c| c != '0' && c != '-'))
+            .map(str::to_string),
     })
 }
 
@@ -2689,6 +2773,8 @@ struct ListedManifest {
     /// The partition spec the manifest's entries were written under (`partition_spec_id`, which
     /// writers always record).
     spec_id: Option<i32>,
+    /// The snapshot that added the manifest, inherited likewise.
+    added: Option<i64>,
 }
 
 /// A manifest list's entries.
@@ -2712,6 +2798,7 @@ fn read_manifest_list(bytes: &[u8], path: &Path) -> Result<Vec<ListedManifest>> 
                 content,
                 seq,
                 spec_id,
+                added: field(&record, "added_snapshot_id").and_then(as_i64),
             });
         }
     }
@@ -2730,6 +2817,8 @@ struct ManifestEntry {
     file_size: Option<u64>,
     /// Entry sequence number (nullable → inherit the manifest's).
     sequence_number: Option<i64>,
+    /// The snapshot that added the file (nullable → the one that added the manifest).
+    snapshot: Option<i64>,
     /// data_file.equality_ids — the field-ids an equality-delete file matches on.
     equality_ids: Vec<i32>,
     /// Per-column bounds / null counts / record count (for statistics pruning).
@@ -2789,6 +2878,7 @@ fn read_manifest_entries(bytes: &[u8], path: &Path) -> Result<Vec<ManifestEntry>
             file_format,
             file_size,
             sequence_number,
+            snapshot: field(&record, "snapshot_id").and_then(as_i64),
             equality_ids,
             stats,
             partition,
@@ -3565,6 +3655,7 @@ pub fn prune(plan: &TablePlan, filters: &[FilterSpec]) -> (TablePlan, usize) {
             format_version: plan.format_version,
             committed_ms: plan.committed_ms,
             schema_complete: plan.schema_complete,
+            table_uuid: plan.table_uuid.clone(),
         },
         skipped,
     )
@@ -3867,11 +3958,84 @@ mod tests {
             size: None,
             deletes: BTreeSet::new(),
             seq: 1,
+            added: None,
             stats: FileStats::default(),
             partition,
             spec_id: spec,
             contents: None,
         }
+    }
+
+    /// An Avro file of one record: `(name, type, value)` of each field.
+    #[cfg(feature = "sql")]
+    fn avro(fields: &[(&str, &str, Value)]) -> Vec<u8> {
+        let of = fields
+            .iter()
+            .map(|(name, ty, _)| format!(r#"{{"name": "{name}", "type": {ty}}}"#));
+        let schema = format!(
+            r#"{{"type": "record", "name": "r", "fields": [{}]}}"#,
+            of.collect::<Vec<_>>().join(", ")
+        );
+        let schema = apache_avro::Schema::parse_str(&schema).unwrap();
+        let record = fields.iter().map(|(n, _, v)| (n.to_string(), v.clone()));
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(Value::Record(record.collect())).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    /// Nothing in a format version 1 table's metadata but its snapshot tells a file from one of the
+    /// same path and size that was in the table before it: the sequence numbers are all 0. A file
+    /// keeps its snapshot, and so its key, when its manifest is written again.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn a_file_with_the_path_of_an_earlier_one_has_a_key_of_its_own() {
+        let key = |entry: Option<i64>, manifest: i64| {
+            let dir = tempfile::tempdir().unwrap();
+            let metadata = dir.path().join("metadata");
+            std::fs::create_dir(&metadata).unwrap();
+            let (text, long) = (r#""string""#, r#""long""#);
+            let string = |s: &str| Value::String(s.to_string());
+            let entry = match entry {
+                None => Value::Union(0, Box::new(Value::Null)),
+                Some(id) => Value::Union(1, Box::new(Value::Long(id))),
+            };
+            let file = r#"{"type": "record", "name": "f", "fields": [
+                {"name": "file_path", "type": "string"},
+                {"name": "file_format", "type": "string"},
+                {"name": "record_count", "type": "long"},
+                {"name": "file_size_in_bytes", "type": "long"}]}"#;
+            let of_file = Value::Record(vec![
+                ("file_path".to_string(), string("data/000000_0.parquet")),
+                ("file_format".to_string(), string("PARQUET")),
+                ("record_count".to_string(), Value::Long(3)),
+                ("file_size_in_bytes".to_string(), Value::Long(731)),
+            ]);
+            let written = avro(&[
+                ("status", r#""int""#, Value::Int(1)),
+                ("snapshot_id", r#"["null", "long"]"#, entry),
+                ("data_file", file, of_file),
+            ]);
+            std::fs::write(metadata.join("m.avro"), written).unwrap();
+            let listed = avro(&[
+                ("manifest_path", text, string("metadata/m.avro")),
+                ("partition_spec_id", r#""int""#, Value::Int(0)),
+                ("added_snapshot_id", long, Value::Long(manifest)),
+            ]);
+            std::fs::write(metadata.join("list.avro"), listed).unwrap();
+            let table = r#"{"format-version": 1, "current-snapshot-id": 9,
+                "schema": {"type": "struct", "fields": [
+                    {"id": 1, "name": "id", "type": "long", "required": false}]},
+                "snapshots": [{"snapshot-id": 9, "manifest-list": "metadata/list.avro"}]}"#;
+            std::fs::write(metadata.join("v1.metadata.json"), table).unwrap();
+            let plan = plan(dir.path()).unwrap();
+            assert_eq!(plan.files.len(), 1);
+            // The folder is another each time.
+            let mut plan = plan;
+            plan.files[0].path = PathBuf::from("data/000000_0.parquet");
+            plan.file_keys(Default::default()).remove(0).hex()
+        };
+        assert_ne!(key(None, 1), key(None, 2));
+        assert_eq!(key(None, 1), key(Some(1), 2));
     }
 
     /// With both specs known, a partitioned delete reaches only files of its own spec, and of

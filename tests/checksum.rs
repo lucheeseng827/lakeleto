@@ -259,3 +259,194 @@ fn it_says_what_it_cannot_do_and_prints_two_forms() {
         "the database computes it over its own rows",
     );
 }
+
+/// The tables of a format that lists its files, and what `--state` keeps of them.
+#[cfg(all(feature = "iceberg", feature = "delta"))]
+mod state {
+    use super::*;
+
+    fn data(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data")
+            .join(name)
+    }
+
+    fn copied(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copied(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    /// Every file under `dir` that ends in `end`.
+    fn under(dir: &Path, end: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(under(&path, end));
+            } else if path.to_str().unwrap().ends_with(end) {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    fn refused(args: &[&str], says: &str) {
+        let (code, stdout, stderr) = run(args);
+        assert!(
+            code == 1 && stdout.is_empty() && stderr.contains(says),
+            "{args:?}: {code} {stdout} {stderr}"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_sum_is_in_the_state_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("kept/state.json");
+        for name in ["iceberg_equality/keys", "delta_checkpointed"] {
+            let table = dir.path().join(name);
+            copied(&data(name), &table);
+            let want = checksum(&table, &[]);
+            let args = ["--state", arg(&state)];
+            assert_eq!(checksum(&table, &args), want);
+            let (_, text, _) = run(&[arg(&table), args[0], args[1]]);
+            assert!(text.contains("\n  files 3 (0 read, 3 known)\n"), "{text}");
+            // The state is of digests: nothing in it is the table's but its id.
+            let kept = std::fs::read_to_string(&state).unwrap();
+            assert!(
+                !kept.contains("parquet") && !kept.contains("region"),
+                "{kept}"
+            );
+
+            if name == "delta_checkpointed" {
+                for file in under(&table, ".snappy.parquet") {
+                    std::fs::write(file, "").unwrap();
+                }
+                assert_eq!(checksum(&table, &args), want);
+                assert_eq!(run(&[arg(&table)]).0, 1);
+            }
+            std::fs::remove_file(&state).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_state_that_is_not_this_tables_is_refused_and_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let (keys, zones) = (
+            data("iceberg_equality/keys"),
+            data("iceberg_equality/zones"),
+        );
+        checksum(&keys, &["--state", arg(&state)]);
+        let kept = std::fs::read_to_string(&state).unwrap();
+        let table = kept.split('"').nth(5).unwrap();
+        refused(&[arg(&zones), "--state", arg(&state)], table);
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), kept);
+
+        for (text, says) in [
+            (
+                kept.replace("\"version\": 1", "\"version\": 2"),
+                "of version 2",
+            ),
+            (kept.replace("\"sum\": \"", "\"sum\": \"-"), "is no sum"),
+            (kept.replace("\"rows\"", "\"row\""), "missing field `rows`"),
+            ("{}".to_string(), "it has no `version`"),
+            (String::new(), "is not a state"),
+        ] {
+            std::fs::write(&state, &text).unwrap();
+            refused(&[arg(&keys), "--state", arg(&state)], says);
+            assert_eq!(std::fs::read_to_string(&state).unwrap(), text);
+        }
+        refused(&[arg(&keys), "--state", arg(dir.path())], "is not a state");
+    }
+
+    #[test]
+    fn a_state_is_of_a_table_whose_metadata_lists_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (csv, state) = (dir.path().join("t.csv"), dir.path().join("state.json"));
+        std::fs::write(&csv, ROWS).unwrap();
+        let state = arg(&state);
+        let hint = "an Iceberg, Delta or DuckLake table";
+        refused(&[arg(&csv), "--state", state], hint);
+        if cfg!(feature = "sqlite") {
+            refused(&["sqlite:///x.db?table=t", "--state", state], hint);
+        }
+        let keys = data("iceberg_equality/keys");
+        refused(&[arg(&keys), "--flatten", "--state", state], hint);
+        refused(
+            &[arg(&keys), "--columns", "id,sku", "--state", state],
+            "no column \"id\": its columns are",
+        );
+        assert!(!Path::new(state).exists());
+    }
+
+    /// The numbers are right without the next run's state, so they are printed; the exit says that
+    /// it was not kept, and which file it was.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_state_that_cannot_be_written_is_said() {
+        // Where nobody can make a file, root included, and where reading one finds none.
+        let state = format!("/proc/lakeleto-state-{}.json", std::process::id());
+        let keys = data("iceberg_equality/keys");
+        let (code, stdout, stderr) = run(&[arg(&keys), "--state", &state]);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stdout.contains("  files 3 (3 read"), "{stdout}");
+        assert!(stderr.contains(&format!("the state {state}: ")), "{stderr}");
+    }
+
+    /// A pipe has no end to read to while its writer has it open.
+    #[test]
+    #[cfg(unix)]
+    fn a_state_that_is_a_pipe_is_not_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("state.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let keys = data("iceberg_equality/keys");
+        let (code, stdout, stderr) = run(&[arg(&keys), "--state", arg(&pipe)]);
+        assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+        assert!(stderr.contains("it is not a file"), "{stderr}");
+    }
+
+    /// A file of one row has that row's digest for its sum, so who may read a state is for whoever
+    /// keeps it to say.
+    #[test]
+    #[cfg(unix)]
+    fn a_state_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let keys = data("iceberg_equality/keys");
+        checksum(&keys, &["--state", arg(&state)]);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+        checksum(&keys, &["--state", arg(&state)]);
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A state with row counts that no files have ends in no number at all.
+    #[test]
+    fn sums_that_do_not_add_up_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let keys = data("iceberg_equality/keys");
+        checksum(&keys, &["--state", arg(&state)]);
+        let kept = std::fs::read_to_string(&state).unwrap();
+        let lines = kept
+            .lines()
+            .map(|line| match line.split_once("\"rows\": ") {
+                Some((before, _)) => format!("{before}\"rows\": {},", u64::MAX),
+                None => line.to_string(),
+            });
+        std::fs::write(&state, lines.collect::<Vec<_>>().join("\n")).unwrap();
+        refused(&[arg(&keys), "--state", arg(&state)], "they are too large");
+    }
+}

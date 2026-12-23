@@ -179,6 +179,8 @@ pub struct AddFile {
     /// A count and a window take them instead of opening the file's footer, which in an object
     /// store is a request per file.
     pub num_records: Option<u64>,
+    /// When the file was written, in milliseconds since the epoch, as its `add` action records it.
+    pub modified_ms: Option<i64>,
     /// The file's statistics as its `add` action records them, as JSON, when the plan was asked
     /// for them ([`Want::stats`]) and the log records them.
     pub stats: Option<String>,
@@ -204,6 +206,8 @@ pub struct TablePlan {
     pub log_files: Vec<String>,
     /// The version the plan stands at: the newest the log holds, or the one asked for.
     pub version: u64,
+    /// The table's id, as its latest `metaData` action gives it.
+    pub table_id: Option<String>,
 }
 
 /// Memoized [`plan`] results, keyed by table dir and a fingerprint of its `_delta_log/`.
@@ -1025,6 +1029,7 @@ struct Live {
     partition_values: HashMap<String, Option<String>>,
     size: Option<u64>,
     num_records: Option<u64>,
+    modified_ms: Option<i64>,
     /// `add.deletionVector` is set: some of the file's rows are deleted without being rewritten.
     deletion_vector: bool,
     /// The file's statistics, as JSON, when the replay keeps them ([`Replay::keep_stats`]).
@@ -1035,6 +1040,8 @@ struct Live {
 #[derive(Debug, Default)]
 struct Replay {
     schema: Option<DeltaSchema>,
+    /// The latest `metaData` action's `id`.
+    table_id: Option<String>,
     /// The latest `protocol` action wins, exactly like `metaData`. Read for the reader-side
     /// requirements it declares — see `check_reader_requirements`.
     protocol: Option<serde_json::Value>,
@@ -1060,6 +1067,7 @@ impl Replay {
     fn apply(&mut self, action: &serde_json::Value) -> Result<()> {
         if let Some(meta) = action.get("metaData") {
             self.schema = Some(parse_metadata(meta)?);
+            self.table_id = meta.get("id").and_then(|v| v.as_str()).map(String::from);
             self.column_mapping = meta
                 .get("configuration")
                 .and_then(|c| c.get("delta.columnMapping.mode"))
@@ -1079,6 +1087,7 @@ impl Replay {
                         partition_values: parse_partition_values(add.get("partitionValues")),
                         size: add.get("size").and_then(|v| v.as_u64()),
                         num_records: num_records(add),
+                        modified_ms: add.get("modificationTime").and_then(|v| v.as_i64()),
                         deletion_vector: add.get("deletionVector").is_some_and(|v| !v.is_null()),
                         stats: self.keep_stats.then(|| file_stats(add)).flatten(),
                     },
@@ -1123,6 +1132,7 @@ impl Replay {
                     partition_values: live.partition_values,
                     size: live.size,
                     num_records: live.num_records,
+                    modified_ms: live.modified_ms,
                     stats: live.stats,
                 })
             })
@@ -1134,6 +1144,7 @@ impl Replay {
             in_commit_ms: None,
             log_files,
             version,
+            table_id: self.table_id,
         })
     }
 }

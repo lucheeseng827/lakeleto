@@ -43,6 +43,8 @@ use crate::format::codec::{Decompressed, Stored};
 use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
+#[cfg(any(feature = "iceberg", feature = "delta"))]
+pub(crate) mod by_file;
 mod deep;
 mod memory;
 pub(crate) mod planned;
@@ -866,6 +868,42 @@ impl Default for DataFusionEngine {
 impl Engine for DataFusionEngine {
     fn name(&self) -> &str {
         "sql"
+    }
+
+    /// An Iceberg, a DuckLake or a Delta table's, planned and read as [`Self::register`] has it
+    /// planned and read. A flattened one is a view, which has no files.
+    #[cfg(any(feature = "iceberg", feature = "delta"))]
+    fn file_sums(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        only: &[String],
+        known: &super::KnownSums,
+    ) -> Result<super::FileSums> {
+        match source.format {
+            #[cfg(feature = "iceberg")]
+            Format::Iceberg if source.flatten.is_none() => by_file::sums(
+                ctx,
+                &self.local_reader().plan_iceberg(ctx, source)?,
+                only,
+                known,
+            ),
+            #[cfg(feature = "delta")]
+            Format::Delta if source.flatten.is_none() => by_file::sums(
+                ctx,
+                &self.local_reader().plan_delta(ctx, source)?,
+                only,
+                known,
+            ),
+            _ => Err(EngineError::UnsupportedOperation {
+                engine: self.name().to_string(),
+                op: format!("take the checksum of {} by its files", source.display()),
+                hint: "an Iceberg, Delta or DuckLake table, not flattened, has metadata that says \
+                       what each of its files adds; of anything else every row is read, without \
+                       `--state`"
+                    .to_string(),
+            }),
+        }
     }
 
     /// A table format's metadata is the local reader's to describe: the same one this engine

@@ -893,6 +893,18 @@ impl Engine for Traced {
         self.run(ctx, "metadata", |ctx| self.inner.metadata(ctx, source, at))
     }
 
+    fn file_sums(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        only: &[String],
+        known: &crate::engine::KnownSums,
+    ) -> Result<crate::engine::FileSums> {
+        self.run(ctx, "file_sums", |ctx| {
+            self.inner.file_sums(ctx, source, only, known)
+        })
+    }
+
     fn stats(
         &self,
         ctx: &RequestContext,

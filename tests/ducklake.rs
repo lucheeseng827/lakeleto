@@ -424,6 +424,34 @@ fn sql_reads_a_ducklake_table() {
     assert_eq!(rows(&out.batches), [[Some(want.to_string())]]);
 }
 
+/// A DuckLake table's checksum by its files, those with rows in the catalog itself among them, is
+/// that of a reading of every row.
+#[cfg(feature = "sql")]
+#[test]
+fn a_ducklake_tables_checksum_is_kept_by_file() {
+    use lakeleto::checksum::{checksum, checksum_since};
+    let lake = Lake::sqlite();
+    let sql = lakeleto::engine::sql::DataFusionEngine::new().with_catalogs(lake.catalogs());
+    let sql = Arc::new(sql);
+    let engines = lakeleto::EngineRegistry::new(sql.clone()).with_sql(sql);
+    let mut digested = 0;
+    for name in lake.expected.as_object().unwrap().keys() {
+        let source = table(&format!("catalog://lake/main/{name}"));
+        // Nested columns have no digest.
+        let Ok(want) = checksum(&ctx(), &engines, &source, &[]) else {
+            continue;
+        };
+        digested += 1;
+        let (mut first, state) = checksum_since(&ctx(), &engines, &source, &[], None).unwrap();
+        let files = first.files.take().unwrap();
+        assert_eq!((first, files.read), (want.clone(), files.total), "{name}");
+        let (mut then, _) = checksum_since(&ctx(), &engines, &source, &[], Some(&state)).unwrap();
+        assert_eq!(then.files.take().unwrap().read, 0, "{name}");
+        assert_eq!(then, want, "{name}");
+    }
+    assert!(digested > 2, "{digested}");
+}
+
 /// A lake recorded with a relative data path names no place on its own: DuckDB resolves it
 /// against the directory it runs in. It is read only with `data-path` set.
 #[test]

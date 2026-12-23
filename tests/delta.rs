@@ -636,3 +636,61 @@ fn timestamp_and_decimal_partition_columns_compare_as_their_types() {
         ],
     );
 }
+
+/// `lakeleto checksum --state` reads the files a commit added, or gave another partition, and no
+/// other; and its numbers are those of a reading of every row.
+#[test]
+fn a_checksum_reads_the_files_that_are_not_as_they_were() {
+    use lakeleto::checksum::{checksum, checksum_since, State};
+    let dir = tempfile::tempdir().unwrap();
+    let table = build_table(dir.path());
+    let sql = Arc::new(DataFusionEngine::default());
+    let engines = lakeleto::EngineRegistry::new(sql.clone()).with_sql(sql);
+    let ctx = RequestContext::detached();
+    let mut state: Option<State> = None;
+    let mut summed = || {
+        let source = Source::detect(&table).unwrap();
+        let (mut report, now) =
+            checksum_since(&ctx, &engines, &source, &[], state.as_ref()).unwrap();
+        let files = report.files.take().unwrap();
+        assert_eq!(report, checksum(&ctx, &engines, &source, &[]).unwrap());
+        state = Some(now);
+        (files.total, files.read)
+    };
+    assert_eq!(summed(), (4, 4));
+    assert_eq!(summed(), (4, 0));
+
+    let b = "region=us/day=2026-01-02/b.parquet";
+    let gone = json!({"region": "eu", "day": "2026-01-01"});
+    commit(&table, 2, &[add("gone.parquet", gone)]);
+    assert_eq!(summed(), (5, 1));
+    commit(
+        &table,
+        3,
+        &[
+            json!({"remove": {"path": "gone.parquet", "deletionTimestamp": 0, "dataChange": true}}),
+            add(b, json!({"region": "us", "day": "2026-01-05"})),
+        ],
+    );
+    assert_eq!(summed(), (4, 1));
+    // Written over, which only the time says.
+    parquet(
+        &table.join(b),
+        vec![Field::new("id", DataType::Int64, true)],
+        vec![ids(&[30])],
+    );
+    let mut again = add(b, json!({"region": "us", "day": "2026-01-05"}));
+    again["add"]["modificationTime"] = json!(1);
+    commit(&table, 4, &[again]);
+    assert_eq!(summed(), (4, 1));
+
+    let fields = [
+        ("id", "long"),
+        ("region", "string"),
+        ("name", "string"),
+        ("day", "date"),
+    ];
+    commit(&table, 5, &[metadata(&fields, &["region", "day"])]);
+    assert_eq!(summed(), (4, 4));
+    assert_eq!(summed(), (4, 0));
+}
