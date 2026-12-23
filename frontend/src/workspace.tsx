@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as Rea
 import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp , WsNote } from "./api";
 import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath } from "./api";
+import type { NoteIndex } from "./noterefs";
 import { answerNote, ResultPane } from "./chart";
 import { asChart, type ChartSpec, type LayerAnswer, type ResultMode } from "./chartmath";
 
@@ -34,7 +35,9 @@ export interface OpenTab {
   id: string;
   /** `mart`: a mart's versions (`path` is its directory), never persisted. `drift`: the schema
    *  variants across a directory of Parquet files (`path` is the directory), never persisted. */
-  /** `note`: a note of the workspace (`path` is its id). The tab is never persisted; the note is. */
+  /** `note`: a note of the workspace. `path` is the note's id, and the tab's own id is made from it
+   *  (`noteTabId`), so two windows that open one note have one tab for it. Persisted by the id
+   *  alone: its title is the note's. */
   kind: "data" | "result" | "compare" | "launcher" | "mart" | "drift" | "note";
   title: string;
   path: string;
@@ -141,11 +144,20 @@ export function newLauncherTab(): OpenTab {
 interface TabView { v: 1; path: string; sub: SubView; sort: Sort | null; filters: Filters; sql: string; title: string; flatten?: boolean; jsonPath?: string;
   resultMode?: ResultMode; chart?: ChartSpec; }
 
+/** Whether a tab is saved with the others: a dataset or a note. The rest are this window's. */
+export const isKept = (t: OpenTab) => t.kind === "data" || t.kind === "note";
+
+export const noteTabId = (noteId: string) => "tab-" + noteId;
+/** A tab on a note. Its title is filled in from the note, and follows it. */
+export function newNoteTab(noteId: string, title = "Note"): OpenTab {
+  return { id: noteTabId(noteId), kind: "note", title, path: noteId, sub: "Grid", sort: null, filters: {}, sql: "", connId: null };
+}
+
 export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
-  const persistable = tabs.filter((t) => t.kind === "data");
+  const persistable = tabs.filter(isKept);
   return {
     ...ws,
-    tabs: persistable.map((t) => ({
+    tabs: persistable.map((t) => t.kind === "note" ? { id: t.id, kind: "note", ref_id: t.path, view: { v: 1 } } : ({
       id: t.id, kind: "connection", ref_id: t.connId || "",
       // A diff or a lineage is not kept, so a tab saved on one reopens on its grid — also on a
       // server, or in an older app, that has no such view.
@@ -158,6 +170,7 @@ export function buildDoc(ws: Workspace, tabs: OpenTab[]): Workspace {
 export function docToTabs(ws: Workspace): OpenTab[] {
   const out: OpenTab[] = [];
   for (const t of ws.tabs || []) {
+    if (t.kind === "note") { if (t.ref_id) out.push(newNoteTab(t.ref_id)); continue; }
     const v = t.view as Partial<TabView> | null;
     if (!v || typeof v.path !== "string") continue;
     out.push({
@@ -276,21 +289,25 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
 }
 
 // ---- a hoverable sidebar row with optional pin / edit / delete actions ----
-function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, editing, title, indent, extra }: {
+function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, editing, title, indent, extra, notes, onOpenNote }: {
   icon: string; label: string; sub?: string; onClick: () => void; onDelete?: () => void;
   onPin?: () => void; pinned?: boolean; onEdit?: () => void; title?: string; indent?: boolean;
   /** The description being typed in place, under the label. */
   editing?: { value: string; onDone: (typed: string | null) => void };
   /** One more action, shown on hover beside the others. */
   extra?: { glyph: string; lbl: string; on: () => void };
+  /** The notes about it: how many, beside its name. One opens at a click; more are listed. */
+  notes?: WsNote[]; onOpenNote?: (n: WsNote) => void;
 }) {
   const [hover, setHover] = useState(false);
+  const [listed, setListed] = useState(false);
+  const about = onOpenNote ? notes ?? [] : [];
   const act = (fn?: () => void) => (e: SyntheticEvent) => { e.stopPropagation(); fn && fn(); };
   const IconBtn = ({ on, glyph, lbl, active }: { on?: () => void; glyph: string; lbl: string; active?: boolean }) =>
     on ? <span role="button" tabIndex={0} aria-label={lbl} title={lbl} onClick={act(on)}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(on)(e); } }}
       style={{ color: active ? "var(--accent)" : "var(--muted)", padding: "0 3px" }}>{glyph}</span> : null;
-  return (
+  return (<>
     <div role="button" tabIndex={0} onClick={onClick} title={title}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }}
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
@@ -302,12 +319,20 @@ function SideRow({ icon, label, sub, onClick, onDelete, onPin, pinned, onEdit, e
           ? <InlineEdit value={editing.value} label="description" width="100%" onDone={editing.onDone} />
           : sub && <span style={{ color: "var(--muted)", fontSize: "var(--text-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub}</span>}
       </span>
+      {about.length > 0 && <IconBtn glyph={`✎${about.length}`} active={listed}
+        lbl={about.length === 1 ? `open the note about ${label}: ${about[0].title}` : `${about.length} notes about ${label}`}
+        on={() => (about.length === 1 ? onOpenNote!(about[0]) : setListed((v) => !v))} />}
       {(pinned || hover) && <IconBtn on={onPin} glyph={pinned ? "★" : "☆"} lbl={pinned ? "unpin" : "pin"} active={pinned} />}
       {hover && <IconBtn on={onEdit} glyph="✎" lbl="edit description" />}
       {hover && extra && <IconBtn on={extra.on} glyph={extra.glyph} lbl={extra.lbl} />}
       {hover && <IconBtn on={onDelete} glyph="×" lbl="remove" />}
     </div>
-  );
+    {listed && about.length > 1 && about.map((n) => (
+      <div key={n.id} role="button" tabIndex={0} onClick={() => onOpenNote!(n)}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenNote!(n); } }}
+        style={{ padding: "2px 6px 2px 32px", cursor: "pointer", fontSize: "var(--text-12)", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>✎ {n.title}</div>
+    ))}
+  </>);
 }
 
 /** A sidebar section: a collapsible header (click to toggle) with an optional drag handle so the
@@ -476,7 +501,7 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, onOpenInDagpane, onOpenNote, onNewNote }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, onOpenInDagpane, onOpenNote, onNewNote, noteIndex }: {
   ws: Workspace | null;
   listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
@@ -494,6 +519,8 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   /** Open a note, and start a new one. Absent when the server keeps no notes (before protocol
    *  1.17): the section is then not shown, since a note written there would not be saved. */
   onOpenNote?: (n: WsNote) => void; onNewNote?: () => void;
+  /** Which notes are about each source and saved query. */
+  noteIndex: NoteIndex;
 }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({}); // saved-query FOLDER collapse (keyed by folder name)
   const [noteCollapsed, setNoteCollapsed] = useState<Record<string, boolean>>({}); // the same for notes
@@ -585,7 +612,7 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
     else ungrouped.push(q);
   }
   const queryRow = (q: WsSavedQuery, indent?: boolean) => (
-    <SideRow key={q.id} icon="λ" label={q.name} sub={q.description || undefined} indent={indent}
+    <SideRow key={q.id} icon="λ" label={q.name} sub={q.description || undefined} indent={indent} notes={noteIndex.queries.get(q.id)} onOpenNote={onOpenNote}
       onClick={() => onOpenQuery(q)} onDelete={() => delQuery(q.id)} onPin={() => pinQuery(q.id)} pinned={q.pinned}
       onEdit={() => setEditingDesc(q.id)} title={q.sql}
       editing={editingDesc === q.id ? { value: q.description || "", onDone: (d) => editDesc("query", q.id, d) } : undefined}
@@ -637,7 +664,7 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
           )}
           {connections.length === 0 && !addingConn && <div style={hint}>Add a source with ＋, or save one with ⭑ in a tab.</div>}
           {[...connections].sort(byPinned).map((c) => (
-            <SideRow key={c.id} icon={c.format === "database" ? "🗄" : "▤"} label={c.label}
+            <SideRow key={c.id} icon={c.format === "database" ? "🗄" : "▤"} label={c.label} notes={noteIndex.sources.get(c.id)} onOpenNote={onOpenNote}
               sub={c.description || (c.format === "database" ? "database" : undefined)}
               onClick={() => onOpenConnection(c)} onDelete={() => delConn(c.id)} onPin={() => pinConn(c.id)} pinned={c.pinned}
               onEdit={() => { setAddingConn(false); setEditingConn(c); }} title={displayPath(c.path)} />

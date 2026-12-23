@@ -5,8 +5,9 @@
 // Nothing here sets `innerHTML`. Every piece of a note reaches the page as a React text node or
 // as one of the few elements below, and a link's address is one `linkTarget` made: so a note
 // that holds markup or a script shows it as the text it is.
-import { useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import type { Workspace, WsNote } from "./api";
+import { anchorsOf, tableLink, withAnchor, withoutAnchor, type Anchor, type DatasetNotes } from "./noterefs";
 import { parseMarkdown, type Block, type Inline, type LinkTarget } from "./markdown";
 import { folderAndName } from "./naming";
 
@@ -74,12 +75,63 @@ export function Markdown({ source, links }: { source: string; links: NoteLinks }
 /** A name as a link's label: the brackets a label is closed by are escaped. */
 const asLabel = (s: string) => s.replace(/([\\[\]])/g, "\\$1");
 
+/** A note's title as a small link, with the start of its text to read on hover. */
+function NoteChip({ note, onOpen }: { note: WsNote; onOpen: (n: WsNote) => void }) {
+  const go = (e: SyntheticEvent) => { e.stopPropagation(); onOpen(note); };
+  return (
+    <span role="link" tabIndex={0} title={note.body_md.slice(0, 300) || "an empty note"} onClick={go}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(e); } }}
+      style={{ ...linkStyle, textDecoration: "none", fontFamily: "var(--font-sans)", fontSize: "var(--text-12)", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>✎ {note.title}</span>
+  );
+}
+
+export interface DatasetNotesProps {
+  about: DatasetNotes;
+  onOpen: (n: WsNote) => void;
+  /** Start a note about the dataset, or one column of it. Null when it cannot be named in a note
+   *  yet: it was opened by an address, and is not a saved source. */
+  onAdd: ((column?: string) => void) | null;
+}
+
+function AddNote({ what, onAdd }: { what: string; onAdd: (() => void) | null }) {
+  const off = !onAdd;
+  return (
+    <button type="button" disabled={off} aria-label={`write a note about ${what}`}
+      title={off ? "Save this source first (★ Save source): a note is read by everyone in the workspace, so it does not hold a database or bucket address" : `Write a note about ${what}`}
+      onClick={(e) => { e.stopPropagation(); onAdd?.(); }}
+      style={{ font: "inherit", fontSize: "var(--text-12)", border: 0, background: "transparent", color: "var(--muted)", cursor: off ? "not-allowed" : "pointer", opacity: off ? 0.5 : 1, padding: "0 4px" }}>＋</button>
+  );
+}
+
+/** The notes about one column, beside its name in Schema and Profile. */
+export function ColumnNotes({ about, onOpen, onAdd, column }: DatasetNotesProps & { column: string }) {
+  return (
+    <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+      {(about.columns.get(column) ?? []).map((n) => <NoteChip key={n.id} note={n} onOpen={onOpen} />)}
+      <AddNote what={column} onAdd={onAdd && (() => onAdd(column))} />
+    </span>
+  );
+}
+
+/** The notes about the dataset as a whole, above its columns. */
+export function DatasetNotesLine({ about, onOpen, onAdd }: DatasetNotesProps) {
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8, color: "var(--muted)", fontSize: "var(--text-12)" }}>
+      <span>notes:</span>
+      {about.whole.map((n) => <NoteChip key={n.id} note={n} onOpen={onOpen} />)}
+      <AddNote what="this dataset" onAdd={onAdd && (() => onAdd())} />
+    </div>
+  );
+}
+
 type Mode = "split" | "edit" | "read";
 
 /** The tab a note is written and read in. */
-export function NoteView({ note, ws, onPatch, links }: {
+export function NoteView({ note, ws, onPatch, links, linkedFrom, onOpen }: {
   note: WsNote | null; ws: Workspace;
   onPatch: (p: Partial<WsNote>) => void; links: NoteLinks;
+  /** The other notes that link to this one. */
+  linkedFrom: WsNote[]; onOpen: (n: WsNote) => void;
 }) {
   const [mode, setMode] = useState<Mode>("split");
   const area = useRef<HTMLTextAreaElement>(null);
@@ -103,6 +155,23 @@ export function NoteView({ note, ws, onPatch, links }: {
     setTimeout(() => { if (el) { el.focus(); el.selectionStart = el.selectionEnd = at + text.length; } }, 0);
   };
   const others = (ws.notes || []).filter((n) => n.id !== note.id);
+  const about = anchorsOf(note);
+  const free = ws.connections.filter((c) => !about.some((a) => "conn" in a && a.conn === c.id && a.column === undefined));
+  const patch = (p: Partial<WsNote>) => { if (Object.keys(p).length > 0) onPatch({ ...p, updated_at_ms: Date.now() }); };
+  const chip = (a: Anchor) => {
+    const to: LinkTarget | null = "conn" in a ? { kind: "conn", id: a.conn, ...(a.column === undefined ? {} : { column: a.column }) } : tableLink(a.path);
+    const source = "conn" in a ? ws.connections.find((c) => c.id === a.conn)?.label : a.path;
+    const name = (source ?? "a source that was removed") + (a.column === undefined ? "" : " · " + a.column);
+    const go = to && to.kind !== "web" && source !== undefined ? () => links.follow(to) : null;
+    return (
+      <span key={JSON.stringify(a)} style={{ display: "inline-flex", alignItems: "center", gap: 2, background: "var(--panel)", borderRadius: 6, padding: "1px 4px 1px 8px" }}>
+        {go ? <span role="link" tabIndex={0} style={{ ...linkStyle, textDecoration: "none" }} onClick={go}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } }}>{name}</span> : <span style={source === undefined ? goneStyle : undefined}>{name}</span>}
+        <button type="button" aria-label={`detach from ${name}`} title="Detach" onClick={() => patch(withoutAnchor(note, a))}
+          style={{ font: "inherit", border: 0, background: "transparent", color: "var(--muted)", cursor: "pointer", padding: "0 4px" }}>×</button>
+      </span>
+    );
+  };
   const pane: CSSProperties = { flex: 1, minWidth: 0, minHeight: 0, overflow: "auto", padding: "var(--space-5) var(--space-6)" };
   const tab = (m: Mode, label: string) => (
     <span role="button" tabIndex={0} aria-pressed={mode === m} onClick={() => setMode(m)}
@@ -126,6 +195,20 @@ export function NoteView({ note, ws, onPatch, links }: {
         </select>
         <span style={{ display: "flex", gap: 2 }}>{tab("edit", "Write")}{tab("split", "Both")}{tab("read", "Read")}</span>
       </div>
+      {(about.length > 0 || free.length > 0 || linkedFrom.length > 0) && (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, padding: "6px var(--space-6)", borderBottom: "var(--border-hairline)", fontSize: "var(--text-12)", color: "var(--muted)" }}>
+          {(about.length > 0 || free.length > 0) && <span>about:</span>}
+          {about.map(chip)}
+          {free.length > 0 && (
+            <select aria-label="attach to a source" value="" title="Show this note with a source. For one column, use ＋ beside it in Schema or Profile"
+              onChange={(e) => patch(withAnchor(note, { conn: e.target.value }))} style={{ font: "inherit", maxWidth: 160 }}>
+              <option value="" disabled>Attach to…</option>
+              {free.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+            </select>
+          )}
+          {linkedFrom.length > 0 && <><span style={{ marginLeft: 8 }}>linked from:</span>{linkedFrom.map((n) => <NoteChip key={n.id} note={n} onOpen={onOpen} />)}</>}
+        </div>
+      )}
       <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
         {mode !== "read" && (
           <textarea ref={area} aria-label="note text" value={note.body_md} spellCheck

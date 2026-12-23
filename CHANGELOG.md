@@ -29,10 +29,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     and gets the other's as "(other version)" beside it, one for each note.
   - **Before going back to an older Lakeleto** on the same workspace folder, export the
     workspaces that have notes: an older server's next save writes the file without them.
-  - Not in this first part: a note attached to a column and shown beside it in Schema and
-    Profile, the list of notes that link to a query or source, and note tabs that reopen with
-    the workspace. A note is reopened from the sidebar.
-  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 13 KB; no dependency was added.
+  - **A note about a column shows beside that column**, in Schema and Profile, however the
+    table was opened. "＋" beside a column, or above them for the whole dataset, starts a note
+    attached to it. A link to a column in any note's text (`lakeleto:conn/<id>#<column>`) counts
+    the same.
+  - **What a note is about says so.** A source and a saved query in the sidebar show how many
+    notes are about them and open them, and a note lists the notes that link to it. Notes are in
+    the command palette too.
+  - **Notes' tabs reopen with the workspace**, titled as the note is now.
+  - A note is attached to a saved source, or to a plain path. A table opened by a database or
+    bucket address is saved as a source first: a note is read by everyone in the workspace, and
+    such an address can hold a password.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 24 KB; no dependency was added.
 
 - **A teammate's change shows up without saving first.** The web app looks at the workspace
   when its window comes back into view, and once a minute while it is in view (never more

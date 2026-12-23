@@ -13,7 +13,7 @@ import { MartView } from "./mart";
 import { DriftView } from "./drift";
 import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
 import { capsForMart, dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV, protocolAtLeast } from "./dagpane";
-import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
+import { buildDoc, docToTabs, HistoryPanel, isKept, newDataTab, newLauncherTab, newNoteTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 import { ConnectDialog } from "./connect";
 import { parseDeepLink, withoutDeepLink } from "./deeplink";
@@ -21,7 +21,8 @@ import { folderOf } from "./pathsuggest";
 import { browserTabsKey, packTabs, tabsToOpen, type TabsMode } from "./browsertabs";
 import { mergeTabs, mergeWorkspace, sameItem } from "./wsmerge";
 import { makeSaver, Refused, type Saver } from "./saver";
-import { NoteView, nextNoteTitle, type NoteLinks } from "./notes";
+import { NoteView, nextNoteTitle, type DatasetNotesProps, type NoteLinks } from "./notes";
+import { anchorFor, noteIndex, type Anchor } from "./noterefs";
 
 /** A plausible table name for the "copy as INSERT" action.
  *
@@ -289,7 +290,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
       const tab = kept && sameItem(mineSaved.get(t.id), t) ? kept : fromSaved.get(t.id);
       if (tab) next.push(tab);
     }
-    for (const t of now.tabs) if (t.kind !== "data") next.push(t);
+    for (const t of now.tabs) if (!isKept(t)) next.push(t);
     setTabs(next);
     if (!next.some((t) => t.id === now.activeId)) setActiveId(next[0]?.id ?? null);
   };
@@ -397,19 +398,38 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   const openNote = (n: WsNote) => {
     const open = tabs.find((t) => t.kind === "note" && t.path === n.id);
     if (open) { setActiveId(open.id); return; }
-    addTab({ id: newTabId(), kind: "note", title: n.title, path: n.id, sub: "Grid", sort: null, filters: {}, sql: "", connId: null });
+    addTab(newNoteTab(n.id, n.title));
   };
-  const newNote = () => {
+  /** Start a note: an empty one, or one about a dataset or a column, titled for it. */
+  const newNote = (about?: { anchor: Anchor; title: string }) => {
     if (!ws) return;
     const now = Date.now();
-    const n: WsNote = { id: "note-" + newTabId(), title: nextNoteTitle(ws.notes || []), body_md: "", created_at_ms: now, updated_at_ms: now };
+    const n: WsNote = { id: "note-" + newTabId(), title: about?.title ?? nextNoteTitle(ws.notes || []), body_md: "", created_at_ms: now, updated_at_ms: now, ...(about ? { anchors: [about.anchor] } : {}) };
     mutate((w) => ({ ...w, notes: [...(w.notes || []), n] }));
     openNote(n);
   };
   const patchNote = (id: string, p: Partial<WsNote>) => {
     mutate((w) => ({ ...w, notes: (w.notes || []).map((n) => (n.id === id ? { ...n, ...p } : n)) }));
-    if (typeof p.title === "string") { const title = p.title; setTabs((ts) => ts.map((t) => (t.kind === "note" && t.path === id ? { ...t, title } : t))); }
   };
+  // What each note is about. Memoized: read again when a note, a source or a variable changes.
+  const index = useMemo(() => noteIndex({ connections: ws?.connections ?? [], notes: notesOffered ? ws?.notes : [] }, (s) => resolveVars(s, ws?.variables)),
+    [ws?.connections, ws?.notes, ws?.variables, notesOffered]);
+  /** The notes about a tab's dataset, for its Schema and Profile. */
+  const notesAbout = (t: OpenTab): DatasetNotesProps | undefined => {
+    if (!notesOffered || !ws) return undefined;
+    const add = (column?: string) => {
+      const anchor = anchorFor(ws.connections, t.connId, t.path, column);
+      const source = ("conn" in (anchor ?? {}) && ws.connections.find((c) => c.id === (anchor as { conn: string }).conn)?.label) || basename(t.path);
+      if (anchor) newNote({ anchor, title: column === undefined ? source : `${column} (${source})` });
+    };
+    return { about: index.dataset(t.connId, t.path), onOpen: openNote, onAdd: anchorFor(ws.connections, t.connId, t.path) ? add : null };
+  };
+  // A note's tab is titled as the note is, whoever renamed it and whenever.
+  useEffect(() => {
+    const titles = new Map((ws?.notes ?? []).map((n) => [n.id, n.title] as const));
+    const stale = (t: OpenTab) => t.kind === "note" && titles.has(t.path) && titles.get(t.path) !== t.title;
+    if (tabs.some(stale)) setTabs((ts) => ts.map((t) => (stale(t) ? { ...t, title: titles.get(t.path)! } : t)));
+  }, [ws?.notes, tabs]);
   /** What a note's links into the workspace lead to. A link to something that is gone is drawn
    *  as a broken one and leads nowhere. */
   const noteLinks: NoteLinks = {
@@ -445,13 +465,17 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     if (activeId === id) { const na = next[idx] || next[idx - 1] || next[0] || null; setActiveId(na ? na.id : null); }
     return next;
   }); };
-  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false, layerAnswers: undefined }); return c.slice(0, -1); });
+  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1];
+    // A note has one tab, which may be open again since.
+    if (t.kind === "note") { if (tabs.some((x) => x.id === t.id)) setActiveId(t.id); else addTab(newNoteTab(t.path, t.title)); return c.slice(0, -1); }
+    addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false, layerAnswers: undefined }); return c.slice(0, -1); });
   const renameTab = (id: string) => setRenamingTab(id);
   const finishTabRename = (id: string, typed: string | null) => {
     setRenamingTab(null);
     const t = tabs.find((x) => x.id === id); if (!t) return;
     const title = editedName(typed, t.title);
-    if (title !== t.title) patchTab(id, { title });
+    if (title === t.title) return;
+    if (t.kind === "note") patchNote(t.path, { title, updated_at_ms: Date.now() }); else patchTab(id, { title });
   };
   const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null, layerAnswers: undefined }); };
   const switchTab = (dir: number) => { if (!tabs.length) return; const i = Math.max(0, tabs.findIndex((t) => t.id === activeId)); setActiveId(tabs[(i + dir + tabs.length) % tabs.length].id); };
@@ -549,7 +573,8 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
       loads.current++;
       setMode(mode);
       setWs(w); setWsId(id); setCompareSel(null);
-      let t = docToTabs({ ...w, tabs: stored });
+      // A tab on a note that is gone, or that this server keeps no notes for, is not reopened.
+      let t = docToTabs({ ...w, tabs: stored }).filter((x) => x.kind !== "note" || (notesOffered && (w.notes ?? []).some((n) => n.id === x.path)));
       const heldDoc = { value: mode === "doc" ? { ...w, tabs: asAppTabs(w.tabs) } : w, version: w.updated_at_ms };
       const heldTabs = mode === "doc" ? null : { value: asAppTabs(set ? set.tabs ?? [] : stored), version: at };
       // With no `saved` named, the first content on screen after this load counts as saved: what
@@ -1006,6 +1031,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     ...(closedTabs.length ? [{ icon: "↺", label: "Reopen closed tab", hint: "Alt+R", run: reopenClosed }] : []),
     { icon: "⤓", label: "Export workspace", run: exportWorkspace },
     ...(ws?.connections || []).map((c) => ({ icon: "▤", label: c.label, hint: displayPath(c.path), run: () => openConnection(c) })),
+    ...(notesOffered ? ws?.notes || [] : []).map((n) => ({ icon: "✎", label: (n.folder ? n.folder + "/" : "") + n.title, hint: "note", run: () => openNote(n) })),
     ...(ws?.saved_queries || []).map((q) => ({ icon: "λ", label: (q.folder ? q.folder + "/" : "") + q.name, hint: q.sql.replace(/\s+/g, " "), run: () => openQuery(q) })),
     ...(listing && driftOffered ? [{ icon: "≋", label: "Schema drift of this folder", hint: displayPath(listing.dir), run: () => openDrift(listing.dir) }] : []),
     ...(listing?.entries || []).map((e) => (e.kind === "dir" && e.format === "mart" && martsOffered
@@ -1052,7 +1078,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
             onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} onOpenDrift={driftOffered ? openDrift : undefined}
             onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined}
-            onOpenNote={notesOffered ? openNote : undefined} onNewNote={notesOffered ? newNote : undefined} />
+            onOpenNote={notesOffered ? openNote : undefined} onNewNote={notesOffered ? () => newNote() : undefined} noteIndex={index} />
         )}
 
         {active ? (
@@ -1063,7 +1089,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
               onBrowse={() => setPaletteOpen(true)} list={backend ? (d) => backend.list(d) : undefined} />
           ) : active.kind === "note" ? (
             ws ? <NoteView key={active.id} note={(ws.notes || []).find((n) => n.id === active.path) ?? null} ws={ws}
-              onPatch={(p) => patchNote(active.path, p)} links={noteLinks} /> : null
+              onPatch={(p) => patchNote(active.path, p)} links={noteLinks} linkedFrom={index.notes.get(active.path) ?? []} onOpen={openNote} /> : null
           ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
               onOpen={(p, title) => openWithoutBrowsing(p, title)} onDiff={(p, title, baseline) => openWithoutBrowsing(p, title, baseline)}
               onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />
@@ -1075,7 +1101,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
                 tableName={newTableNameFor(active.run?.source_path ?? active.path)} tableHint={tableNameHint}
                 onPatch={(p) => patchTab(active.id, p)} />
               : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} canLineage={canLineage} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
-                  onDrift={driftOffered ? openDrift : undefined}
+                  onDrift={driftOffered ? openDrift : undefined} notes={notesAbout(active)}
                   layers={ws ? { queries: ws.saved_queries.map((q) => ({ id: q.id, name: q.name })), answers: active.layerAnswers ?? {}, onRun: (ids) => runLayers(active.id, ids) } : undefined}
                   onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
                   tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />

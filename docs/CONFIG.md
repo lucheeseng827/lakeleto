@@ -1686,6 +1686,14 @@ say, and drops them, the save fails after the fact and the message says the rest
 folder does not know `notes`, and its next save of a workspace writes the file without them.
 Export the workspaces that have notes first: a newer Lakeleto imports them back.
 
+**What a note is attached to.** `anchors`, a list on the note, attaches it to a dataset or a
+column: `{ "conn": "<connection id>", "column": "city" }`, or `{ "path": "sales/2026.parquet" }`
+for a table that is not a saved source; `column` is left out for the whole. The web app shows the
+note beside the column in Schema and Profile. The server keeps `anchors` as it keeps any field of
+a note it does not name, so this needs no protocol step, and the web app leaves an entry of a
+kind it does not know as it is. It writes no address with a scheme there, since everyone the
+workspace is shared with reads the note.
+
 **A note is untrusted text.** A bundle is a file someone sends, and a note on a shared server
 is opened by everyone the workspace is shared with. The web app reads a note into a small tree
 and draws that; it never sets HTML. So markup, a `<script>`, an entity or an event handler is
