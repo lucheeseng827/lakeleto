@@ -162,7 +162,8 @@ impl fmt::Display for Family {
             Family::Float => f.write_str("float"),
             Family::Boolean => f.write_str("boolean"),
             Family::Date => f.write_str("date"),
-            Family::Timestamp { .. } => f.write_str("timestamp"),
+            Family::Timestamp { zoned: true } => f.write_str("timestamp (with a time zone)"),
+            Family::Timestamp { zoned: false } => f.write_str("timestamp (with no time zone)"),
             Family::Text => f.write_str("text"),
         }
     }
@@ -190,12 +191,18 @@ pub fn classify(dialect: Dialect, data_type: &str, scale: Option<u32>) -> Option
     if t.contains('[') {
         return None;
     }
-    let base = t.split('(').next().unwrap_or("").trim();
+    // A name without its parameters, which can be in the middle: `timestamp(3) with time zone`.
+    let (before, rest) = t.split_once('(').unwrap_or((&t, ""));
+    let after = rest.rsplit_once(')').map_or("", |(_, after)| after);
+    let base = format!("{} {}", before.trim_end(), after.trim_start());
+    // What a text is sorted by is no part of its type: `varchar(10) collate 'en-ci'`.
+    let base = base.split(" collate ").next().unwrap_or(&base).trim_end();
     // `NUMERIC(10, 2)` has scale 2, and `NUMERIC(38)`, a precision alone, has scale 0
     // on every store. No parameters at all is no scale declared.
     let paren_scale = || {
         let (_, rest) = t.split_once('(')?;
-        match rest.trim_end_matches(')').split(',').nth(1) {
+        let given = rest.split(')').next().unwrap_or(rest);
+        match given.split(',').nth(1) {
             Some(s) => s.trim().parse().ok().map(|s: i32| s.max(0) as u32),
             None => Some(0),
         }
@@ -382,6 +389,29 @@ mod tests {
                 "{name} {scale:?}"
             );
         }
+        // Parameters can be in the middle of a name, and what is after them counts.
+        for (name, zoned) in [
+            ("timestamp(3) with time zone", true),
+            ("timestamp (3) without time zone", false),
+            ("timestamp(3)", false),
+            ("timestamptz(3)", true),
+        ] {
+            let family = Some(Family::Timestamp { zoned });
+            assert_eq!(classify(Postgres, name, None), family, "{name}");
+        }
+        // What a text is sorted by says nothing of what it is.
+        for name in [
+            "VARCHAR(10) COLLATE 'en-ci'",
+            "varchar collate \"de-x-icu\"",
+        ] {
+            assert_eq!(
+                classify(Snowflake, name, None),
+                Some(Family::Text),
+                "{name}"
+            );
+        }
+        assert_eq!(classify(Postgres, "time(3) with time zone", None), None);
+        assert_eq!(classify(DuckDb, "DECIMAL(9,2) MAP", None), None);
         assert_eq!(
             classify(BigQuery, "NUMERIC", Some(2)),
             Some(Family::Exact { scale: Some(2) })
