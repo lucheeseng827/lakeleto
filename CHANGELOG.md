@@ -24,6 +24,71 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `BIGNUMERIC` is exported. It is compared at 18 places at most, and a value of more than 38 digits
   once scaled is refused.
 
+### Fixed
+- **An Iceberg data file without one of the table's columns is read as Iceberg reads it.** Such a
+  column read as null, and an equality delete that compares it missed its rows, which came back as
+  live ones. Now, in Iceberg's order:
+  - **The file's partition gives the value** of a column the table is partitioned by as it is: a
+    table migrated from Hive leaves it out of its files. Where Lakeleto cannot tell the value, the
+    column is refused by its name, and a query, a checksum or an unfiltered page of the grid that
+    asks for other columns is not.
+  - **The table's name mapping** (`schema.name-mapping.default`) says what the columns of a file
+    with no field ids are, so one renamed since the migration is found. A mapping that is not one is
+    refused where a file needs it.
+  - **The column's initial default** (format version 3) fills the files older than it. One of a list
+    or a map is not read: a file that needs it is refused by the column's name.
+  - A file's column that has a field id is read by that alone, never by its name. One added under
+    the name of one dropped before no longer shows the dropped one's values; and a file whose ids
+    are none of the table's, which was read by name, has nulls in every column, as in Iceberg.
+- **The fields inside an Iceberg struct, list or map are found as its columns are.** One added,
+  dropped, renamed, moved or given a wider type since a file was written could read as null, show
+  another field's values, or refuse the table, and which of them could depend on a filter. Now each
+  is found by its field id, or by the name mapping, and one a file is older than is its initial
+  default or null.
+  - The type shown for such a column is now the table's own, and not the one its first data file
+    has: a `LargeUtf8` or `LargeList` inside it is a `Utf8` or a `List`, and `"UTC"` is `"+00:00"`.
+    `lakeleto check` takes the two for one type in a baseline from an earlier version. Where the
+    fields themselves are others than in the first file (one added, dropped, widened, or required
+    in one of the two), it says that the column changed until that baseline is taken again.
+  - The field ids inside such a column are in its type, so `lakeleto check` finds one that was
+    dropped and added again under its name, given a baseline that has them.
+- **An Iceberg file is read by its Parquet schema alone,** not by the Arrow schema some writers
+  leave beside it. Where that lacked the field ids the file has, its columns were read by name; and
+  a file of deleted positions whose paths a writer had as Arrow's large text was refused.
+- **The old 96-bit timestamps in an Iceberg table's files are the dates they are.** Spark and Hive
+  write them. One before 1677 or after 2262, such as `9999-12-31` for no end date, read as another
+  date where the file had no Arrow schema beside its own. In a Delta table and in a Parquet file by
+  itself it still does. A `timestamp_ns` column, which has no such dates, keeps all its digits.
+- **An Iceberg file's column that is not of the table's type is refused, by its name,** unless
+  Iceberg widens the one to the other: an `int` to a `long`, a `float` to a `double`, a decimal to
+  one of more digits, or a date to a timestamp. A value that did not convert, such as text in a
+  column that is now a number, read as null.
+- **An Iceberg table partitioned by a `uuid`, or by two columns of one `fixed` or `decimal` type,
+  opens.** Its manifests, as some writers write them, were not read.
+- **Columns of Iceberg's `timestamp_ns`, `timestamptz_ns` and `unknown` types** (format version 3)
+  read in a table whose files do not have them yet, which was refused.
+- **An Iceberg equality delete reaches the rows it names, and no others.** A `float` column widened
+  to `double` is compared as the number it is; a delete of the null partition stays in it; and two
+  text keys no longer match by a separator inside one. A delete file that does not say which columns
+  it compares, or that has not one it says, is refused: the first was passed over, giving deleted
+  rows back, and the second read that column as null and deleted rows by it. So is a delete of a
+  field that no schema of the table has as a column, which deleted nothing. A delete file that
+  reaches none of the table's files, being older than they are or of another partition, is not read.
+- **A filter on an Iceberg table with a nested column no longer loses rows.** In a file of several
+  row groups with a struct, list or map before the filtered column, the row groups to skip were
+  chosen by another column's bounds.
+- **A partition field over several columns** (format version 3) keeps its place, so the fields
+  after it prune by their own values.
+- **`--out` no longer replaces a device.** `--out /dev/null` or `--out /dev/stdout`, run as root (as
+  in most containers), renamed the finished file over the device, which was then gone for everything
+  else on the machine; run by anyone else it failed. A device or a named pipe is now written to as
+  it is, and `/dev/stdout` is the program's own stdout wherever that goes: with `>> log`, what is in
+  the log stays. A symbolic link is followed, where it was replaced by a file, but for another
+  user's in a folder like `/tmp`, which is refused as Linux refuses it. `check --update` follows a
+  link to its baseline by the same rule, and refuses one that is a device or an open file.
+- **Text a DuckLake catalog keeps in its database keeps its spaces.** Rows not yet written to Parquet,
+  and column defaults, were read with the spaces around a text value cut off.
+
 ## [0.7.1] - 2026-12-23
 
 More ways to draw an answer: area and donut charts, and looks and curves for the kinds there were.

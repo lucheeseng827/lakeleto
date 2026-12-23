@@ -623,6 +623,34 @@ fn a_filter_on_a_column_added_with_a_default_finds_the_older_rows() {
     }
 }
 
+/// A DuckLake widens a column in more ways than Iceberg does, an integer to a `double` among them;
+/// the files written before have the old type, and are read in the new one.
+#[test]
+fn a_column_the_lake_widened_reads_in_its_new_type() {
+    let of = "column_name = 'qty' AND table_id = \
+              (SELECT table_id FROM ducklake_table WHERE table_name = 'defaults')";
+    let shown = |lake: &Lake| {
+        let (schema, batches) = read_all(lake, "catalog://lake/main/defaults");
+        (schema.field(1).data_type().clone(), rows(&batches))
+    };
+    let lake = Lake::sqlite();
+    let (_, before) = shown(&lake);
+    assert_eq!(before.len(), 60);
+    for (ty, arrow, after) in [
+        ("int64", arrow_schema::DataType::Int64, ""),
+        ("float64", arrow_schema::DataType::Float64, ".0"),
+    ] {
+        lake.edit(&format!(
+            "UPDATE ducklake_column SET column_type = '{ty}' WHERE {of}"
+        ));
+        let mut want = before.clone();
+        for row in &mut want {
+            row[1].as_mut().unwrap().push_str(after);
+        }
+        assert_eq!(shown(&lake), (arrow, want), "{ty}");
+    }
+}
+
 /// A lake whose data is in an object store is read there, delete files included, with the storage
 /// keys configured for the catalog; with none and `storage-fallback = "none"`, it is refused.
 #[test]

@@ -795,6 +795,9 @@ lakeleto head sales.parquet --out sample.arrow
   file's permissions, so a report you made private stays private, and nobody else can read the
   output while it is being written. A run you interrupt keeps the old file too, but can leave
   its hidden temporary file beside it, named `.lakeleto.<pid>-<hex>.tmp`, for you to delete.
+  A symbolic link is followed, unless it is another user's in a folder like `/tmp`. A device, a
+  named pipe or stdout by its path (`/dev/null`, `/dev/stdout`) is written to as the output comes,
+  so there a failed run can leave half of it.
 - **Not on a terminal.** These three are bytes, so Lakeleto refuses to print them to a terminal:
   give `--out`, redirect, or pipe.
 - **Parquet needs `--features parquet-out`** when you build from source. The release binaries
@@ -1221,7 +1224,15 @@ snapshot**, not the raw files. All auto-detected — no format flag needed.
 lakeleto open ./warehouse/db/orders            # local Iceberg table
 ```
 Reads the current snapshot's Parquet data files (incl. merge-on-read positional and
-equality deletes). Also works over object storage — an `s3://bucket/warehouse/db/orders`
+equality deletes), every file in the table's current schema. A column, or a field inside a
+struct, a list or a map, is found in a file by its field id, whatever it was called then. One
+an older file does not have reads as Iceberg says it should: the file's partition value where
+the table is partitioned by the column (as in a table migrated from Hive), a column of a name
+the table's name mapping gives, the column's v3 initial default, or null. A file's column of a
+type that Iceberg does not widen to the table's is refused by its name, not shown as null, and so
+is a list or a map whose initial default a file needs. In a table with a `variant` or a `geometry`,
+which Lakeleto does not map, that column is shown as Parquet has it.
+Also works over object storage — an `s3://bucket/warehouse/db/orders`
 prefix with a `metadata/` child auto-detects as Iceberg and is read with your own
 env credentials (see §7 for the AWS/GCS/Azure vars):
 ```bash

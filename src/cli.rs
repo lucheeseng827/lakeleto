@@ -14,6 +14,9 @@ use crate::engine::local::LocalReaderEngine;
 use crate::engine::registry::{EngineRegistry, Need};
 use crate::engine::{Engine, NamedSource, RowStream};
 use crate::error::{EngineError, Result};
+#[cfg(unix)]
+use crate::place::descriptor;
+use crate::place::Place;
 use crate::render::{self, Output};
 use crate::source::{Flatten, Source};
 
@@ -2046,26 +2049,49 @@ fn command_name(cmd: &Cmd) -> &'static str {
     }
 }
 
-/// Where a command's output goes: stdout, or `--out`'s file.
+/// Where a command's output goes: stdout, or what `--out` names.
 enum Sink {
     Stdout(std::io::BufWriter<std::io::Stdout>),
     File(OutFile),
+    /// A device, a named pipe, or whatever else is there and is no regular file, such as
+    /// `/dev/null`; or a file some process has open, by its descriptor, such as `/dev/stdout`. It
+    /// is written to, as a shell redirect would. Renaming a file over it would take it away from
+    /// everything else that uses it, which root may do.
+    Device(PathBuf, std::io::BufWriter<std::fs::File>),
 }
 
 impl Sink {
-    /// Stdout when `file` is `None`, else a temporary file beside it.
+    /// Stdout when `file` is `None`, else a temporary file beside where it leads, or a device or
+    /// an open file as it is.
     fn open(file: Option<&Path>) -> Result<Sink> {
-        Ok(match file {
-            None => Sink::Stdout(std::io::BufWriter::new(std::io::stdout())),
-            Some(dest) => Sink::File(OutFile::create(dest)?),
-        })
+        let Some(dest) = file else {
+            return Ok(Sink::Stdout(std::io::BufWriter::new(std::io::stdout())));
+        };
+        let mut open = std::fs::OpenOptions::new();
+        let device = match Place::of(dest).map_err(|e| out_error(dest, e))? {
+            #[cfg(unix)]
+            Place::Open(number) => descriptor(number),
+            // What it has written stays, and what is written now comes after it.
+            #[cfg(unix)]
+            Place::OpenElsewhere(at) => open.append(true).open(at),
+            Place::Path(at) => match std::fs::metadata(&at) {
+                Ok(m) if !m.is_file() && !m.is_dir() => open.write(true).open(at),
+                _ => return Ok(Sink::File(OutFile::create(&at)?)),
+            },
+        };
+        let device = device.map_err(|e| out_error(dest, e))?;
+        Ok(Sink::Device(
+            dest.to_path_buf(),
+            std::io::BufWriter::new(device),
+        ))
     }
 
-    /// The command succeeded: flush stdout, or put the file in place.
+    /// The command succeeded: flush stdout or the device, or put the file in place.
     fn finish(self) -> Result<()> {
         match self {
             Sink::Stdout(mut w) => Ok(w.flush()?),
             Sink::File(f) => f.commit(),
+            Sink::Device(dest, mut w) => w.flush().map_err(|e| out_error(&dest, e)),
         }
     }
 }
@@ -2075,6 +2101,7 @@ impl Write for Sink {
         match self {
             Sink::Stdout(w) => w.write(buf),
             Sink::File(f) => f.writer().write(buf),
+            Sink::Device(_, w) => w.write(buf),
         }
     }
 
@@ -2082,8 +2109,14 @@ impl Write for Sink {
         match self {
             Sink::Stdout(w) => w.flush(),
             Sink::File(f) => f.writer().flush(),
+            Sink::Device(_, w) => w.flush(),
         }
     }
+}
+
+/// What went wrong with `--out`, which it names.
+fn out_error(dest: &Path, what: impl std::fmt::Display) -> EngineError {
+    EngineError::Other(format!("--out {}: {what}", dest.display()))
 }
 
 /// `--out`'s file, written under a temporary name beside its destination and renamed over it only
@@ -2099,6 +2132,9 @@ impl Write for Sink {
 /// takes the destination's permission bits, as a destination a shell redirect truncates keeps
 /// them: a report made private stays private. A new destination gets what a plain create gives
 /// it. Ownership, ACLs and the setuid, setgid and sticky bits are not carried over.
+///
+/// A symbolic link has been followed before ([`Place::of`]), as a redirect follows it: the file it
+/// leads to is replaced or made, and the link stays.
 struct OutFile {
     dest: PathBuf,
     tmp: PathBuf,
@@ -2120,7 +2156,7 @@ impl OutFile {
     /// [`OutFile::create`], drawing each temporary name's suffix from `suffix`, which a test
     /// chooses.
     fn create_with(dest: &Path, mut suffix: impl FnMut() -> u64) -> Result<OutFile> {
-        let named = |what: String| EngineError::Other(format!("--out {}: {what}", dest.display()));
+        let named = |what: String| out_error(dest, what);
         if dest.is_dir() {
             return Err(named("is a directory".to_string()));
         }
@@ -2193,8 +2229,7 @@ impl OutFile {
 
     /// Flush the file to disk and rename it over the destination.
     fn commit(mut self) -> Result<()> {
-        let named =
-            |what: String| EngineError::Other(format!("--out {}: {what}", self.dest.display()));
+        let named = |what: String| out_error(&self.dest, what);
         let file = self.file.take().expect("committed once");
         let file = file
             .into_inner()
@@ -3654,13 +3689,151 @@ mod tests {
         sink.write_all(b"a,b\n").unwrap();
         let tmp = match &sink {
             Sink::File(f) => f.tmp.clone(),
-            Sink::Stdout(_) => unreachable!("--out writes a file"),
+            _ => unreachable!("--out writes a file"),
         };
         assert_eq!(std::fs::read(&tmp).unwrap(), b"", "buffered until flushed");
         sink.flush().unwrap();
         assert_eq!(std::fs::read(&tmp).unwrap(), b"a,b\n");
         sink.finish().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"a,b\n");
+    }
+
+    /// What is no regular file is written to and stays what it was: a rename over `/dev/null`, which
+    /// root may make, takes it away from the whole machine. A pipe stands in for it here.
+    #[cfg(unix)]
+    #[test]
+    fn out_writes_to_a_device_and_does_not_replace_it() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        for dest in [&pipe, &link] {
+            let reader = std::thread::spawn({
+                let pipe = pipe.clone();
+                move || std::fs::read(pipe).unwrap()
+            });
+            let mut sink = Sink::open(Some(dest)).unwrap();
+            assert!(matches!(sink, Sink::Device(..)));
+            sink.write_all(b"a,b\n").unwrap();
+            sink.finish().unwrap();
+            assert_eq!(reader.join().unwrap(), b"a,b\n");
+            let kind = std::fs::symlink_metadata(&pipe).unwrap().file_type();
+            assert!(kind.is_fifo());
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let mut null = Sink::open(Some(Path::new("/dev/null"))).unwrap();
+        assert!(matches!(null, Sink::Device(..)));
+        null.write_all(b"rows").unwrap();
+        null.finish().unwrap();
+    }
+
+    /// A link stays a link, and the file it leads to is the one that is replaced, whole, or made.
+    #[cfg(unix)]
+    #[test]
+    fn out_follows_a_symbolic_link() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = elsewhere.path().join("rows.csv");
+        std::fs::write(&real, b"old").unwrap();
+        let link = dir.path().join("latest.csv");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // One that leads there by another, from its own folder.
+        let first = dir.path().join("first.csv");
+        std::os::unix::fs::symlink("latest.csv", &first).unwrap();
+        for (link, old) in [(&link, "old"), (&first, "old"), (&link, ""), (&first, "")] {
+            match old {
+                "" => std::fs::remove_file(&real).unwrap(),
+                old => std::fs::write(&real, old).unwrap(),
+            }
+            let mut sink = Sink::open(Some(link)).unwrap();
+            let Sink::File(out) = &sink else {
+                panic!("{link:?} leads to a file");
+            };
+            assert_eq!(
+                out.tmp.parent(),
+                Some(&*elsewhere.path().canonicalize().unwrap())
+            );
+            sink.write_all(b"new").unwrap();
+            assert_eq!(std::fs::read(&real).unwrap_or_default(), old.as_bytes());
+            sink.finish().unwrap();
+            assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        }
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).unwrap().is_symlink();
+        assert!(is_link(&link) && is_link(&first));
+
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        let why = Sink::open(Some(&a)).err().unwrap().to_string();
+        assert!(why.contains("too many symbolic links"), "{why}");
+        assert!(is_link(&a) && is_link(&b));
+    }
+
+    /// In a folder like `/tmp`, a link that anyone may have made is not followed: root would write
+    /// over whatever it leads to. Only root can make another user's link, so nothing is tried when
+    /// the tests are run by anyone else.
+    #[cfg(unix)]
+    #[test]
+    fn out_does_not_follow_another_users_link_where_anyone_can_make_one() {
+        use std::os::unix::fs::{lchown, symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, real) = (dir.path().join("shared"), dir.path().join("real.csv"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let link = shared.join("report.csv");
+        symlink(&real, &link).unwrap();
+        let nobody = Some(65_534);
+        if lchown(&link, nobody, None).is_err() {
+            return;
+        }
+        let mode =
+            |bits| std::fs::set_permissions(&shared, PermissionsExt::from_mode(bits)).unwrap();
+        mode(0o1777);
+        let why = Sink::open(Some(&link)).err().unwrap().to_string();
+        assert!(why.contains("another user's symbolic link"), "{why}");
+        assert_eq!(std::fs::read(&real).unwrap(), b"old");
+
+        let follows =
+            || matches!(Sink::open(Some(&link)), Ok(Sink::File(f)) if f.dest.ends_with("real.csv"));
+        for bits in [0o755, 0o777] {
+            mode(bits);
+            assert!(follows(), "{bits:o} is not that of a folder like `/tmp`");
+        }
+        mode(0o1777);
+        lchown(&shared, nobody, None).unwrap();
+        assert!(follows(), "the folder is its owner's");
+        lchown(&shared, Some(1), None).unwrap();
+        assert!(!follows());
+        lchown(&link, Some(0), None).unwrap();
+        assert!(follows(), "it is the runner's own");
+    }
+
+    /// A descriptor of this process is known by any of its names, and another process's for what it
+    /// is.
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_is_known_by_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("stdout");
+        std::os::unix::fs::symlink("/dev/fd/1", &link).unwrap();
+        let place = |p: &Path| Place::of(p).unwrap();
+        for own in [Path::new("/dev/stdout"), Path::new("/dev/fd/1"), &link] {
+            assert_eq!(place(own), Place::Open(1), "{own:?}");
+        }
+        let digits = dir.path().join("1");
+        assert_eq!(place(&digits), Place::Path(digits.clone()));
+        #[cfg(target_os = "linux")]
+        {
+            let parent = PathBuf::from(format!(
+                "/proc/{}/fd/1",
+                std::os::unix::process::parent_id()
+            ));
+            assert_eq!(place(&parent), Place::OpenElsewhere(parent.clone()));
+        }
+        assert!(descriptor(i32::MAX).is_err() && descriptor(-1).is_err());
     }
 
     /// `--out` keeps a destination's permission bits, so a report made private stays private and

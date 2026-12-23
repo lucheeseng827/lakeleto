@@ -970,9 +970,11 @@ pub fn profile_columns_with(
         for batch in batches {
             let col = crate::zone::printable(batch.column(ci))?;
             let fmt = ArrayFormatter::try_new(col.as_ref(), &opts).ok();
+            // A column of the null type says that its values are null here alone.
+            let nulls = col.logical_nulls();
             for row in 0..col.len() {
                 total += 1;
-                if col.is_null(row) {
+                if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
                     null_count += 1;
                     continue;
                 }
@@ -1248,8 +1250,11 @@ fn column_mask(column: &arrow_array::ArrayRef, op: FilterOp, value: &str) -> Res
     // Null tests read the column's own validity, before any cast — see `FilterOp::IsNull`.
     if op.is_unary() {
         let want_null = op == FilterOp::IsNull;
+        // The logical ones: an array of Arrow's null type has no validity of its own.
+        let nulls = column.logical_nulls();
+        let is_null = |i| nulls.as_ref().is_some_and(|nulls| nulls.is_null(i));
         return Ok((0..column.len())
-            .map(|i| Some(column.is_null(i) == want_null))
+            .map(|i| Some(is_null(i) == want_null))
             .collect());
     }
     let numeric = !op.is_textual()

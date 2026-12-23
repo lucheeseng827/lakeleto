@@ -533,7 +533,8 @@ impl DeltaLog for StoreLog<'_> {
         use futures::StreamExt;
         self.ctx.check()?;
         // By ranged requests, like a data file: the footer, then only the columns the replay reads.
-        let builder = self.stores.parquet(&self.uri(name), None)?;
+        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new();
+        let builder = self.stores.parquet(&self.uri(name), None, options, Ok)?;
         let mask = ProjectionMask::columns(
             builder.metadata().file_metadata().schema_descr(),
             columns.iter().copied(),
