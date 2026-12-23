@@ -70,3 +70,17 @@ test("a listing is of the folder asked, however the server names it", () => {
   assert.equal(listedFor("/srv/data/subway/", "way"), false);
   assert.equal(listedFor("/srv/data/sub/", "other"), false);
 });
+
+test("the folder a file is listed from: a name with no folder is in the server's own, not the sample store's", async () => {
+  const { folderOf } = await import("../src/pathsuggest.ts");
+  // Under `--root` a file is named from the root (protocol 1.13), so one at the top has no
+  // separator. Its folder is the server's default, which is asked for as "".
+  assert.equal(folderOf("mini.tsv"), "");
+  assert.equal(folderOf("sub/orders.csv"), "sub");
+  assert.equal(folderOf("a/b/c.parquet"), "a/b");
+  assert.equal(folderOf("/srv/data/x.csv"), "/srv/data");
+  assert.equal(folderOf("/x.csv"), "/");
+  assert.equal(folderOf("C:\\data\\x.csv"), "C:\\data");
+  assert.equal(folderOf("s3://bucket/key/x.parquet"), "s3://bucket/key");
+  assert.equal(folderOf(""), "");
+});

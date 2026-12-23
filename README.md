@@ -366,7 +366,7 @@ These are the routes the grid and an agent use most. [CONFIG.md](docs/CONFIG.md#
 lists every one, among them `GET /v1/files`, `GET /v1/lineage`, `GET /v1/diff`, `GET /v1/drift` and
 the mart and workspace routes.
 
-Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.14` today), as
+Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.17` today), as
 `/v1/engines` does in its `protocol` field. A minor version only adds; a change that would break a
 client would be served under `/v2`. See [CONFIG.md](docs/CONFIG.md#the-protocol-version-and-v1engines).
 

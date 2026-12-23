@@ -6,7 +6,56 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Notes.** A workspace holds notes: Markdown written beside the queries, about what a result
+  shows and why (protocol `1.17`).
+  - **In the web app:** a Notes section in the sidebar, grouped by folder as saved queries
+    are (title a note `folder/title`), and a tab to write a note in beside how it reads.
+    "Insert link…" writes a link to a saved query, a source or another note, and a click on
+    one opens it. A link to something deleted is drawn as broken.
+  - **A note is drawn as text.** Markup, a `<script>` and an image in a note are shown as
+    typed: nothing in a note runs, and nothing is fetched for one. A link is followed only to
+    `http:`, `https:`, `mailto:` or into the workspace.
+  - **On the server** a note is part of the workspace document, kept as given. A save from a
+    client that knows no notes keeps them, an export of a workspace with notes is a version 2
+    bundle that an older Lakeleto refuses, and an import keeps what a note's links name.
+  - **Two people in one note:** when both changed it, each keeps their own text in the note
+    and gets the other's as "(other version)" beside it, one for each note.
+  - **Before going back to an older Lakeleto** on the same workspace folder, export the
+    workspaces that have notes: an older server's next save writes the file without them.
+  - Not in this first part: a note attached to a column and shown beside it in Schema and
+    Profile, the list of notes that link to a query or source, and note tabs that reopen with
+    the workspace. A note is reopened from the sidebar.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 13 KB; no dependency was added.
+
+- **A teammate's change shows up without saving first.** The web app looks at the workspace
+  when its window comes back into view, and once a minute while it is in view (never more
+  than once in ten seconds). What someone else changed is merged in and said in a line at the
+  top; what is on screen and not yet saved stays there and is saved after. Before, an app
+  learned of another's change only when its own next save was refused. It is one `GET` of the
+  workspace, and one of the person's tabs where the server keeps them.
+
 ### Changed
+- **Open tabs are kept beside the workspace, not in it** (protocol `1.16`). A workspace
+  document held the open tabs, so every tab opened, closed or typed in was a save of the whole
+  workspace, and two people in one workspace shared one tab list.
+  - **The server:** `GET` and `PUT /v1/workspaces/{id}/tabs` hold the caller's open tabs under
+    their own version, with `If-Match` as a workspace save has. `null` is "never saved", told
+    apart from `[]`. The workspace document, its `tabs` field and its version are not touched,
+    and an export carries the caller's tabs, which an import makes the importer's own.
+    `lakeleto serve` tells no caller from another, so it keeps one set per workspace.
+  - **The web app** saves its tabs there, and the workspace only when a source, a saved query,
+    a variable or its name changes. Two windows of one person merge their tabs when they
+    collide. A workspace from before opens on the tabs its document held, once. Against a
+    server without the route the app keeps tabs in the document as before, and where a server
+    lets a person read but not write, it keeps their tabs in the browser, with no error, stored
+    for that person alone. Tabs that were a person's own are never moved into the document.
+  - **The save loop is one module** (`frontend/src/saver.ts`), used for the workspace and for
+    the tabs, with its own tests.
+  - **For code that implements `WorkspaceStore`:** `tabs` and `save_tabs` are new and
+    provided: a store that leaves them out keeps no tabs, a server over it answers `501`, and
+    the web app falls back to the document.
+  See [CONFIG](docs/CONFIG.md#open-tabs-are-each-callers-own).
 - **`lakeleto checksum` follows version 1.0 of the row-digest spec**, and says `spec  1.0` where it
   said `0.1-draft`. None of its numbers changes in any 1.x. They are the ones 0.7 gave, except for a
   table with one of these:
@@ -25,6 +74,32 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **The Files panel is no longer empty when a workspace reopens on a file at the top of
+  `--root`.** The web app listed the folder of the first open tab, and for a file named
+  without a folder (as one at the top of the root is, since protocol `1.13`) asked for a
+  folder of its sample data. The server refused it and the panel showed its "start the server
+  with a folder" hint. It now lists the server's own folder.
+- **A workspace save can no longer silently replace someone else's.** Two clients that loaded
+  one workspace and both saved it left only the second one's document, without a word to
+  either: an API client that added eight tabs lost them to the web app's next autosave.
+  - **The server** (protocol `1.15`): `GET /v1/workspaces/{id}` and every save answer with an
+    `ETag`, the document's `updated_at_ms` in quotes. A `PUT` that sends it in `If-Match` is
+    taken only while the workspace is still at that version. Otherwise it is a `409` that
+    writes nothing and carries the document as it now is. A `PUT` with no `If-Match` is taken
+    as before, and one whose `If-Match` cannot be read is a `400`. A save now moves
+    `updated_at_ms` strictly forward, also within one millisecond.
+  - **The web app** names its version on every save. Refused, it carries its own changes onto
+    the document it was handed, shows the result and saves that: each side's sources, saved
+    queries, tabs and variables are kept, an item only one side removed stays removed unless
+    the other edited it, and for an item both changed it keeps its own and names it. It also
+    sends one save at a time, and no longer replaces what was typed while a save was in
+    flight with the server's echo of it.
+  - **Through `--workspace-remote`** the precondition is passed on, and the far server's
+    refusal is the same `409`, where any far `409` used to come back as a `502`.
+  - **For code that implements `WorkspaceStore`:** the required method is now `save_if(id,
+    workspace, expected_version)`, a compare-and-set; `save` is provided from it. A store that
+    implemented `save` implements `save_if` in its place.
+  See [CONFIG](docs/CONFIG.md#a-save-that-names-the-version-it-replaces).
 - **An Iceberg data file without one of the table's columns is read as Iceberg reads it.** Such a
   column read as null, and an equality delete that compares it missed its rows, which came back as
   live ones. Now, in Iceberg's order:

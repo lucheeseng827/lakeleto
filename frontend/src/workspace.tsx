@@ -3,7 +3,7 @@
 // file tree), and the run-history panel. The client tab model round-trips through the backend
 // `Tab.view` (opaque grid state), so open tabs + their sort/filter/sql survive a reload.
 import { useEffect, useMemo, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode, type SyntheticEvent } from "react";
-import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp } from "./api";
+import type { Conn, DiffReport, DriftReport, Filters, Row, RunRecord, RunResponse, Sort, Workspace, WsConnection, WsMeta, WsSavedQuery, WsVariable, QueryResp , WsNote } from "./api";
 import { Button, Chip, filterRows, InlineConfirm, InlineEdit, LakeletoMark, Select, StatTable, TextInput, ThemeToggle } from "./components";
 import { displayPath } from "./api";
 import { answerNote, ResultPane } from "./chart";
@@ -34,7 +34,8 @@ export interface OpenTab {
   id: string;
   /** `mart`: a mart's versions (`path` is its directory), never persisted. `drift`: the schema
    *  variants across a directory of Parquet files (`path` is the directory), never persisted. */
-  kind: "data" | "result" | "compare" | "launcher" | "mart" | "drift";
+  /** `note`: a note of the workspace (`path` is its id). The tab is never persisted; the note is. */
+  kind: "data" | "result" | "compare" | "launcher" | "mart" | "drift" | "note";
   title: string;
   path: string;
   sub: SubView;
@@ -94,7 +95,11 @@ export interface OpenTab {
 }
 
 let seq = 0;
-export const newTabId = () => `tab-${Date.now().toString(36)}-${(seq++).toString(36)}`;
+// A part that differs between two apps open on one workspace. A refused save is merged by id
+// (`wsmerge.ts`), so two apps that each make an item in the same millisecond must not mint the
+// same id for them: the clock and a counter from zero alone would.
+const session = Math.random().toString(36).slice(2, 7).padEnd(5, "0");
+export const newTabId = () => `tab-${Date.now().toString(36)}-${session}${(seq++).toString(36)}`;
 export const basename = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i >= 0 ? p.slice(i + 1) : p; };
 const fmtInt = (n?: number | null) => (n == null ? "?" : Number(n).toLocaleString());
 /** Durations, at the precision a person cares about: milliseconds while they are small enough to
@@ -254,7 +259,7 @@ export function TabStrip({ tabs, activeId, onSelect, onClose, onNew, onRename, o
               boxShadow: isOver ? "inset 2px 0 0 0 var(--accent)" : undefined,
               opacity: dragId === t.id ? 0.5 : 1,
               background: active ? "var(--bg)" : "transparent", color: active ? "var(--fg)" : "var(--muted)", fontSize: "var(--text-12)", maxWidth: 220 }}>
-            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.kind === "mart" ? "◈" : t.kind === "drift" ? "≋" : t.sub === "SQL" ? "λ" : "▦"}</span>
+            <span style={{ opacity: 0.7 }}>{t.kind === "compare" ? "⇄" : t.kind === "result" ? "▤" : t.kind === "mart" ? "◈" : t.kind === "drift" ? "≋" : t.kind === "note" ? "✎" : t.sub === "SQL" ? "λ" : "▦"}</span>
             {renamingId === t.id && onRenameDone
               ? <InlineEdit value={t.title} label="tab title" width={150} onDone={(typed) => onRenameDone(t.id, typed)} />
               : <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} onDoubleClick={(e) => { e.stopPropagation(); onRename && onRename(t.id); }} title="double-click to rename">{t.title}</span>}
@@ -471,7 +476,7 @@ function AddConnectionForm({ initial, onSubmit, onCancel }: {
 // ======================================================================
 // Sidebar — connections, saved queries (grouped into folders), variables, files
 // ======================================================================
-export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, onOpenInDagpane }: {
+export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, onRunFolder, onOpenFile, onOpenDir, onOpenMart, onOpenDrift, onOpenInDagpane, onOpenNote, onNewNote }: {
   ws: Workspace | null;
   listing: { dir: string; parent?: string | null; entries: { name: string; path: string; kind: "dir" | "file"; size?: number | null; format?: string | null }[] } | null;
   mutate: (fn: (ws: Workspace) => Workspace) => void;
@@ -486,17 +491,31 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   /** Open the schema drift across a directory's Parquet files. Absent when the server answers no
    *  `GET /v1/drift` (before protocol 1.8, or offline). */
   onOpenDrift?: (d: string) => void;
+  /** Open a note, and start a new one. Absent when the server keeps no notes (before protocol
+   *  1.17): the section is then not shown, since a note written there would not be saved. */
+  onOpenNote?: (n: WsNote) => void; onNewNote?: () => void;
 }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({}); // saved-query FOLDER collapse (keyed by folder name)
+  const [noteCollapsed, setNoteCollapsed] = useState<Record<string, boolean>>({}); // the same for notes
   const aside: CSSProperties = { flex: "0 0 260px", borderRight: "var(--border-hairline)", overflow: "auto", padding: "var(--space-5)", background: "var(--panel)", display: "flex", flexDirection: "column" };
 
   // --- reorderable + collapsible sidebar sections (persisted) ---
   // Files is first by default — it's the "browse to your data" entry point.
-  const DEFAULT_ORDER = ["files", "connections", "queries", "variables"];
+  const DEFAULT_ORDER = ["files", "connections", "queries", "notes", "variables"];
   const [order, setOrder] = useState<string[]>(() => {
     try {
       const s = JSON.parse(localStorage.getItem("lakeleto-sidebar-order") || "null");
-      if (Array.isArray(s) && s.length === DEFAULT_ORDER.length && DEFAULT_ORDER.every((x) => s.includes(x))) return s;
+      // A saved order from before a section existed keeps its order and gains the section
+      // where the default has it, after the one before it there.
+      if (Array.isArray(s)) {
+        const kept = s.filter((x): x is string => DEFAULT_ORDER.includes(x)).filter((x, i, a) => a.indexOf(x) === i);
+        for (const id of DEFAULT_ORDER) {
+          if (kept.includes(id)) continue;
+          const before = DEFAULT_ORDER[DEFAULT_ORDER.indexOf(id) - 1];
+          kept.splice(before ? kept.indexOf(before) + 1 : 0, 0, id);
+        }
+        return kept;
+      }
     } catch { /* ignore */ }
     return DEFAULT_ORDER;
   });
@@ -529,6 +548,19 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
   const delConn = (id: string) => mutate((w) => ({ ...w, connections: w.connections.filter((c) => c.id !== id) }));
   const pinQuery = (id: string) => mutate((w) => ({ ...w, saved_queries: w.saved_queries.map((q) => (q.id === id ? { ...q, pinned: !q.pinned } : q)) }));
   const delQuery = (id: string) => mutate((w) => ({ ...w, saved_queries: w.saved_queries.filter((q) => q.id !== id) }));
+  // Notes, pinned first and then by folder, as saved queries are. Removing the last leaves an
+  // empty list, which is what tells the server there are none: a missing key would keep them.
+  const notes = [...(ws?.notes || [])].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
+  const pinNote = (id: string) => mutate((w) => ({ ...w, notes: (w.notes || []).map((n) => (n.id === id ? { ...n, pinned: !n.pinned } : n)) }));
+  const delNote = (id: string) => mutate((w) => ({ ...w, notes: (w.notes || []).filter((n) => n.id !== id) }));
+  const noteFolders = new Map<string, WsNote[]>();
+  const looseNotes: WsNote[] = [];
+  for (const n of notes) { if (n.folder) noteFolders.set(n.folder, [...(noteFolders.get(n.folder) || []), n]); else looseNotes.push(n); }
+  const noteRow = (n: WsNote, indent?: boolean) => (
+    <SideRow key={n.id} icon="✎" label={n.title} indent={indent} onClick={() => onOpenNote?.(n)}
+      onDelete={() => delNote(n.id)} onPin={() => pinNote(n.id)} pinned={!!n.pinned}
+      title={n.body_md.slice(0, 200) || "an empty note"} />
+  );
 
   // Add/edit-connection form (a file path or a database URI) shown inline in the Connections section.
   const [addingConn, setAddingConn] = useState(false);
@@ -641,6 +673,34 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
         </>
       ),
     },
+    notes: {
+      title: `Notes (${notes.length})`,
+      action: onNewNote ? (
+        <span role="button" tabIndex={0} aria-label="new note" title="Write a note in this workspace"
+          onClick={(e) => { e.stopPropagation(); onNewNote(); }}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onNewNote(); } }}
+          style={{ cursor: "pointer", color: "var(--muted)", padding: "0 4px" }}>＋</span>
+      ) : undefined,
+      body: (
+        <>
+          {notes.length === 0 && <div style={hint}>Write what a query shows and why, in Markdown, with links to the queries and sources it is about. Title one <code>folder/title</code> to group it.</div>}
+          {looseNotes.map((n) => noteRow(n))}
+          {[...noteFolders.entries()].map(([folder, ns]) => {
+            const key = "note:" + folder, open = !noteCollapsed[folder];
+            return (
+              <div key={key}>
+                <div role="button" tabIndex={0} onClick={() => setNoteCollapsed((c) => ({ ...c, [folder]: open }))}
+                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setNoteCollapsed((c) => ({ ...c, [folder]: open })); } }}
+                  style={{ display: "flex", gap: 4, alignItems: "center", padding: "3px 6px", cursor: "pointer", color: "var(--muted)", fontSize: "var(--text-12)" }}>
+                  <span>{open ? "▾" : "▸"}</span><span>✎ {folder}</span><span>({ns.length})</span>
+                </div>
+                {open && ns.map((n) => noteRow(n, true))}
+              </div>
+            );
+          })}
+        </>
+      ),
+    },
     variables: {
       title: `Variables (${variables.length})`,
       body: <VariablesEditor variables={variables} mutate={mutate} />,
@@ -649,7 +709,7 @@ export function Sidebar({ ws, listing, mutate, onOpenConnection, onOpenQuery, on
 
   return (
     <aside style={aside}>
-      {order.filter((id) => sections[id]).map((id) => (
+      {order.filter((id) => sections[id] && (id !== "notes" || onOpenNote)).map((id) => (
         <Section key={id} title={sections[id].title} action={sections[id].action}
           collapsed={!!secCollapsed[id]} onToggle={() => toggleSec(id)}
           drag={{

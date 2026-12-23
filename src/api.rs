@@ -31,6 +31,7 @@
 //! | POST | `/v1/workspaces/{id}/runs` | run SQL/scan (root-confined), record it, cache on `cache:true` |
 //! | GET  | `/v1/workspaces/{id}/runs/{run_id}` | a window over a cached run result |
 //! | PUT/GET/HEAD | `/v1/workspaces/{id}/runs/{run_id}/result` | raw Parquet result bytes (sync up/down); `HEAD` says whether there is one without reading it |
+//! | GET/PUT | `/v1/workspaces/{id}/tabs` | the caller's open tabs, beside the document and under their own version |
 //! | GET  | `/v1/workspaces/{id}/export` | download a portable [`WorkspaceBundle`] |
 //! | POST | `/v1/workspaces/import` | import a bundle (always mints a fresh id) |
 //! | POST | `/v1/tables` | `{name, sql?, file?, tables[]}` → write the result as a NEW table (needs `--write-dir`) |
@@ -286,6 +287,7 @@ const ENDPOINTS: &[&str] = &[
     "GET|POST /v1/workspaces",
     "GET|PUT|DELETE /v1/workspaces/{id}",
     "GET|POST /v1/workspaces/{id}/history",
+    "GET|PUT /v1/workspaces/{id}/tabs",
     "GET /v1/workspaces/{id}/export",
     "GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=csv|tsv|json|ndjson|parquet",
     "POST /v1/workspaces/import",
@@ -875,6 +877,7 @@ fn routes(state: AppState) -> Router {
             "/v1/workspaces/{id}",
             get(ws_get).put(ws_save).delete(ws_delete),
         )
+        .route("/v1/workspaces/{id}/tabs", get(ws_tabs).put(ws_save_tabs))
         .route(
             "/v1/workspaces/{id}/history",
             get(ws_history).post(ws_history_append),
@@ -3246,21 +3249,55 @@ async fn ws_create(
     Ok(Json(blocking(move || store.create(&name)).await?))
 }
 
+/// A workspace document with the `ETag` that names its version.
+fn versioned<T: serde::Serialize>(status: StatusCode, ws: &Workspace, body: &T) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    if let Ok(tag) = HeaderValue::from_str(&crate::workspace::etag(ws)) {
+        resp.headers_mut().insert(header::ETAG, tag);
+    }
+    resp
+}
+
 async fn ws_get(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<Workspace>, ApiError> {
+) -> Result<Response, ApiError> {
     let store = st.store.clone();
-    Ok(Json(blocking(move || store.get(&id)).await?))
+    let ws = blocking(move || store.get(&id)).await?;
+    Ok(versioned(StatusCode::OK, &ws, &ws))
 }
 
+/// The request's `If-Match`, as the versions it names ([`crate::workspace::if_match_versions`]).
+/// Several header lines are one list. A value that is not text is as unreadable as any other.
+fn if_match(headers: &HeaderMap) -> Result<Option<Vec<u64>>, EngineError> {
+    let mut lines = Vec::new();
+    for value in headers.get_all(header::IF_MATCH) {
+        lines.push(value.to_str().map_err(|_| {
+            EngineError::Other("If-Match is not text, so it names no workspace version".into())
+        })?);
+    }
+    let joined = lines.join(", ");
+    crate::workspace::if_match_versions((!lines.is_empty()).then_some(joined.as_str()))
+}
+
+/// `PUT /v1/workspaces/{id}`. With `If-Match` it is a compare-and-set: a save that names a
+/// version the workspace is no longer at is a `409` carrying the current document, and writes
+/// nothing. Without one it is taken, as it was before protocol `1.15`.
 async fn ws_save(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
     Json(ws): Json<Workspace>,
-) -> Result<Json<Workspace>, ApiError> {
+) -> Result<Response, ApiError> {
+    let versions = if_match(&headers)?;
     let store = st.store.clone();
-    Ok(Json(blocking(move || store.save(&id, &ws)).await?))
+    let outcome =
+        blocking(move || crate::workspace::save_or_current(&*store, &id, &ws, versions.as_deref()))
+            .await?;
+    Ok(match outcome {
+        Ok(saved) => versioned(StatusCode::OK, &saved, &saved),
+        Err(refused) => versioned(StatusCode::CONFLICT, &refused.current, &refused),
+    })
 }
 
 async fn ws_delete(
@@ -3281,12 +3318,72 @@ async fn ws_history(
     Ok(Json(serde_json::json!({ "history": history })))
 }
 
+/// `GET /v1/workspaces/{id}/tabs`: the caller's open tabs for the workspace, with the `ETag`
+/// a save of them names. This server tells no caller from another, so it keeps one set per
+/// workspace.
+async fn ws_tabs(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    let store = st.store.clone();
+    let set = blocking(move || store.tabs(&id, crate::workspace::ONE_CALLER)).await?;
+    Ok(tabs_response(StatusCode::OK, &set, &set))
+}
+
+fn tabs_response<T: serde::Serialize>(
+    status: StatusCode,
+    set: &crate::workspace::TabSet,
+    body: &T,
+) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    if let Ok(tag) = HeaderValue::from_str(&set.etag()) {
+        resp.headers_mut().insert(header::ETAG, tag);
+    }
+    resp
+}
+
+/// The body of `PUT /v1/workspaces/{id}/tabs`.
+#[derive(Deserialize)]
+struct TabsBody {
+    tabs: Vec<crate::workspace::Tab>,
+}
+
+/// `PUT /v1/workspaces/{id}/tabs`: replace the caller's open tabs. With `If-Match` it is the
+/// compare-and-set a save of the workspace is: a stale one is a `409` with the tabs as they
+/// are. The workspace document and its version are not touched.
+async fn ws_save_tabs(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<TabsBody>,
+) -> Result<Response, ApiError> {
+    let versions = if_match(&headers)?;
+    let store = st.store.clone();
+    let outcome = blocking(move || {
+        crate::workspace::save_tabs_or_current(
+            &*store,
+            &id,
+            crate::workspace::ONE_CALLER,
+            &body.tabs,
+            versions.as_deref(),
+        )
+    })
+    .await?;
+    Ok(match outcome {
+        Ok(saved) => tabs_response(StatusCode::OK, &saved, &saved),
+        Err(refused) => tabs_response(StatusCode::CONFLICT, &refused.current, &refused),
+    })
+}
+
 async fn ws_export(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let store = st.store.clone();
-    let bundle = blocking(move || store.export(&id)).await?;
+    let bundle = blocking(move || {
+        crate::workspace::export_with_tabs(&*store, &id, crate::workspace::ONE_CALLER)
+    })
+    .await?;
     let fname = sanitize_filename(&bundle.workspace.name);
     let body = serde_json::to_vec_pretty(&bundle)
         .map_err(|e| ApiError(EngineError::Other(e.to_string())))?;
@@ -3305,7 +3402,13 @@ async fn ws_import(
     Json(bundle): Json<WorkspaceBundle>,
 ) -> Result<Json<Workspace>, ApiError> {
     let store = st.store.clone();
-    Ok(Json(blocking(move || store.import(&bundle)).await?))
+    // The bundle's tabs become the importer's own: see `import_with_tabs`.
+    Ok(Json(
+        blocking(move || {
+            crate::workspace::import_with_tabs(&*store, &bundle, crate::workspace::ONE_CALLER)
+        })
+        .await?,
+    ))
 }
 
 /// `POST /v1/workspaces/:id/runs` — run a query/scan, record it in history, cache its result.
