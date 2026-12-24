@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 
 use arrow_schema::DataType;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::context::RequestContext;
@@ -328,6 +328,7 @@ impl DriftReport {
 
 /// What one footer said.
 struct Footer {
+    /// Its columns, an old timestamp in them marked ([`crate::int96::columns`]).
     columns: Vec<(String, DataType)>,
     not_null: Vec<String>,
     rows: u64,
@@ -335,20 +336,19 @@ struct Footer {
     bytes: u64,
 }
 
-/// Read `f`'s footer the way the reader does: its columns as Arrow types, as
-/// `ParquetRecordBatchReaderBuilder` gives them.
+/// Read `f`'s footer the way the reader does: its columns as Arrow types.
 /// With a `root`, the file is opened through [`crate::confine::open`], confined as it is opened.
 fn footer(root: Option<&Path>, f: &Path) -> Result<Footer> {
     let file = crate::confine::open(root, f)?;
     let bytes = file.metadata()?.len();
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
-    let meta = builder.metadata();
+    let footer = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
+        .map_err(EngineError::parquet)?;
+    let meta = footer.metadata();
     let rows = u64::try_from(meta.file_metadata().num_rows()).unwrap_or(0);
     let row_groups = meta.num_row_groups();
-    let schema = builder.schema();
+    let schema = footer.schema();
     Ok(Footer {
-        columns: schema
-            .fields()
+        columns: crate::int96::columns(&footer)
             .iter()
             .map(|f| (f.name().clone(), f.data_type().clone()))
             .collect(),
@@ -527,6 +527,58 @@ struct Building {
     bytes: u64,
 }
 
+/// The variants with each column of the type it is read as, and which of them each of `building` is
+/// now: a column in which old timestamps are beside others is read as of one type
+/// ([`crate::int96::agreed`]), and two files are of one variant that differ in nothing else.
+fn as_read(building: Vec<Building>) -> (Vec<Building>, Vec<usize>) {
+    use crate::int96::{agreed, alone};
+    // The types of each column that has old timestamps in some file, and the one they all are.
+    let columns = || building.iter().flat_map(|b| &b.columns);
+    let old = columns().filter(|(_, ty)| alone(ty) != *ty);
+    let mut kinds: HashMap<&str, HashSet<&DataType>> = old
+        .map(|(name, _)| (name.as_str(), HashSet::new()))
+        .collect();
+    if kinds.is_empty() {
+        let same = (0..building.len()).collect();
+        return (building, same);
+    }
+    for (name, ty) in columns() {
+        if let Some(kinds) = kinds.get_mut(name.as_str()) {
+            kinds.insert(ty);
+        }
+    }
+    let one = |(name, kinds): (&str, HashSet<&DataType>)| {
+        let kinds: Vec<DataType> = kinds.into_iter().cloned().collect();
+        Some((name.to_string(), agreed(&kinds).ok()?))
+    };
+    let types: HashMap<String, DataType> = kinds.into_iter().filter_map(one).collect();
+
+    let mut index: HashMap<Vec<(String, DataType)>, usize> = HashMap::new();
+    let mut variants: Vec<Building> = Vec::new();
+    let mut now = Vec::with_capacity(building.len());
+    for mut b in building {
+        for (name, ty) in &mut b.columns {
+            *ty = types.get(name).cloned().unwrap_or_else(|| alone(ty));
+        }
+        match index.get(&b.columns) {
+            Some(&v) => {
+                let same = &mut variants[v];
+                same.first = same.first.min(b.first);
+                same.files += b.files;
+                same.rows = same.rows.saturating_add(b.rows);
+                same.bytes = same.bytes.saturating_add(b.bytes);
+                now.push(v);
+            }
+            None => {
+                index.insert(b.columns.clone(), variants.len());
+                now.push(variants.len());
+                variants.push(b);
+            }
+        }
+    }
+    (variants, now)
+}
+
 /// The drift of `source`, a local directory of Parquet files: see the [module](self).
 ///
 /// `reference` names the file whose variant the others are compared with, by its path below the
@@ -611,6 +663,10 @@ fn report(
         Err(e) => failed[i] = Some(e.to_string()),
     })?;
     drop(index);
+    let (building, now) = as_read(building);
+    for (v, _) in read.iter_mut().flatten() {
+        *v = now[*v];
+    }
 
     // The variants, the most files first, ties to the first file in sorted order.
     let mut order: Vec<usize> = (0..building.len()).collect();

@@ -23,6 +23,28 @@ export class ApiError extends Error {
   }
 }
 
+/** A workspace save the server refused because the workspace has changed since this client
+ *  loaded it: protocol 1.15's `409`. It carries the document as it is now, so what was being
+ *  saved can be carried onto it (`wsmerge.ts`) and nothing is asked for twice. */
+/** A save of a person's open tabs the server refused as stale: {@link SaveConflict}, for tabs. */
+export class TabsConflict extends ApiError {
+  current: TabSet;
+  constructor(message: string, current: TabSet) {
+    super(message, 409);
+    this.name = "TabsConflict";
+    this.current = current;
+  }
+}
+
+export class SaveConflict extends ApiError {
+  current: Workspace;
+  constructor(message: string, current: Workspace) {
+    super(message, 409);
+    this.name = "SaveConflict";
+    this.current = current;
+  }
+}
+
 export interface Column { name: string; data_type: string; nullable: boolean; }
 export interface Sort { col: string; desc: boolean; }
 export type Filters = Record<string, string>;
@@ -34,6 +56,9 @@ export interface Engines {
    *  engine is another server's. Absent in sample mode. */
   protocol?: string;
   ee?: boolean;       // a Lakeleto Cloud plane (EE): it takes the token only in a header, so exports are fetched
+  /** Who this caller is, as the server knows them (`tenant/subject`), told to them alone. Absent
+   *  from a server that tells no caller from another. */
+  caller?: string;
   /** Bounds this server enforces. Absent when talking to a Lakeleto older than these fields. */
   limits?: {
     max_export_rows?: number; max_export_bytes?: number;
@@ -230,9 +255,23 @@ export interface WsSavedQuery { id: string; name: string; sql: string; connectio
   viz?: unknown; }
 export interface WsTab { id: string; kind: string; ref_id: string; view: unknown; }
 export interface WsVariable { key: string; value: string; }
+/** A note in a workspace (protocol 1.17): Markdown a person writes beside the queries, with links
+ *  into the workspace. `body_md` is untrusted text wherever it is shown (`markdown.ts`). A field
+ *  this app does not name is kept as it came. */
+export interface WsNote {
+  id: string; title: string; body_md: string; folder?: string | null; pinned?: boolean;
+  created_at_ms: number; updated_at_ms: number;
+  [more: string]: unknown;
+}
+/** One person's open tabs for a workspace (protocol 1.16). `tabs` is null until they first save
+ *  some, which is not the same as `[]`: a person who closed every tab. */
+export interface TabSet { tabs: WsTab[] | null; updated_at_ms: number; }
 export interface Workspace {
   id: string; name: string; created_at_ms: number; updated_at_ms: number;
   connections: WsConnection[]; saved_queries: WsSavedQuery[]; tabs: WsTab[]; variables?: WsVariable[];
+  /** Absent from a server before protocol 1.17, and from a workspace that never had one. A save
+   *  that leaves the key out keeps the notes the server has; `[]` removes them. */
+  notes?: WsNote[];
 }
 export type RunStatus = "ok" | "error";
 export interface RunRecord {
@@ -256,7 +295,8 @@ export interface RunReq { sql?: string | null; path: string; format?: string | n
   /** Write the full result to the workspace store so the run can be re-opened. Opt-in: a result is
    *  dataset content, and with a remote store configured, caching it sends those rows off the machine. */
   cache?: boolean; }
-export const BUNDLE_VERSION = 1;
+/** The newest bundle this app reads. A bundle of a workspace with notes is version 2. */
+export const BUNDLE_VERSION = 2;
 
 // `flatten` reads struct columns as one column per field, named by its path (`user.geo.lat`), so
 // nested data sorts and filters like any other column (`?flatten=all` on the wire). `jsonPath` reads a
@@ -282,7 +322,18 @@ export interface Backend {
   wsList(): Promise<WsMeta[]>;
   wsCreate(name: string): Promise<Workspace>;
   wsGet(id: string): Promise<Workspace>;
-  wsSave(id: string, ws: Workspace): Promise<Workspace>;
+  /** Save the workspace. With `ifVersion` (the `updated_at_ms` this client last synced) the save
+   *  is taken only while the workspace is still at it; otherwise it throws {@link SaveConflict}
+   *  and writes nothing. Without one, the last writer wins. A server before protocol 1.15 does
+   *  not look at the version and takes the save. */
+  wsSave(id: string, ws: Workspace, ifVersion?: number): Promise<Workspace>;
+  /** The caller's own open tabs for the workspace, kept beside the document (protocol 1.16).
+   *  A server that keeps none answers 404 or 501 (an {@link ApiError}), and the app then keeps
+   *  its tabs in the document as before. */
+  wsTabs?(id: string): Promise<TabSet>;
+  /** Replace the caller's open tabs. With `ifVersion` (the set's `updated_at_ms`, 0 for never
+   *  saved) it throws {@link TabsConflict} if they have changed since. */
+  wsSaveTabs?(id: string, tabs: WsTab[], ifVersion?: number): Promise<TabSet>;
   wsDelete(id: string): Promise<void>;
   wsHistory(id: string): Promise<RunRecord[]>;
   wsRun(id: string, req: RunReq): Promise<RunResponse>;
@@ -513,7 +564,24 @@ export class LakeletoHttpClient implements Backend {
   async wsList() { return (await this.get<{ workspaces: WsMeta[] }>("/v1/workspaces")).workspaces; }
   wsCreate(name: string) { return this.post<Workspace>("/v1/workspaces", { name }); }
   wsGet(id: string) { return this.get<Workspace>("/v1/workspaces/" + encodeURIComponent(id)); }
-  wsSave(id: string, ws: Workspace) { return this.body<Workspace>("PUT", "/v1/workspaces/" + encodeURIComponent(id), ws); }
+  /** A `PUT` that names the version it replaces in `If-Match` (an ETag: the version, quoted).
+   *  A `409` carrying what the server holds is thrown as `conflict` makes it. */
+  private async guardedPut<T, C>(path: string, payload: unknown, ifVersion: number | undefined, conflict: (message: string, current: C) => Error): Promise<T> {
+    const headers = this.headers({ "content-type": "application/json" });
+    if (ifVersion != null) headers["if-match"] = `"${ifVersion}"`;
+    const r = await fetch(this.base + path, { method: "PUT", headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(30_000) });
+    const b = await r.json().catch(() => ({ error: `HTTP ${r.status}` })) as { error?: string; current?: C };
+    if (r.status === 409 && b.current) throw conflict(b.error || "it has changed since it was loaded", b.current);
+    if (!r.ok) throw new ApiError(b.error || `HTTP ${r.status}`, r.status);
+    return b as unknown as T;
+  }
+  wsSave(id: string, ws: Workspace, ifVersion?: number) {
+    return this.guardedPut<Workspace, Workspace>("/v1/workspaces/" + encodeURIComponent(id), ws, ifVersion, (m, c) => new SaveConflict(m, c));
+  }
+  wsTabs(id: string) { return this.get<TabSet>("/v1/workspaces/" + encodeURIComponent(id) + "/tabs"); }
+  wsSaveTabs(id: string, tabs: WsTab[], ifVersion?: number) {
+    return this.guardedPut<TabSet, TabSet>("/v1/workspaces/" + encodeURIComponent(id) + "/tabs", { tabs }, ifVersion, (m, c) => new TabsConflict(m, c));
+  }
   async wsDelete(id: string) { await this.body<unknown>("DELETE", "/v1/workspaces/" + encodeURIComponent(id), {}); }
   async wsHistory(id: string) { return (await this.get<{ history: RunRecord[] }>("/v1/workspaces/" + encodeURIComponent(id) + "/history")).history; }
   wsRun(id: string, req: RunReq) { return this.post<RunResponse>("/v1/workspaces/" + encodeURIComponent(id) + "/runs", req); }
@@ -678,7 +746,7 @@ const delay = <T>(v: T, ms = 120): Promise<T> => new Promise((res) => setTimeout
 const LS_KEY = "lakeleto.workspaces";
 let mockSeq = 0;
 const mockId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${(mockSeq++).toString(36)}`;
-interface MockEntry { ws: Workspace; history: RunRecord[]; }
+interface MockEntry { ws: Workspace; history: RunRecord[]; tabs?: TabSet; }
 type MockDb = Record<string, MockEntry>;
 const MOCK_RESULTS = new Map<string, QueryResp>();
 function loadDb(): MockDb {
@@ -786,11 +854,31 @@ export class LakeletoMockBackend implements Backend {
     return delay(ws);
   }
   async wsGet(id: string) { const db = seedDb(); return delay(this.entry(db, id).ws); }
-  async wsSave(id: string, ws: Workspace) {
+  async wsSave(id: string, ws: Workspace, ifVersion?: number) {
     const db = seedDb(); const cur = this.entry(db, id).ws;
-    const merged: Workspace = { ...ws, id, created_at_ms: cur.created_at_ms, updated_at_ms: Date.now() };
+    // As the server does: a save that names a version the workspace has left is refused with
+    // the document as it is, and a save moves the version strictly forward. Two tabs of this
+    // browser share the sample store, so they meet this the way two people on a server do.
+    if (ifVersion != null && ifVersion !== cur.updated_at_ms) {
+      await delay(null);
+      throw new SaveConflict(`workspace ${id} has changed since it was loaded`, cur);
+    }
+    const merged: Workspace = { ...ws, id, created_at_ms: cur.created_at_ms, updated_at_ms: Math.max(Date.now(), cur.updated_at_ms + 1) };
     db[id].ws = merged; saveDb(db);
     return delay(merged);
+  }
+  // One person uses the sample store, so it keeps one tab set per workspace, as a server that
+  // tells no caller from another does. Two tabs of this browser are two windows of that person.
+  async wsTabs(id: string) { const db = seedDb(); return delay<TabSet>(this.entry(db, id).tabs ?? { tabs: null, updated_at_ms: 0 }); }
+  async wsSaveTabs(id: string, tabs: WsTab[], ifVersion?: number) {
+    const db = seedDb(); const cur = this.entry(db, id).tabs ?? { tabs: null, updated_at_ms: 0 };
+    if (ifVersion != null && ifVersion !== cur.updated_at_ms) {
+      await delay(null);
+      throw new TabsConflict(`the open tabs of workspace ${id} have changed since they were loaded`, cur);
+    }
+    const set: TabSet = { tabs, updated_at_ms: Math.max(Date.now(), cur.updated_at_ms + 1) };
+    db[id].tabs = set; saveDb(db);
+    return delay(set);
   }
   async wsDelete(id: string) { const db = seedDb(); this.entry(db, id); delete db[id]; saveDb(db); await delay(null); }
   async wsHistory(id: string) { const db = seedDb(); return delay(this.entry(db, id).history.slice()); }
@@ -826,7 +914,7 @@ export class LakeletoMockBackend implements Backend {
     if (!full) throw new ApiError("no cached result for run " + runId, 404);
     return delay<QueryResp>({ columns: full.columns, num_rows: Math.min(limit, Math.max(full.rows.length - offset, 0)), rows: full.rows.slice(offset, offset + limit) });
   }
-  async wsExport(id: string) { const db = seedDb(); const e = this.entry(db, id); return delay<WorkspaceBundle>({ bundle_version: BUNDLE_VERSION, workspace: e.ws, history: e.history.slice() }); }
+  async wsExport(id: string) { const db = seedDb(); const e = this.entry(db, id); return delay<WorkspaceBundle>({ bundle_version: e.ws.notes?.length ? 2 : 1, workspace: { ...e.ws, tabs: e.tabs?.tabs ?? e.ws.tabs }, history: e.history.slice() }); }
   async wsImport(bundle: WorkspaceBundle) {
     const db = seedDb(); const now = Date.now(); const id = mockId("ws");
     const src = bundle.workspace || ({} as Workspace);
@@ -834,6 +922,7 @@ export class LakeletoMockBackend implements Backend {
       id, name: (src.name || "imported") + " (imported)", created_at_ms: now, updated_at_ms: now,
       connections: src.connections || [], saved_queries: src.saved_queries || [], tabs: src.tabs || [],
       variables: src.variables || [], // parity with LocalStore::import — offline imports keep {{vars}}
+      ...(src.notes ? { notes: src.notes } : {}),
     };
     const history = (bundle.history || []).map((h) => ({ ...h, cached: false }));
     db[id] = { ws, history }; saveDb(db);

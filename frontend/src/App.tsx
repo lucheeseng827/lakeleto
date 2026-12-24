@@ -4,19 +4,26 @@
 // history store, cached-result re-open, a two-run compare, a run-across-connections runner, and
 // export/import. Open tabs + grid state persist through the store, so a reload restores the
 // workbench. Falls back to an offline localStorage store + sample tables when no server answers.
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ApiError, connectLakeleto, displayPath, LakeletoHttpClient, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ApiError, SaveConflict, TabsConflict, connectLakeleto, displayPath, LakeletoHttpClient, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Column, type Workspace, type WsTab, type TabSet, type WsNote, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip, InlineEdit } from "./components";
 import { editedName, folderAndName, nextWorkspaceName } from "./naming";
 import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { DriftView } from "./drift";
 import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
-import { capsForMart, dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV } from "./dagpane";
-import { buildDoc, docToTabs, HistoryPanel, newDataTab, newLauncherTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
+import type { LiveAnswers } from "./liveblocks";
+import { capsForMart, dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV, protocolAtLeast } from "./dagpane";
+import { buildDoc, docToTabs, HistoryPanel, isKept, newDataTab, newLauncherTab, newNoteTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
 import { ConnectDialog } from "./connect";
 import { parseDeepLink, withoutDeepLink } from "./deeplink";
+import { folderOf } from "./pathsuggest";
+import { browserTabsKey, packTabs, tabsToOpen, type TabsMode } from "./browsertabs";
+import { mergeTabs, mergeWorkspace, sameItem } from "./wsmerge";
+import { makeSaver, Refused, type Saver } from "./saver";
+import { NoteView, nextNoteTitle, type DatasetNotesProps, type NoteLinks } from "./notes";
+import { anchorFor, noteIndex, type Anchor } from "./noterefs";
 
 /** A plausible table name for the "copy as INSERT" action.
  *
@@ -98,11 +105,27 @@ const downloadToml = (file: string, text: string) => {
   const url = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
   const a = document.createElement("a"); a.href = url; a.download = file; a.click(); URL.revokeObjectURL(url);
 };
+/** The least time between two looks at the server for someone else's changes. */
+const LOOK_EVERY_MS = 10_000;
+/** A workspace to hang a tab list on, for the functions that write tabs out of a document. */
+const NO_WORKSPACE: Workspace = { id: "", name: "", created_at_ms: 0, updated_at_ms: 0, connections: [], saved_queries: [], tabs: [] };
+/** What this browser holds under `key` (`browserTabsKey`), for a person whose tabs it keeps. */
+function tabsKeptInBrowser(key: string | null): string | null {
+  try { return key && localStorage.getItem(key); } catch { return null; }
+}
+/** Keep `tabs` here, made over the server's set at version `at` (`browsertabs.ts`). */
+function keepTabsInBrowser(key: string | null, tabs: WsTab[], at: number) {
+  try { if (key) localStorage.setItem(key, packTabs(tabs, at)); } catch { /* private mode: this session only */ }
+}
+/** The server took this person's tabs: the browser's copy is older now, and is not left behind. */
+function dropTabsInBrowser(key: string | null) {
+  try { if (key) localStorage.removeItem(key); } catch { /* nothing was stored */ }
+}
+
 /** What a manifest's download notice says to do next. */
 const dagpaneNext = (file: string, token: boolean) =>
   (token ? `Set ${TOKEN_ENV} to this server's token, then run ` : "Run ")
   + `dagpane run ${file} (a dagpane built with --features http) and open http://127.0.0.1:8787. Lakeleto must be running for it to read.`;
-const dirOf = (p: string) => { const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i > 0 ? p.slice(0, i) : "/data/warehouse"; };
 
 interface RunnerCfg { open: boolean; title: string; sharedSql: string | null; jobs: RunJob[]; }
 
@@ -158,6 +181,7 @@ export function Root() {
   return <><App key={generation} conn={conn} onConnect={() => setDialog(true)} />{dlg}</>;
 }
 
+const NO_RUNS: RunRecord[] = [];
 export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) {
   // Whether this connection's page is still the one shown: `Root` mounts an App per connection,
   // so a handler that awaits the server checks this before it acts on the answer.
@@ -173,13 +197,33 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [closedTabs, setClosedTabs] = useState<OpenTab[]>([]);
-  const [history, setHistory] = useState<RunRecord[]>([]);
+  // The past runs of one workspace, with whose they are: the last one's are never shown as this one's.
+  const [runsRead, setRunsRead] = useState<{ ws: string; runs: RunRecord[] } | null>(null);
+  const runsAsked = useRef(0);
+  const historyRead = runsRead && runsRead.ws === wsId ? runsRead.runs : null;
+  const history = historyRead ?? NO_RUNS;
   const [listing, setListing] = useState<import("./api").Listing | null>(null);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showHistory, setShowHistory] = useState(true);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [savedKey, setSavedKey] = useState<string | null>(null);
+  // Where this workspace's open tabs are kept (`selectWorkspace` decides):
+  // - "own": on the server, as this person's own, beside the document (protocol 1.16);
+  // - "doc": in the workspace document, as before 1.16, on a server that keeps none;
+  // - "browser": in this browser, for a person the server lets read the workspace but not
+  //   write to it. Their tabs are theirs all the same.
+  const [tabsMode, setTabsMode] = useState<TabsMode>("doc");
+  // The document's own `tabs`, carried through every save untouched while tabs are kept
+  // elsewhere: a client from before 1.16 on the same workspace still reads and writes them.
+  const docTabs = useRef<WsTab[]>([]);
+  // The workspace the two savers below were last loaded for. What is on screen is saved only
+  // while it is that workspace's.
+  const loadedId = useRef<string | null>(null);
+  // Counts the loads, so an answer to a request from before one is not taken for the workspace
+  // that is open now (or for the same one, opened again).
+  const loads = useRef(0);
+  const savingCount = useRef(0);
+  const lastTold = useRef(0);
   const [err, setErr] = useState<string | null>(null);
   // What is being named or asked where it shows, in place of a browser dialog: the workspace's name
   // or its deletion, a tab's title, and the name a SQL tab's query is saved under.
@@ -208,11 +252,249 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   const resolve = (s: string) => resolveVars(s, ws?.variables);
   const mutate = (fn: (w: Workspace) => Workspace) => setWs((w) => (w ? fn(w) : w));
 
-  // Content-only fingerprint (excludes timestamps/id) — the autosave trigger. Memoized so the
-  // full-workbench stringify runs only when ws/tabs actually change, not on every render.
-  const keyOf = (w: Workspace, ts: OpenTab[]) =>
-    JSON.stringify({ name: w.name, connections: w.connections, saved_queries: w.saved_queries, variables: w.variables || [], tabs: buildDoc(w, ts).tabs });
-  const contentKey = useMemo(() => (ws ? keyOf(ws, tabs) : null), [ws, tabs]);
+  /** A written-out document's content, without its id and timestamps: two documents that say
+   *  the same thing have the same key. */
+  const keyOfDoc = (d: Workspace) =>
+    JSON.stringify({ name: d.name, connections: d.connections, saved_queries: d.saved_queries, variables: d.variables || [], notes: d.notes, tabs: d.tabs });
+  /** The open tabs as they are saved. */
+  const tabsOf = (ts: OpenTab[]): WsTab[] => buildDoc(NO_WORKSPACE, ts).tabs;
+  /** Saved tabs as this app writes them: read and written back, so a tab the app merely
+   *  re-wrote compares equal to the one it loaded. */
+  const asAppTabs = (ts: WsTab[]): WsTab[] => tabsOf(docToTabs({ ...NO_WORKSPACE, tabs: ts }));
+  /** The workspace document as this app saves it: with its open tabs where they are kept in
+   *  it, and otherwise with the document's own `tabs` as they came. */
+  const docOf = (w: Workspace, ts: OpenTab[], mode: TabsMode): Workspace =>
+    ({ ...w, tabs: mode === "doc" ? tabsOf(ts) : docTabs.current });
+  // What is on screen now, for a save that runs after the render that started it.
+  const live = useRef({ ws, tabs, wsId, backend, activeId, tabsMode, caps: conn.caps });
+  live.current = { ws, tabs, wsId, backend, activeId, tabsMode, caps: conn.caps };
+  /** What is on screen, if it is the workspace the savers were loaded for. */
+  const onScreen = () => {
+    const n = live.current;
+    return n.ws && n.wsId && n.ws.id === loadedId.current && n.wsId === loadedId.current && n.backend ? { ...n, ws: n.ws, wsId: n.wsId, backend: n.backend } : null;
+  };
+  // The autosave triggers: one for the shared document, one for this person's tabs. Memoized so
+  // the stringify runs only when the workbench changes, not on every render.
+  const docKey = useMemo(() => (ws ? keyOfDoc(docOf(ws, tabs, tabsMode)) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ws, tabs, tabsMode]);
+  const tabsKey = useMemo(() => (ws && tabsMode !== "doc" ? JSON.stringify(tabsOf(tabs)) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ws, tabs, tabsMode]);
+
+  /** Put saved tabs on screen, in their order. A tab that is still mine keeps its object; one
+   *  that came from elsewhere is read from what was saved. Tabs that are never saved (a
+   *  launcher) stay, after the rest. */
+  const showTabs = (saved: WsTab[]) => {
+    const now = live.current;
+    const mine = new Map(now.tabs.map((t) => [t.id, t] as const));
+    const mineSaved = new Map(tabsOf(now.tabs).map((t) => [t.id, t] as const));
+    const fromSaved = new Map(docToTabs({ ...NO_WORKSPACE, tabs: saved }).map((t) => [t.id, t] as const));
+    const next: OpenTab[] = [];
+    for (const t of saved) {
+      const kept = mine.get(t.id);
+      const tab = kept && sameItem(mineSaved.get(t.id), t) ? kept : fromSaved.get(t.id);
+      if (tab) next.push(tab);
+    }
+    for (const t of now.tabs) if (!isKept(t)) next.push(t);
+    setTabs(next);
+    if (!next.some((t) => t.id === now.activeId)) setActiveId(next[0]?.id ?? null);
+  };
+  const busy = (on: boolean) => { savingCount.current += on ? 1 : -1; setSaving(savingCount.current > 0); };
+  const tell = (what: string, told: { incoming: boolean; clashes: string[] }) => {
+    if (!told.incoming && told.clashes.length === 0) return;
+    // Two people each typing in their own note merge at every pause. Say that the workspace
+    // changed once a minute at most; a clash is always said, since it names what to look at.
+    if (told.clashes.length === 0 && Date.now() - lastTold.current < 60_000) return;
+    lastTold.current = Date.now();
+    setNotice(what + (told.clashes.length > 0 ? ` Both sides changed ${told.clashes.join(", ")}: yours is the one kept.` : ""));
+  };
+  const setMode = (mode: TabsMode) => { live.current.tabsMode = mode; setTabsMode(mode); };
+
+  // The two things this app keeps on the server under a version, each saved by the same loop
+  // (`saver.ts`): one save at a time, naming the version last synced, and a refused save
+  // merged with what is on screen and sent again. Made once; they read the screen through
+  // `live`, so they never hold a render's values.
+  const savers = useRef<{ doc: Saver<Workspace>; tabs: Saver<WsTab[]> } | null>(null);
+  if (!savers.current) {
+    savers.current = {
+      doc: makeSaver<Workspace>({
+        read: () => { const n = onScreen(); return n ? docOf(n.ws, n.tabs, n.tabsMode) : null; },
+        async send(doc, version) {
+          const n = onScreen();
+          if (!n) throw new Error("the workspace is no longer open");
+          try { return (await n.backend.wsSave(n.wsId, doc, version)).updated_at_ms; }
+          catch (e) {
+            if (!(e instanceof SaveConflict)) throw e;
+            const theirs = live.current.tabsMode === "doc" ? { ...e.current, tabs: asAppTabs(e.current.tabs) } : e.current;
+            throw new Refused<Workspace>({ value: theirs, version: e.current.updated_at_ms });
+          }
+        },
+        merge: (base, mine, theirs) => { const m = mergeWorkspace(base, mine, theirs); return { value: m.doc, toSave: m.toSave, incoming: m.incoming, clashes: m.clashes }; },
+        show(doc, told) {
+          setWs((w) => (w && w.id === doc.id ? { ...w, name: doc.name, connections: doc.connections, saved_queries: doc.saved_queries, variables: doc.variables, notes: doc.notes } : w));
+          if (live.current.tabsMode === "doc") showTabs(doc.tabs); else docTabs.current = doc.tabs;
+          tell("This workspace was changed somewhere else while you had it open. Those changes are here now, with yours kept.", told);
+        },
+        same: (a, b) => keyOfDoc(a) === keyOfDoc(b),
+        failed: (m) => setErr("Save failed: " + m),
+        busy,
+        async fetch() {
+          const n = onScreen();
+          if (!n) throw new Error("the workspace is no longer open");
+          const w = await n.backend.wsGet(n.wsId);
+          return { value: live.current.tabsMode === "doc" ? { ...w, tabs: asAppTabs(w.tabs) } : w, version: w.updated_at_ms };
+        },
+      }),
+      tabs: makeSaver<WsTab[]>({
+        read: () => { const n = onScreen(); return n && n.tabsMode !== "doc" ? tabsOf(n.tabs) : null; },
+        async send(saved, version) {
+          const n = onScreen();
+          if (!n) throw new Error("the workspace is no longer open");
+          // The version stays the server's: it is what the browser's copy is made over.
+          const key = browserTabsKey(n.caps, n.wsId);
+          if (n.tabsMode === "browser" || !n.backend.wsSaveTabs) { keepTabsInBrowser(key, saved, version); return version; }
+          const load = loads.current;
+          try {
+            const at = (await n.backend.wsSaveTabs(n.wsId, saved, version)).updated_at_ms;
+            dropTabsInBrowser(key);
+            return at;
+          }
+          catch (e) {
+            if (e instanceof TabsConflict) throw new Refused<WsTab[]>({ value: asAppTabs(e.current.tabs ?? []), version: e.current.updated_at_ms });
+            const status = e instanceof ApiError ? e.status : undefined;
+            // Read-only here, by role or by a lapsed subscription (403, 402): the server takes
+            // no write from this person. Or it stopped keeping tabs per person (404, 405, 501):
+            // it reads through an older one now. Either way these tabs are theirs, so they stay
+            // in this browser. Not in the document, which everyone the workspace is shared with
+            // reads: a draft must not become public because a server was put back.
+            if (status !== undefined && [402, 403, 404, 405, 501].includes(status)) {
+              keepTabsInBrowser(key, saved, version);
+              // Where tabs are kept is the open workspace's: an answer about the one before
+              // must not change it.
+              if (loads.current === load) setMode("browser");
+              return version;
+            }
+            throw e;
+          }
+        },
+        merge: mergeTabs,
+        show(saved, told) {
+          showTabs(saved);
+          tell("Your open tabs were changed in another window. Those changes are here now, with this window's kept.", told);
+        },
+        same: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+        failed: (m) => setErr("Your open tabs were not saved: " + m),
+        busy,
+        async fetch() {
+          const n = onScreen();
+          if (!n || n.tabsMode !== "own" || !n.backend.wsTabs) throw new Error("tabs are not kept on the server here");
+          const set = await n.backend.wsTabs(n.wsId);
+          return { value: asAppTabs(set.tabs ?? []), version: set.updated_at_ms };
+        },
+      }),
+    };
+  }
+  const docSaver = savers.current.doc, tabsSaver = savers.current.tabs;
+
+  // ---- notes (protocol 1.17) ----
+  // Offered only where the server keeps them: a note written against one from before would be
+  // dropped by its next save, without a word.
+  const notesOffered = conn.mode === "sample" || protocolAtLeast(conn.caps.protocol, 1, 17);
+  const openNote = (n: WsNote) => {
+    const open = tabs.find((t) => t.kind === "note" && t.path === n.id);
+    if (open) { setActiveId(open.id); return; }
+    addTab(newNoteTab(n.id, n.title));
+  };
+  /** Start a note: an empty one, or one about a dataset or a column, titled for it. */
+  const newNote = (about?: { anchor: Anchor; title: string }) => {
+    if (!ws) return;
+    const now = Date.now();
+    const n: WsNote = { id: "note-" + newTabId(), title: about?.title ?? nextNoteTitle(ws.notes || []), body_md: "", created_at_ms: now, updated_at_ms: now, ...(about ? { anchors: [about.anchor] } : {}) };
+    mutate((w) => ({ ...w, notes: [...(w.notes || []), n] }));
+    openNote(n);
+  };
+  const patchNote = (id: string, p: Partial<WsNote>) => {
+    mutate((w) => ({ ...w, notes: (w.notes || []).map((n) => (n.id === id ? { ...n, ...p } : n)) }));
+  };
+  // What each note is about. Memoized: read again when a note, a source or a variable changes.
+  const index = useMemo(() => noteIndex({ connections: ws?.connections ?? [], notes: notesOffered ? ws?.notes : [] }, (s) => resolveVars(s, ws?.variables)),
+    [ws?.connections, ws?.notes, ws?.variables, notesOffered]);
+  /** The notes about a tab's dataset, for its Schema and Profile. */
+  const notesAbout = (t: OpenTab): DatasetNotesProps | undefined => {
+    if (!notesOffered || !ws) return undefined;
+    const add = (column?: string) => {
+      const anchor = anchorFor(ws.connections, t.connId, t.path, column);
+      const source = ("conn" in (anchor ?? {}) && ws.connections.find((c) => c.id === (anchor as { conn: string }).conn)?.label) || basename(t.path);
+      if (anchor) newNote({ anchor, title: column === undefined ? source : `${column} (${source})` });
+    };
+    return { about: index.dataset(t.connId, t.path), onOpen: openNote, onAdd: anchorFor(ws.connections, t.connId, t.path) ? add : null };
+  };
+  // A note's tab is titled as the note is, whoever renamed it and whenever.
+  useEffect(() => {
+    const titles = new Map((ws?.notes ?? []).map((n) => [n.id, n.title] as const));
+    const stale = (t: OpenTab) => t.kind === "note" && titles.has(t.path) && titles.get(t.path) !== t.title;
+    if (tabs.some(stale)) setTabs((ts) => ts.map((t) => (stale(t) ? { ...t, title: titles.get(t.path)! } : t)));
+  }, [ws?.notes, tabs]);
+  // ---- results in notes (`liveblocks.ts`) ----
+  // Kept for the open workspace, by what was asked, so two notes that show one query share its
+  // answer. Never saved: a note holds the question. Asked as a chart's layers are, through
+  // /v1/query, so running a note is not in the run history; and one after another, so a note of
+  // thirty charts is not thirty queries at once.
+  const [blockAnswers, setBlockAnswers] = useState<LiveAnswers>(new Map());
+  const blockQueue = useRef<Promise<void>>(Promise.resolve());
+  const blocksAsked = useRef(new Set<string>());
+  /** Ask for each of `asks` that is not being asked already, in turn, unless another workspace is
+   *  opened first, or another server is: what still waits is not sent to the one left. */
+  const askBlocks = (asks: { key: string; sig: string; ask: (be: Backend) => Promise<{ columns: Column[]; rows: Row[] }> }[]) => {
+    if (!backend) return;
+    const load = loads.current, be = backend;
+    const put = (key: string, sig: string, answer: LayerAnswer) => { if (loads.current === load) setBlockAnswers((m) => new Map(m).set(key, { sig, at: Date.now(), answer })); };
+    for (const a of asks) {
+      if (blocksAsked.current.has(a.key)) continue;
+      blocksAsked.current.add(a.key);
+      put(a.key, a.sig, { busy: true });
+      blockQueue.current = blockQueue.current.then(async () => {
+        if (loads.current !== load || !mounted.current) return;
+        try {
+          const r = await a.ask(be);
+          put(a.key, a.sig, { columns: r.columns, rows: r.rows.slice(0, LAYER_ROWS), longer: r.rows.length > LAYER_ROWS });
+        } catch (e) { put(a.key, a.sig, { error: (e as Error).message }); }
+        if (loads.current === load) blocksAsked.current.delete(a.key);
+      });
+    }
+  };
+  const loadBlockRun = useCallback((runId: string) => {
+    const id = live.current.wsId;
+    if (id) askBlocksNow.current([{ key: "r:" + runId, sig: "", ask: (be) => be.wsRunResult(id, runId, 0, LAYER_ROWS + 1) }]);
+  }, []);
+  const askBlocksNow = useRef(askBlocks);
+  askBlocksNow.current = askBlocks;
+  const resolveNow = useCallback((s: string) => resolveVars(s, ws?.variables), [ws?.variables]);
+  /** What a note's links into the workspace lead to. A link to something that is gone is drawn
+   *  as a broken one and leads nowhere. */
+  const noteLinks: NoteLinks = {
+    resolve(to) {
+      if (!ws) return null;
+      switch (to.kind) {
+        case "query": { const q = ws.saved_queries.find((x) => x.id === to.id); return q ? `saved query “${q.name}”` : null; }
+        case "conn": { const c = ws.connections.find((x) => x.id === to.id); return c ? `source “${c.label}”` + (to.column ? `, column ${to.column}` : "") : null; }
+        case "note": { const n = (ws.notes || []).find((x) => x.id === to.id); return n ? `note “${n.title}”` : null; }
+        case "run": { const r = history.find((x) => x.id === to.id); return r ? "a past run" + (r.cached ? "" : ", whose result is no longer kept") : null; }
+        case "table": return to.path;
+      }
+    },
+    follow(to) {
+      if (!ws) return;
+      switch (to.kind) {
+        case "query": { const q = ws.saved_queries.find((x) => x.id === to.id); if (q) openQuery(q); return; }
+        case "conn": { const c = ws.connections.find((x) => x.id === to.id); if (c) openConnection(c); return; }
+        case "note": { const n = (ws.notes || []).find((x) => x.id === to.id); if (n) openNote(n); return; }
+        case "run": { const r = history.find((x) => x.id === to.id); if (r) openRunResultTab(r); return; }
+        case "table": openPath(to.path); return;
+      }
+    },
+  };
 
   const patchTab = (id: string, p: Partial<OpenTab>) => setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, ...p } : t)));
   const addTab = (t: OpenTab) => { setTabs((ts) => [...ts, t]); setActiveId(t.id); };
@@ -224,13 +506,17 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     if (activeId === id) { const na = next[idx] || next[idx - 1] || next[0] || null; setActiveId(na ? na.id : null); }
     return next;
   }); };
-  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1]; addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false, layerAnswers: undefined }); return c.slice(0, -1); });
+  const reopenClosed = () => setClosedTabs((c) => { if (!c.length) return c; const t = c[c.length - 1];
+    // A note has one tab, which may be open again since.
+    if (t.kind === "note") { if (tabs.some((x) => x.id === t.id)) setActiveId(t.id); else addTab(newNoteTab(t.path, t.title)); return c.slice(0, -1); }
+    addTab({ ...t, id: newTabId(), sqlOut: null, sqlErr: null, sqlBusy: false, layerAnswers: undefined }); return c.slice(0, -1); });
   const renameTab = (id: string) => setRenamingTab(id);
   const finishTabRename = (id: string, typed: string | null) => {
     setRenamingTab(null);
     const t = tabs.find((x) => x.id === id); if (!t) return;
     const title = editedName(typed, t.title);
-    if (title !== t.title) patchTab(id, { title });
+    if (title === t.title) return;
+    if (t.kind === "note") patchNote(t.path, { title, updated_at_ms: Date.now() }); else patchTab(id, { title });
   };
   const duplicateTab = () => { if (active && active.kind === "data") addTab({ ...active, id: newTabId(), title: active.title + " copy", sqlOut: null, sqlErr: null, layerAnswers: undefined }); };
   const switchTab = (dir: number) => { if (!tabs.length) return; const i = Math.max(0, tabs.findIndex((t) => t.id === activeId)); setActiveId(tabs[(i + dir + tabs.length) % tabs.length].id); };
@@ -244,7 +530,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     return rest;
   });
 
-  const loadListingFor = (path: string) => backend && backend.list(dirOf(path)).then(setListing).catch(() => { /* ignore */ });
+  const loadListingFor = (path: string) => backend && backend.list(folderOf(path)).then(setListing).catch(() => { /* ignore */ });
   const openDir = (d: string) => backend && backend.list(d).then((l) => { setListing(l); setErr(null); }).catch((e) => setErr((e as Error).message));
 
   // A whole-database URI (a DB URI with no `?table=`) has no single grid to show — browse its
@@ -304,16 +590,41 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
 
   const loadHistory = async (id: string) => {
     if (!backend) return;
+    const asked = ++runsAsked.current;
     setHistoryBusy(true);
-    try { setHistory(await backend.wsHistory(id)); } catch { /* ignore */ } finally { setHistoryBusy(false); }
+    // The last read asked for is the one shown, whatever order the answers come in.
+    try { const runs = await backend.wsHistory(id); if (runsAsked.current === asked) setRunsRead({ ws: id, runs }); }
+    catch { /* ignore */ } finally { if (runsAsked.current === asked) setHistoryBusy(false); }
   };
 
   const selectWorkspace = async (id: string) => {
     if (!backend) return;
     try {
       const w = await backend.wsGet(id);
-      setWs(w); setWsId(id); setSavedKey(null); setCompareSel(null);
-      let t = docToTabs(w);
+      // This person's own tabs, where the server keeps them. A server that keeps none (before
+      // protocol 1.16, or over a store that has none) says 404 or 501, and the tabs are the
+      // document's, as they always were.
+      let set: TabSet | null = null;
+      if (backend.wsTabs) {
+        try { set = await backend.wsTabs(id); }
+        catch (e) { if (!(e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501))) throw e; }
+      }
+      // Never saved (`null`) is seeded once from what this browser kept for them, else from the
+      // document, so nobody starts empty the first time. Saved empty stays empty.
+      const { tabs: stored, defaults, mode, at } = tabsToOpen(set, tabsKeptInBrowser(browserTabsKey(conn.caps, id)), w.tabs);
+      docTabs.current = w.tabs;
+      loadedId.current = id;
+      loads.current++;
+      setMode(mode);
+      setWs(w); setWsId(id); setCompareSel(null);
+      setBlockAnswers(new Map()); blocksAsked.current = new Set(); blockQueue.current = Promise.resolve();
+      // A tab on a note that is gone, or that this server keeps no notes for, is not reopened.
+      let t = docToTabs({ ...w, tabs: stored }).filter((x) => x.kind !== "note" || (notesOffered && (w.notes ?? []).some((n) => n.id === x.path)));
+      const heldDoc = { value: mode === "doc" ? { ...w, tabs: asAppTabs(w.tabs) } : w, version: w.updated_at_ms };
+      const heldTabs = mode === "doc" ? null : { value: asAppTabs(set ? set.tabs ?? [] : stored), version: at };
+      // With no `saved` named, the first content on screen after this load counts as saved: what
+      // the load itself opens is not a change.
+      docSaver.reset(heldDoc); tabsSaver.reset(heldTabs);
       const conn0 = w.connections[0];
       // A deep link wins over whatever the workspace would open: the restored tabs stay, and the
       // linked source is the active one (its existing tab when it has one, else a new tab).
@@ -323,7 +634,8 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
         deepLink = null; dropDeepLink();
         // Autosave takes the first content after a load as already saved. Name the stored tabs as
         // that baseline instead, so a tab the link adds is a change and is saved like any other.
-        setSavedKey(keyOf(w, t));
+        docSaver.reset(heldDoc, { ...w, tabs: mode === "doc" ? tabsOf(t) : w.tabs });
+        tabsSaver.reset(heldTabs, tabsOf(t));
         if (isWholeDbUri(link)) {
           setTabs(t); setActiveId(t[0]?.id ?? null);
           backend.list(link).then(setListing).catch((e) => setErr((e as Error).message));
@@ -338,7 +650,8 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
       }
       // Auto-open the first connection as a grid — but NOT a whole-database URI (it has no single
       // table; browse its tables instead so we don't open a tab that errors).
-      if (t.length === 0 && conn0 && !isWholeDbUri(conn0.path)) t = [newDataTab(conn0.path, { connId: conn0.id })];
+      // Not for a person who closed every tab: theirs stays empty.
+      if (t.length === 0 && defaults && conn0 && !isWholeDbUri(conn0.path)) t = [newDataTab(conn0.path, { connId: conn0.id })];
       setTabs(t); setActiveId(t[0]?.id ?? null);
       if (t[0]) loadListingFor(t[0].path);
       else if (conn0 && isWholeDbUri(conn0.path)) { backend.list(conn0.path).then(setListing).catch(() => { /* ignore */ }); }
@@ -349,7 +662,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
           const l = await backend.list("");
           setListing(l);
           const first = l.entries.find((e) => e.kind === "file");
-          if (first) addTab(newDataTab(first.path));
+          if (first && defaults) addTab(newDataTab(first.path));
         } catch { /* no default listing */ }
       }
       loadHistory(id);
@@ -369,17 +682,37 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
 
   // Debounced autosave: persist the workbench whenever its content (not timestamps) changes.
   useEffect(() => {
-    if (!backend || !ws || !wsId || contentKey == null) return;
-    if (savedKey === null) { setSavedKey(contentKey); return; }
-    if (savedKey === contentKey) return;
-    const h = setTimeout(() => {
-      setSaving(true);
-      backend.wsSave(wsId, buildDoc(ws, tabs)).then((saved) => { setWs(saved); setSavedKey(contentKey); })
-        .catch((e) => setErr("Save failed: " + (e as Error).message)).finally(() => setSaving(false));
-    }, 700);
+    if (docKey == null || !docSaver.changed()) return;
+    const h = setTimeout(() => { void docSaver.save(); }, 700);
     return () => clearTimeout(h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contentKey]);
+  }, [docKey]);
+  // See what someone else changed without waiting for a save of one's own: on coming back to
+  // the window, and once a minute while it is in view. It goes through the savers, so it is a
+  // merge with what is on screen, never a reload over it. One request for the workspace, and
+  // one for this person's tabs where the server keeps them (their other window may have moved).
+  useEffect(() => {
+    let last = 0;
+    const look = () => {
+      if (document.visibilityState !== "visible" || Date.now() - last < LOOK_EVERY_MS) return;
+      last = Date.now();
+      void docSaver.pull();
+      if (live.current.tabsMode === "own") void tabsSaver.pull();
+    };
+    window.addEventListener("focus", look);
+    document.addEventListener("visibilitychange", look);
+    const timer = setInterval(look, 60_000);
+    return () => { window.removeEventListener("focus", look); document.removeEventListener("visibilitychange", look); clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // The same for this person's open tabs, where they are kept apart from the document: a tab
+  // opened, closed or typed in is theirs alone, and moves nothing anyone else's save names.
+  useEffect(() => {
+    if (tabsKey == null || !tabsSaver.changed()) return;
+    const h = setTimeout(() => { void tabsSaver.save(); }, 700);
+    return () => clearTimeout(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabsKey]);
 
   // Restore the per-workspace choice when a workspace is opened, and persist changes to it.
   const cacheKey = wsId ? "lakeleto.cacheResults." + wsId : null;
@@ -522,7 +855,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   };
   // The open tab's source, for a query that names none: a mart's tab has a directory no query
   // reads, and a launcher has none.
-  const activeSource = active && active.kind !== "mart" && active.kind !== "drift" ? active.path : "";
+  const activeSource = active && active.kind !== "mart" && active.kind !== "drift" && active.kind !== "note" ? active.path : "";
   const runFolder = (folder: string) => {
     if (!ws) return;
     const jobs: RunJob[] = ws.saved_queries.filter((q) => q.folder === folder).map((q) => {
@@ -608,10 +941,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     }
     try {
       // The dashboard reads the query as the server has it: save what is not saved yet first.
-      if (contentKey != null && savedKey !== contentKey) {
-        const saved = await backend.wsSave(wsId, buildDoc(ws, tabs));
-        setWs(saved); setSavedKey(contentKey);
-      }
+      if (docSaver.changed() && !(await docSaver.save())) return;
       // One row of the answer: the columns the chart is checked against, and proof it runs.
       const res = await backend.query({
         sql: resolve(q.sql), limit: 1,
@@ -746,6 +1076,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     ...(closedTabs.length ? [{ icon: "↺", label: "Reopen closed tab", hint: "Alt+R", run: reopenClosed }] : []),
     { icon: "⤓", label: "Export workspace", run: exportWorkspace },
     ...(ws?.connections || []).map((c) => ({ icon: "▤", label: c.label, hint: displayPath(c.path), run: () => openConnection(c) })),
+    ...(notesOffered ? ws?.notes || [] : []).map((n) => ({ icon: "✎", label: (n.folder ? n.folder + "/" : "") + n.title, hint: "note", run: () => openNote(n) })),
     ...(ws?.saved_queries || []).map((q) => ({ icon: "λ", label: (q.folder ? q.folder + "/" : "") + q.name, hint: q.sql.replace(/\s+/g, " "), run: () => openQuery(q) })),
     ...(listing && driftOffered ? [{ icon: "≋", label: "Schema drift of this folder", hint: displayPath(listing.dir), run: () => openDrift(listing.dir) }] : []),
     ...(listing?.entries || []).map((e) => (e.kind === "dir" && e.format === "mart" && martsOffered
@@ -791,7 +1122,8 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
           <Sidebar ws={ws} listing={listing} mutate={mutate}
             onOpenConnection={openConnection} onOpenQuery={openQuery} onRunFolder={runFolder}
             onOpenFile={(p) => openPath(p)} onOpenDir={openDir} onOpenMart={martsOffered ? openMart : undefined} onOpenDrift={driftOffered ? openDrift : undefined}
-            onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined} />
+            onOpenInDagpane={dagpaneOffered ? openInDagpane : undefined}
+            onOpenNote={notesOffered ? openNote : undefined} onNewNote={notesOffered ? () => newNote() : undefined} noteIndex={index} />
         )}
 
         {active ? (
@@ -800,6 +1132,11 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
               onOpenPath={(p) => launcherOpenPath(active.id, p)}
               onNewQuery={(c) => launcherNewQuery(active.id, c)}
               onBrowse={() => setPaletteOpen(true)} list={backend ? (d) => backend.list(d) : undefined} />
+          ) : active.kind === "note" ? (
+            ws ? <NoteView key={active.id} note={(ws.notes || []).find((n) => n.id === active.path) ?? null} ws={ws}
+              onPatch={(p) => patchNote(active.path, p)} links={noteLinks} linkedFrom={index.notes.get(active.path) ?? []} onOpen={openNote}
+              live={{ ws, resolve: resolveNow, history: historyRead, answers: blockAnswers, onLoad: loadBlockRun,
+                onRun: backend ? (jobs) => askBlocks(jobs.map((j) => ({ key: j.key, sig: j.sig, ask: (be) => be.query(j.req) }))) : undefined }} /> : null
           ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
               onOpen={(p, title) => openWithoutBrowsing(p, title)} onDiff={(p, title, baseline) => openWithoutBrowsing(p, title, baseline)}
               onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />
@@ -811,7 +1148,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
                 tableName={newTableNameFor(active.run?.source_path ?? active.path)} tableHint={tableNameHint}
                 onPatch={(p) => patchTab(active.id, p)} />
               : <TableView key={active.id} backend={conn.backend} conn={conn} tab={active} onPatch={(p) => patchTab(active.id, p)} onRunSql={(sql) => runSql(active.id, sql)} sqlAvailable={sqlAvailable} canDiff={canDiff} canLineage={canLineage} resolve={resolve} onOpenRow={(row) => setDetailRow({ row, path: active.path })}
-                  onDrift={driftOffered ? openDrift : undefined}
+                  onDrift={driftOffered ? openDrift : undefined} notes={notesAbout(active)}
                   layers={ws ? { queries: ws.saved_queries.map((q) => ({ id: q.id, name: q.name })), answers: active.layerAnswers ?? {}, onRun: (ids) => runLayers(active.id, ids) } : undefined}
                   onSaveAsTable={conn.caps.writes && backend?.createTable ? (name) => saveSqlAsTable(active, name) : undefined}
                   tableName={newTableNameFor(active.path)} tableHint={tableNameHint} />

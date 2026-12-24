@@ -390,8 +390,9 @@ fn count_values(
     let printable = crate::zone::printable(array)?;
     let format = ArrayFormatter::try_new(printable.as_ref(), &FormatOptions::default())
         .map_err(EngineError::arrow)?;
+    let nulls = printable.logical_nulls();
     for row in 0..printable.len() {
-        if printable.is_null(row) {
+        if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
             continue;
         }
         counts.n += 1;
