@@ -403,7 +403,20 @@ both numbers match, both copies hold the same rows, and no row has left either.
   has columns of its own beside them, such as a log position. They are digested too unless
   `--columns` leaves them out, and then the numbers differ over the same rows.
 - **What it reads:** any file, folder or lakehouse table this machine reads. A database's own table
-  is the database's to compute.
+  is the database's to compute. A text file, such as a CSV or a JSON file, is read twice: for what types
+  its columns have, and then for the rows. A JSON file with a whole number past 2^63 is read once more.
+- **What a CSV cannot say is not seen:** `007` and `7` are one number, and an empty field is a null,
+  in quotes or not. Of a JSON file, `1` and `"1"` are the same in a column that has text too, or a
+  whole number past 2^63.
+- **Of a folder of CSV files, each has the same columns in the same order**, or it is refused.
+- **A whole number past 2^63 in a CSV or a JSON file is compared as text**, with every digit, and so is
+  the rest of its column: there `1e20` and `100000000000000000000` are two values. Against a column of
+  numbers, such as a `UBIGINT` in Parquet, it is refused.
+- **A column with a decimal point in one row is of floats**, in a CSV as in a JSON file, and so is one with an
+  exponent. Two whole numbers past 2^53 in it that are next to each other can be one value.
+- **An agent asks for two tables at once**, by the `checksum` tool of
+  [`lakeleto mcp`](#10-example--let-an-ai-agent-read-your-tables-mcp). That reads both, so it writes each column in
+  one form for the two of them, and a `decimal(9,2)` and a CSV's float compare.
 
 **An Iceberg, Delta or DuckLake table that is checked again and again** need not be read in full.
 `--state` keeps the sum of each data file, and the next run opens only the files whose sum it does not
@@ -1406,7 +1419,7 @@ open), in any of the files above:
 ```
 
 Then ask in plain words — *"what's in orders.parquet?"*, *"which cities have the
-most orders?"* — and the agent picks the tools:
+most orders?"*, *"is the export the same as the table?"* — and the agent picks the tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -1415,6 +1428,7 @@ most orders?"* — and the agent picks the tools:
 | `preview` | Rows, from any `offset`, optionally only some `columns`. |
 | `profile` | For each column: null count and fraction, distinct values, min, max and samples, from a scan of up to `scan` rows. A column's distribution is left out, so a wide table's columns fit the reply. |
 | `query` | One read-only SQL statement over the tables it names (`path` is the table `t`). Anything that writes is refused. |
+| `checksum` | Whether two tables hold the same rows, in any two formats: `path` and `against`. It returns two counts and two sums, and no row ([what they are](#do-two-stores-hold-the-same-rows-checksum)). |
 | `catalog_ls` | The configured Iceberg REST catalogs, their namespaces and their tables. |
 
 What keeps it in bounds:

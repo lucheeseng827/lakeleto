@@ -679,8 +679,8 @@ pub enum Cmd {
     },
 
     /// Let an AI agent read your tables over the Model Context Protocol, on stdin and stdout:
-    /// the tools `list`, `describe`, `preview`, `profile`, `query` and `catalog_ls`, all
-    /// read-only. An MCP client starts this command itself. Needs `--features mcp`.
+    /// the tools `list`, `describe`, `preview`, `profile`, `query`, `checksum` and `catalog_ls`,
+    /// all read-only. An MCP client starts this command itself. Needs `--features mcp`.
     #[cfg(feature = "mcp")]
     Mcp {
         /// Read only under this directory: anything outside it, and every object-store,

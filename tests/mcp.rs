@@ -275,6 +275,19 @@ fn query_over_stdio_is_read_only() {
     assert!(server.close().success());
 }
 
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_over_stdio_compares_a_csv_with_a_parquet_file() {
+    let f = fixture();
+    let mut server = Server::start(&f.home, &["--root", f.root.to_str().unwrap()]);
+    let both = json!({ "path": "orders.parquet", "against": "orders.csv" });
+    let (is_error, out) = server.call("checksum", both);
+    assert!(!is_error, "{out}");
+    assert_eq!(out["same"], json!(true), "{out}");
+    assert_eq!(out["row_count"], json!(1000));
+    assert!(server.close().success());
+}
+
 #[test]
 fn a_bad_root_fails_at_startup() {
     let f = fixture();

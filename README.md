@@ -497,6 +497,7 @@ client starts it and talks to it on stdin and stdout, and everything it can do i
 | `preview` | Rows, from any offset, optionally only some columns. |
 | `profile` | Per-column null %, distinct count, min/max and samples, from a bounded scan. |
 | `query` | One read-only SQL statement (`SELECT` / `WITH` / `EXPLAIN`) over the tables it names. Writes are refused. Needs `sql`, or a database driver for a database's own SQL. |
+| `checksum` | Whether two tables hold the same rows, in any two formats, without returning one: a CSV against a Parquet file, a table against its copy. Needs `sql`. |
 | `catalog_ls` | The configured Iceberg REST catalogs, their namespaces and their tables. Needs `catalog`. |
 
 ```bash

@@ -13,10 +13,10 @@
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::file_format::options::ArrowReadOptions;
-use datafusion::datasource::listing::ListingTable;
+use datafusion::datasource::listing::{ListingTable, ListingTableUrl};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::ExecutionPlan;
@@ -25,12 +25,13 @@ use datafusion::prelude::{
 };
 // `StreamExt::next` on the DataFusion batch stream — the streaming query path pulls one batch at a
 // time rather than collecting.
+use datafusion::object_store::{GetResultPayload, ObjectStoreExt};
 use datafusion::sql::parser::{DFParser, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use self::positioned::Positioned;
-use self::streamed::{retrying, At, Streams};
+use self::streamed::{retrying, retrying_with, At, Streams};
 use super::flatten::{leaves, Leaf};
 use super::{
     build_table_schema, profile_columns, profile_columns_with, truncate_batches, Capabilities,
@@ -40,7 +41,9 @@ use super::{
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::format::codec::{Decompressed, Stored};
-use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
+use crate::format::csv::CSV;
+use crate::format::{until_cancelled, FormatReader, Input, RemoteObject, SqlSupport};
+use crate::row_digest::folded;
 use crate::source::{Flatten, Format, Source};
 
 #[cfg(any(feature = "iceberg", feature = "delta"))]
@@ -401,6 +404,28 @@ impl DataFusionEngine {
         reader.reads_natively(Input::File(&source.path))
     }
 
+    /// The types of every row of a delimited file, or object, as its reader has them. `None` of
+    /// several files, which are for [`whole_files_schema`].
+    fn whole_schema(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        reader: &dyn FormatReader,
+    ) -> Result<Option<SchemaRef>> {
+        let local = self.local_reader();
+        let opts = local.read_options(source);
+        if source.is_remote() {
+            let object = self.remote_object(ctx, source)?;
+            let input = Input::Object(object.as_ref());
+            return reader.whole_schema(ctx, input, &opts).map(Some);
+        }
+        if !source.path.is_file() {
+            return Ok(None);
+        }
+        let input = Input::File(&source.path);
+        reader.whole_schema(ctx, input, &opts).map(Some)
+    }
+
     /// Without the `object-store` feature there is no store to look an object up in.
     #[cfg(not(feature = "object-store"))]
     fn remote_object(
@@ -456,7 +481,7 @@ impl DataFusionEngine {
                 .and_then(|reader| reader.passes())
                 .ok_or_else(|| EngineError::unsupported_format(table.source.format, "sql"))?;
             let at = member_at(&table.source.path, member)?;
-            streamed::register(session, table, pass, at, streams)?;
+            streamed::register(ctx, session, table, pass, at, streams)?;
             return match table.source.flatten {
                 Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
                 None => Ok(()),
@@ -493,7 +518,7 @@ impl DataFusionEngine {
                 }
                 None => At::File(table.source.path.clone()),
             };
-            streamed::register(session, table, pass, at, streams)?;
+            streamed::register(ctx, session, table, pass, at, streams)?;
             return match table.source.flatten {
                 Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
                 None => Ok(()),
@@ -566,6 +591,21 @@ impl DataFusionEngine {
             Some(ext) if !one => format!(".{}", ext.to_string_lossy()),
             _ => String::new(),
         };
+        let whole = match reader {
+            Some(reader)
+                if streams.is_whole()
+                    && matches!(table.source.format, Format::Csv | Format::Tsv) =>
+            {
+                match self.whole_schema(ctx, &table.source, reader)? {
+                    None => {
+                        let delimiter = table.source.format.delimiter();
+                        whole_files_schema(ctx, session, &path, &ext, delimiter)?
+                    }
+                    found => found,
+                }
+            }
+            _ => None,
+        };
         // Registration lists the table's files, which for a wide prefix is itself real I/O —
         // so it is guarded too, not just the query that follows.
         runtime().block_on(guarded(ctx, async {
@@ -587,9 +627,12 @@ impl DataFusionEngine {
                     .register_csv(
                         &table.name,
                         &path,
-                        CsvReadOptions::default()
-                            .delimiter(table.source.format.delimiter())
-                            .file_extension(&ext),
+                        CsvReadOptions {
+                            schema: whole.as_deref(),
+                            ..CsvReadOptions::default()
+                        }
+                        .delimiter(table.source.format.delimiter())
+                        .file_extension(&ext),
                     )
                     .await
                     .map_err(|e| EngineError::Query(e.to_string())),
@@ -1152,6 +1195,28 @@ impl Engine for DataFusionEngine {
         })
     }
 
+    fn every_row(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        only: &[String],
+    ) -> Result<RowStream> {
+        let table = NamedSource {
+            name: "t".to_string(),
+            source: source.clone(),
+        };
+        retrying_with(Streams::whole, ctx, |streams| {
+            let session = self.session_with(ctx, std::slice::from_ref(&table), streams)?;
+            let columns = runtime().block_on(guarded(ctx, async {
+                let table = session.table("t").await;
+                table.map_err(|e| EngineError::Query(e.to_string()))
+            }))?;
+            let names = named(columns.schema().as_arrow(), only)?;
+            let sql = format!("SELECT {} FROM t", names.join(", "));
+            Self::rows_in(ctx, session, &sql, None)
+        })
+    }
+
     /// [`Engine::query_stream`] planned on one partition ([`DataFusionEngine::one_partition`]):
     /// a file's rows front to back, and a table of several files one file after another, in the
     /// order its plan lists them (a directory's by path, an Iceberg or Delta table's by its
@@ -1235,6 +1300,16 @@ impl DataFusionEngine {
         if in_order {
             self.one_partition(ctx, &session)?;
         }
+        Self::rows_in(ctx, session, sql, cap)
+    }
+
+    /// The rows of `sql` over the tables of `session`, at most `cap` of them, a batch at a time.
+    fn rows_in(
+        ctx: &RequestContext,
+        session: SessionContext,
+        sql: &str,
+        cap: Option<usize>,
+    ) -> Result<RowStream> {
         let (schema, mut stream) = runtime().block_on(guarded(ctx, async {
             let (schema, plan, task) = physical(&session, sql, cap).await?;
             let stream = datafusion::physical_plan::execute_stream(plan, task)
@@ -1638,6 +1713,113 @@ fn unused_name(taken: &[String], what: &str) -> String {
         name.push('_');
     }
     name
+}
+
+/// The types of every row of the delimited files that DataFusion lists at `path`: `None` of no file.
+///
+/// The files must have the same columns in the same order. DataFusion takes the names of all of them
+/// together and then a value by its place, so of `a,b` and `b,a` it gives one file's values the
+/// other's names.
+fn whole_files_schema(
+    ctx: &RequestContext,
+    session: &SessionContext,
+    path: &str,
+    ext: &str,
+    delimiter: u8,
+) -> Result<Option<SchemaRef>> {
+    let query = |e: datafusion::error::DataFusionError| EngineError::Query(e.to_string());
+    let state = session.state();
+    let url = ListingTableUrl::parse(path).map_err(query)?;
+    let store = state.runtime_env().object_store(&url).map_err(query)?;
+    let files: Vec<_> = runtime().block_on(guarded(ctx, async {
+        let files = url.list_all_files(&state, store.as_ref(), ext).await;
+        files.map_err(query)?.try_collect().await.map_err(query)
+    }))?;
+    let mut whole: Option<(String, Vec<Field>)> = None;
+    for file in files.into_iter().filter(|file| file.size > 0) {
+        let name = file.location.filename().unwrap_or_default().to_string();
+        let got = async { store.get(&file.location).await.map_err(|e| query(e.into())) };
+        let got = runtime().block_on(guarded(ctx, got))?;
+        // As a file by itself is read. DataFusion's own way takes a file in parts, and one whose parts have
+        // times of other precisions for text.
+        let GetResultPayload::File(text, _) = got.payload else {
+            // A prefix in a store is not read as one table of CSV files.
+            return Err(EngineError::Query(format!(
+                "{name} is no file of this machine"
+            )));
+        };
+        let text = until_cancelled(ctx, text);
+        let schema = CSV.infer_from(text, usize::MAX, delimiter);
+        let schema = schema.map_err(|e| ctx.check().err().unwrap_or(e))?;
+        let Some((first, columns)) = &mut whole else {
+            let columns = schema.fields().iter().map(|f| f.as_ref().clone());
+            whole = Some((name, columns.collect()));
+            continue;
+        };
+        let count = columns.len().max(schema.fields().len());
+        for at in 0..count {
+            let one = columns.get(at).map(|f| f.name().as_str());
+            let other = schema.fields().get(at).map(|f| f.name().as_str());
+            if one != other {
+                let said = |name: Option<&str>| name.map_or("nothing".into(), |n| format!("`{n}`"));
+                return Err(EngineError::Query(format!(
+                    "the files are not of one table: column {} is {} in {first} and {} in {name}. \
+                     Each needs the same columns in the same order",
+                    at + 1,
+                    said(one),
+                    said(other)
+                )));
+            }
+        }
+        for (column, other) in columns.iter_mut().zip(schema.fields()) {
+            let both = either(column.data_type(), other.data_type());
+            *column = column.clone().with_data_type(both);
+        }
+    }
+    Ok(whole.map(|(_, columns)| Arc::new(Schema::new(columns))))
+}
+
+/// The type of a CSV's column that has values of both, as it is for one file that has both.
+fn either(one: &DataType, other: &DataType) -> DataType {
+    use DataType::{Date32, Float64, Int64, Null, Timestamp, Utf8};
+    let finer = |a: &TimeUnit, b: &TimeUnit| *a.max(b);
+    match (one, other) {
+        (a, b) if a == b => a.clone(),
+        (Null, a) | (a, Null) => a.clone(),
+        (Int64, Float64) | (Float64, Int64) => Float64,
+        (Date32, Timestamp(unit, None)) | (Timestamp(unit, None), Date32) => Timestamp(*unit, None),
+        (Timestamp(a, None), Timestamp(b, None)) => Timestamp(finer(a, b), None),
+        _ => Utf8,
+    }
+}
+
+/// The columns of `schema` that `only` names, quoted, or all of them when it names none. A column goes
+/// by its name in any case, but where two differ in nothing else.
+fn named(schema: &Schema, only: &[String]) -> Result<Vec<String>> {
+    if only.is_empty() {
+        return Ok(vec!["*".to_string()]);
+    }
+    let fields = || schema.fields().iter().map(|f| f.name());
+    let one = |name: &String| {
+        if let Some(it) = fields().find(|f| *f == name) {
+            return Ok(quote_ident(it));
+        }
+        let mut alike = fields().filter(|f| folded(f) == folded(name));
+        match (alike.next(), alike.next()) {
+            (Some(it), None) => Ok(quote_ident(it)),
+            (Some(a), Some(b)) => Err(EngineError::Query(format!(
+                "the column `{name}` could be `{a}` or `{b}`"
+            ))),
+            (None, _) => Err(EngineError::Query(format!(
+                "no column is named `{name}`; the table has {}",
+                fields()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    };
+    only.iter().map(one).collect()
 }
 
 /// `"ident"` with embedded quotes doubled — safe SQL identifier quoting.

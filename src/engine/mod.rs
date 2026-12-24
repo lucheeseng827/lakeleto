@@ -588,6 +588,25 @@ pub trait Engine: Send + Sync {
         Ok(TableFiles::default())
     }
 
+    /// Every row of `source`, over `only` those columns when any is named, each value as it is
+    /// written: where [`Engine::query_stream`] takes a CSV's types from its first rows, and cuts a
+    /// later value to them, this takes them from all. Default: refused, as by an engine that is not
+    /// asked for every row but by a query, whose rows it may have a limit on.
+    fn every_row(
+        &self,
+        _ctx: &RequestContext,
+        source: &Source,
+        _only: &[String],
+    ) -> Result<RowStream> {
+        Err(EngineError::UnsupportedOperation {
+            engine: self.name().to_string(),
+            op: format!("read every row of {}", source.display()),
+            hint: "a checksum is of every row, and is taken where the table is read: on a machine \
+                   that reads it, with `--engine sql`"
+                .to_string(),
+        })
+    }
+
     /// `source` as it was at snapshot `at`, or as it is now when `None`, described by its
     /// metadata alone: for `diff` of a snapshot ([`crate::snapshot`]). Only a table format keeps
     /// metadata of its own, so only Iceberg and Delta tables have one. Default: refused, for an

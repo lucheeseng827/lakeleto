@@ -218,7 +218,7 @@ concurrently, up to 16 at once (one more is refused as `busy`); `notifications/c
 one, and `ping` is answered during a long call.
 
 `tools/list` offers only what the build and flags can run: `query` needs `sql` (or a database
-driver, for a database's own SQL), and `catalog_ls`
+driver, for a database's own SQL), `checksum` needs `sql`, on the machine that has the tables, and `catalog_ls`
 needs `catalog` and no `--root`. A result is one text item holding compact JSON. Rows are arrays in
 the order of `columns`, with `null` for a null cell. A result that was cut has `"truncated": true`
 and a `note`.
@@ -230,6 +230,7 @@ and a `note`.
 | `preview` | `path`; `rows` (default 20), `offset`, `columns`; `format`, `json_path` | `offset`, `row_count` (when known), `columns`, `rows`. |
 | `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …), without a column's distribution, so the reply's byte cap is spent on columns. |
 | `query` | `sql`; `path` (the table `t`) and/or `tables` (`[{name, path, format?, json_path?}]`); `rows` (default 100) | `columns`, `rows`. One `SELECT`, `WITH` or `EXPLAIN` statement; a database URI's SQL runs on the database. |
+| `checksum` | `path`; `against`; `columns`; `format`, `json_path`, and `against_format`, `against_json_path` | `source`, `row_count`, `sum`, `spec`, `digest`, `columns` (`name`, `form`), as [`checksum`](GUIDE.md#do-two-stores-hold-the-same-rows-checksum) gives them. With `against`: `same`, and `against` (`source`, `row_count`, `sum`), each column written in one form for both. Where one of them has a column alone, `same` is `false`, and `same_in_shared_columns`, `only_in_path` and `only_in_against` say the rest. Reads every row of both, and a text file (CSV, JSON and the like) twice: for the types of its columns, then for its rows. |
 | `catalog_ls` | `reference` (default `catalog://`) | At `catalog://`, `catalogs` (`name`, `type`, `uri`, `reference`), from configuration with no network call; below it, `entries` (`name`, `kind`: `namespace`\|`table`, `reference`). |
 
 A refused or failed call is a result with `"isError": true` and the text
@@ -253,8 +254,10 @@ since the transport answers every request.
   taken from the root, as over stdio and on every route.
 - **Limits.** Those of `lakeleto mcp` when no flag is given: 1,000 rows and 32 KiB of JSON a call,
   and a 30-second deadline. `profile` scans the server's `--default-scan`. Eight calls run at
-  once, and a ninth is answered `busy`. A `query` also takes one of the server's places for
-  queries, waiting up to 10 seconds, so an agent runs no more SQL at once than the web app may.
+  once, and a ninth is answered `busy`. A `query` and a `checksum` also take one of the server's
+  places for queries, waiting up to 10 seconds, so an agent runs no more calls of
+  SQL at once than the web app may. A `checksum` with `against` reads its two tables at the same time
+  in its one place.
 - **One message per request.** The body is one JSON-RPC message, as `Content-Type:
   application/json` (`415` otherwise). A request is answered `200` with its JSON-RPC response as
   `application/json`. A notification or a response is accepted `202` with no body. A message

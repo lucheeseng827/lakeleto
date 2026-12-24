@@ -12,7 +12,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   each data file's sum under a digest of all that it follows from, and no value, name or path of the table's
   ([guide](docs/GUIDE.md#do-two-stores-hold-the-same-rows-checksum)). `-o json` has `files`, with how
   many there are and how many were read.
-
+- **An agent can ask whether two tables hold the same rows:** `checksum`, a tool of `lakeleto mcp` and of
+  `POST /v1/mcp`. It takes `path` and `against`, of any two formats, and answers `same` with each one's
+  row count and sum, and no row. Each column is written in one form for both, so a `decimal(9,2)`
+  compares with a CSV's float. It reads every row of both, within the call's deadline.
+- **`lakeleto checksum --columns` takes a column's name in any capitals**, as the spec compares names,
+  unless two columns differ in nothing else.
 - **Notes.** A workspace holds notes: Markdown written beside the queries, about what a result
   shows and why (protocol `1.17`).
   - **In the web app:** a Notes section in the sidebar, grouped by folder as saved queries
@@ -82,6 +87,19 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     file with such a value no longer differs from the table it was copied from.
   - A capital letter past Z in a column's name. Only A to Z are lower-cased now, so `É` and `é` are
     two columns, as they are to Postgres and DuckDB.
+- **`lakeleto checksum` sees every value of a CSV or JSON file.** It took a column's type from the first
+  rows, 1,000 of a CSV and 20,000 of a JSON file, and cut what came after to it: a time's milliseconds
+  where the first times had none, and a JSON field that no record had so far. Two files that differed
+  only there had one sum. It now reads the file through for its types first, so such a file is read
+  twice, and the sum of one that has such values is another. `query` still goes by the first rows.
+- **`lakeleto checksum` takes a CSV's column that has no value**, in all rows or in the first ones. It was
+  refused as of no type.
+- **`lakeleto checksum` refuses a folder of CSV files whose columns are not the same in each, in the same
+  order.** It read a file's values by their place under the names of another file, and gave the sum of
+  rows that are in neither. `query` still reads such a folder so.
+- **`lakeleto checksum` sees every digit of a JSON file's whole numbers past 2^63**, such as large ids. They
+  were read as floats, and two that are next to each other had one sum. They are compared as text, as
+  a CSV's are.
 - **`lakeleto checksum` refuses an infinite date or timestamp.** Arrow and Parquet have none, and
   DuckDB writes one as the largest number of the type. It was summed as that number, a day in the
   year 5881580, where a database refuses it. In a column of nanoseconds that number is also

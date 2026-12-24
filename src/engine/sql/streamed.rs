@@ -59,10 +59,25 @@ struct Attempt {
     widened: Arc<AtomicBool>,
     /// The query failed to plan for a reason a column's type could explain.
     unplanned: AtomicBool,
+    /// Each table is registered with the types of all its rows, and not of a sample.
+    whole: bool,
     tables: Mutex<Vec<Arc<TablePass>>>,
 }
 
 impl Streams {
+    /// Of a query that must not have a value cut to the types of its file's first rows. Each file
+    /// whose format has no types is read once more, for them.
+    pub(super) fn whole() -> Self {
+        Streams(Arc::new(Attempt {
+            whole: true,
+            ..Attempt::default()
+        }))
+    }
+
+    pub(super) fn is_whole(&self) -> bool {
+        self.0.whole
+    }
+
     /// A session whose planning failures these streams hear of ([`planning_failed`]), its
     /// operators holding at most what `memory` allows.
     pub(super) fn session(&self, memory: &SqlMemory) -> Result<SessionContext> {
@@ -130,10 +145,19 @@ impl Streams {
 /// that failed because a pass went past `--max-decompressed`, or because its operators were
 /// refused memory past `--sql-memory`, fails as `TooLarge`.
 pub(super) fn retrying<T>(ctx: &RequestContext, op: impl Fn(&Streams) -> Result<T>) -> Result<T> {
-    let streams = Streams::default();
+    retrying_with(Streams::default, ctx, op)
+}
+
+/// [`retrying`], each time over the streams that `new` makes.
+pub(super) fn retrying_with<T>(
+    new: fn() -> Streams,
+    ctx: &RequestContext,
+    op: impl Fn(&Streams) -> Result<T>,
+) -> Result<T> {
+    let streams = new();
     match op(&streams) {
         Err(_) if streams.widened(ctx) => {
-            let again = Streams::default();
+            let again = new();
             op(&again).map_err(|e| or_out_of_memory(again.or_too_large(e)))
         }
         done => done.map_err(|e| or_out_of_memory(streams.or_too_large(e))),
@@ -209,6 +233,7 @@ impl std::fmt::Display for At {
 /// Register `table` as a table read in passes by `pass` from `at`, its file or its object, with
 /// the schema a grid read of it has. Its rows are not read here.
 pub(super) fn register(
+    ctx: &RequestContext,
     session: &SessionContext,
     table: &NamedSource,
     pass: PassFn,
@@ -218,10 +243,12 @@ pub(super) fn register(
     let reader = crate::format::reader(table.source.format)
         .ok_or_else(|| EngineError::unsupported_format(table.source.format, "sql"))?;
     let opts = LocalReaderEngine::default().read_options(&table.source);
-    let schema = reader
-        .schema(at.input(), &opts)
-        .map_err(|e| at.or_too_large(e))?
-        .schema;
+    let schema = if streams.is_whole() {
+        reader.whole_schema(ctx, at.input(), &opts)
+    } else {
+        reader.schema(at.input(), &opts).map(|found| found.schema)
+    };
+    let schema = schema.map_err(|e| at.or_too_large(e))?;
     let file = Arc::new(TablePass {
         pass,
         at,

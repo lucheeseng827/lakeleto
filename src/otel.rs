@@ -876,6 +876,17 @@ impl Engine for Traced {
         })
     }
 
+    fn every_row(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        only: &[String],
+    ) -> Result<RowStream> {
+        self.stream(ctx, "every_row", |ctx| {
+            self.inner.every_row(ctx, source, only)
+        })
+    }
+
     fn streams_incrementally(&self) -> bool {
         self.inner.streams_incrementally()
     }

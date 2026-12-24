@@ -21,8 +21,8 @@ use arrow_schema::{ArrowError, SchemaRef};
 
 use super::dialect::{self, Dialect, Mode};
 use super::{
-    batch_size_for, collect, Cache, FileSchema, FormatReader, Input, Pass, PassFn, ReadOptions,
-    SqlSupport, Version,
+    batch_size_for, collect, until_cancelled, Cache, FileSchema, FormatReader, Input, Pass, PassFn,
+    ReadOptions, SqlSupport, Version,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -269,7 +269,7 @@ impl Delimited {
     }
 
     /// The schema of the first `rows` rows read from `r`, split on `delimiter`.
-    fn infer_from(&self, r: impl Read, rows: usize, delimiter: u8) -> Result<SchemaRef> {
+    pub(crate) fn infer_from(&self, r: impl Read, rows: usize, delimiter: u8) -> Result<SchemaRef> {
         let (schema, _) = Self::arrow_dialect(delimiter)
             .infer_schema(r, Some(rows))
             .map_err(EngineError::arrow)?;
@@ -420,6 +420,17 @@ impl FormatReader for Delimited {
 
     fn compressible(&self) -> bool {
         true
+    }
+
+    fn whole_schema(
+        &self,
+        ctx: &RequestContext,
+        input: Input<'_>,
+        _opts: &ReadOptions<'_>,
+    ) -> Result<SchemaRef> {
+        let (text, delimiter, _) = self.text(input)?;
+        self.infer_from(until_cancelled(ctx, text), usize::MAX, delimiter)
+            .map_err(|e| ctx.check().err().unwrap_or(e))
     }
 
     fn schema(&self, input: Input<'_>, opts: &ReadOptions<'_>) -> Result<FileSchema> {

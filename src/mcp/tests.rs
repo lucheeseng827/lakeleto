@@ -271,6 +271,11 @@ fn tools_list_offers_what_this_build_and_root_can_run() {
         feature = "mysql"
     ));
     assert_eq!(open.contains(&"query".to_string()), queryable);
+    // A database computes its own checksum, so its engine alone does not bring the tool.
+    for names in [&open, &confined] {
+        let offered = names.contains(&"checksum".to_string());
+        assert_eq!(offered, cfg!(feature = "sql"));
+    }
     assert_eq!(
         open.contains(&"catalog_ls".to_string()),
         cfg!(feature = "catalog")
@@ -651,6 +656,617 @@ fn query_runs_read_only_sql_over_the_tables_it_names() {
     );
     assert!(is_error);
     assert_eq!(out["error"], json!("invalid_arguments"));
+}
+
+/// `checksum` of `people.parquet` against `against`, which holds `text`, with `more` arguments.
+#[cfg(feature = "sql")]
+fn against(f: &Fixture, text: &str, more: Value) -> (bool, Value) {
+    std::fs::write(f.root.join("other.csv"), text).unwrap();
+    let mut args = json!({ "path": "people.parquet", "against": "other.csv" });
+    for (key, value) in more.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    one_call(tools(Some(&f.root), limits()), "checksum", args)
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_says_whether_two_tables_hold_the_same_rows() {
+    let f = fixture();
+    let csv = std::fs::read_to_string(f.root.join("people.csv")).unwrap();
+    // The same rows in another format, the last of them first.
+    let mut lines: Vec<&str> = csv.lines().collect();
+    lines[1..].reverse();
+    let (is_error, out) = against(&f, &lines.join("\n"), json!({}));
+    assert!(!is_error, "{out}");
+    assert_eq!(out["same"], json!(true), "{out}");
+    assert_eq!(out["row_count"], json!(300));
+    assert_eq!(out["against"]["row_count"], json!(300));
+    assert_eq!(out["against"]["sum"], out["sum"]);
+    assert_eq!(out["columns"][0]["name"], json!("id"));
+    assert!(out.get("only_in_path").is_none(), "{out}");
+
+    // One value, one row less, and one row twice.
+    let one_row = "7,person-007,3.5\n";
+    for (other, rows) in [
+        (csv.replace(one_row, "7,person-007,3.6\n"), 300),
+        (csv.replace(one_row, ""), 299),
+        (format!("{csv}{one_row}"), 301),
+    ] {
+        assert_ne!(other, csv);
+        let (is_error, out) = against(&f, &other, json!({}));
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(false), "{out}");
+        assert_eq!(out["against"]["row_count"], json!(rows));
+    }
+    // The value is of a column that is left out.
+    let other = csv.replace(one_row, "7,person-007,3.6\n");
+    let (_, out) = against(&f, &other, json!({ "columns": ["id", "name"] }));
+    assert_eq!(out["same"], json!(true), "{out}");
+
+    // A format its name does not say, and records inside a document, are of that side alone.
+    std::fs::write(f.root.join("export"), &csv).unwrap();
+    let rows: Vec<Value> = csv.lines().skip(1).map(|l| l.split(',').collect()).map(|c: Vec<&str>| {
+        json!({ "id": c[0].parse::<i64>().unwrap(), "name": c[1], "score": c[2].parse::<f64>().ok() })
+    }).collect();
+    let document = json!({ "others": [{ "id": 1 }], "data": rows }).to_string();
+    std::fs::write(f.root.join("document.json"), document).unwrap();
+    for (other, how, value) in [
+        ("export", "against_format", "csv"),
+        ("document.json", "against_json_path", "data"),
+    ] {
+        let mut args = json!({ "path": "people.parquet", "against": other });
+        args[how] = json!(value);
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(true), "{out}");
+    }
+
+    // What says how to read `against` says nothing without it.
+    let args = json!({ "path": "people.parquet", "against_format": "csv" });
+    let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+    assert!(is_error, "{out}");
+    assert_eq!(out["error"], json!("invalid_arguments"));
+
+    // Alone, it is the command's number.
+    let (is_error, out) = one_call(
+        tools(Some(&f.root), limits()),
+        "checksum",
+        json!({ "path": "people.parquet" }),
+    );
+    assert!(!is_error, "{out}");
+    let ctx = crate::context::RequestContext::detached();
+    let source = crate::source::Source::detect(f.root.join("people.parquet")).unwrap();
+    let report = crate::checksum::checksum(&ctx, &EngineRegistry::local(), &source, &[]).unwrap();
+    assert_eq!(out["sum"], json!(report.sum));
+    assert!(out.get("same").is_none(), "{out}");
+}
+
+/// Two files whose rows differ only past what a CSV's types, or a JSON's, are sampled from.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_sees_a_value_past_the_rows_that_types_are_sampled_from() {
+    let f = fixture();
+    let call = |one: (&str, String), other: (&str, String)| {
+        std::fs::write(f.root.join(one.0), one.1).unwrap();
+        std::fs::write(f.root.join(other.0), other.1).unwrap();
+        let args = json!({ "path": one.0, "against": other.0 });
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["against"]["row_count"], out["row_count"], "{out}");
+        out["same"].as_bool().unwrap()
+    };
+    let rows = |sampled: usize, row: &str, last: &str| -> String {
+        std::iter::repeat_n(row, sampled).chain([last]).collect()
+    };
+    let times = |last: &str| rows(3000, "2026-01-01T00:00:00\n", last);
+    for (one, other, same) in [
+        (
+            "2026-01-02T00:00:00.123\n",
+            "2026-01-02T00:00:00.124\n",
+            false,
+        ),
+        ("2026-01-02T00:00:00.123\n", "2026-01-02T00:00:00\n", false),
+        (
+            "2026-01-02T00:00:00.120\n",
+            "2026-01-02T00:00:00.12\n",
+            true,
+        ),
+    ] {
+        let csv = |last| format!("at\n{}", times(last));
+        assert_eq!(
+            call(("a.csv", csv(one)), ("b.csv", csv(other))),
+            same,
+            "{one}{other}"
+        );
+        // Split on `;`, it is read by another reader.
+        let split = |last: &str| format!("at;n\n{}", times(last).replace('\n', ";1\n"));
+        assert_eq!(
+            call(("a.csv", split(one)), ("b.csv", split(other))),
+            same,
+            "{one}{other}"
+        );
+        assert!(call(("a.csv", split(one)), ("b.csv", split(one))));
+    }
+    // Empty as far as the sample goes.
+    let late = |last: &str| format!("id,note\n{}", rows(3000, "1,\n", last));
+    assert!(!call(("a.csv", late("1,x\n")), ("b.csv", late("1,y\n"))));
+    assert!(!call(("a.csv", late("1,x\n")), ("b.csv", late("1,\n"))));
+    assert!(call(("a.csv", late("1,x\n")), ("b.csv", late("1,x\n"))));
+    // A field that no record of the sample has.
+    let json = |last: &str| rows(30_000, "{\"id\":1}\n", last);
+    let (one, other) = ("{\"id\":1,\"note\":\"x\"}\n", "{\"id\":1,\"note\":\"y\"}\n");
+    assert!(!call(("a.ndjson", json(one)), ("b.ndjson", json(other))));
+    assert!(!call(
+        ("a.ndjson", json(one)),
+        ("b.ndjson", json("{\"id\":1}\n"))
+    ));
+    assert!(call(("a.ndjson", json(one)), ("b.ndjson", json(one))));
+    // Several files, which a server with no root may be asked for, are read by DataFusion itself.
+    let folder = |name: &str, last: &str| {
+        std::fs::create_dir_all(f.root.join(name)).unwrap();
+        for part in ["1.csv", "2.csv"] {
+            let text = format!("at\n{}", times(last));
+            std::fs::write(f.root.join(name).join(part), text).unwrap();
+        }
+    };
+    for (one, other, same) in [("123", "124", false), ("123", "123", true)] {
+        folder("one", &format!("2026-01-02T00:00:00.{one}\n"));
+        folder("other", &format!("2026-01-02T00:00:00.{other}\n"));
+        let all = |name: &str| f.root.join(name).join("*.csv").display().to_string();
+        let args = json!({ "path": all("one"), "against": all("other") });
+        let (is_error, out) = one_call(tools(None, limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(same), "{out}");
+    }
+}
+
+/// Of a folder of CSV files each is held to the first one's columns, and the types are of all of them.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_takes_a_folder_of_csv_files_of_one_table() {
+    let f = fixture();
+    let call = |files: &[&str], one: &str| {
+        let at = f.root.join("parts");
+        _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir(&at).unwrap();
+        for (n, text) in files.iter().enumerate() {
+            std::fs::write(at.join(format!("{n}.csv")), text).unwrap();
+        }
+        std::fs::write(f.root.join("one.csv"), one).unwrap();
+        let args = json!({ "path": "parts", "format": "csv", "against": "one.csv" });
+        one_call(tools(Some(&f.root), limits()), "checksum", args)
+    };
+    let time = "2026-01-01T00:00:00";
+    for (files, one) in [
+        // Whole numbers in one file and others in the next; no value, and then one.
+        (
+            ["id,v\n1,2\n", "id,v\n3,4.5\n"],
+            "id,v\n1,2\n3,4.5\n".to_string(),
+        ),
+        (
+            ["id,v\n1,2.5\n", "id,v\n3,4\n"],
+            "id,v\n1,2.5\n3,4\n".into(),
+        ),
+        (["id,v\n1,\n", "id,v\n3,4.50\n"], "id,v\n1,\n3,4.5\n".into()),
+        (["id,v\n1,4.50\n", "id,v\n3,\n"], "id,v\n1,4.5\n3,\n".into()),
+        (["id,v\n1,2\n", "id,v\n3,x\n"], "id,v\n1,2\n3,x\n".into()),
+        (["id,v\n1,2\n", ""], "id,v\n1,2\n".into()),
+        (
+            ["id,v\n1,2026-01-01\n", "id,v\n3,2026-01-01T00:00:00.5\n"],
+            format!("id,v\n1,{time}\n3,{time}.5\n"),
+        ),
+        (
+            [
+                "id,v\n1,2026-01-01T00:00:00.123456\n",
+                "id,v\n3,2026-01-01T00:00:00\n",
+            ],
+            format!("id,v\n1,{time}.123456\n3,{time}\n"),
+        ),
+    ] {
+        let (is_error, out) = call(&files, &one);
+        assert!(!is_error, "{files:?}: {out}");
+        assert_eq!(out["same"], json!(true), "{files:?}: {out}");
+    }
+    // A file of more than one part of what a store hands over at once, with times of two precisions.
+    let long = |half: &str, before: &str| {
+        let times = (0..6_000).map(|n| match n < 4_000 {
+            true => format!("{n},{before}\n"),
+            false => format!("{n},{time}{half}\n"),
+        });
+        format!("id,v\n{}", times.collect::<String>())
+    };
+    for before in [time, "2026-01-01"] {
+        let (is_error, out) = call(&[&long(".5", before)], &long(".500", time));
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(true), "{out}");
+        let (_, out) = call(&[&long(".5", before)], &long(".501", time));
+        assert_eq!(out["same"], json!(false), "{out}");
+    }
+    for (other, says) in [
+        ("v,id\n4,3\n", "column 1 is `id` in 0.csv and `v` in 1.csv"),
+        ("id\n3\n", "column 2 is `v` in 0.csv and nothing in 1.csv"),
+        (
+            "id,v,w\n3,4,5\n",
+            "column 3 is nothing in 0.csv and `w` in 1.csv",
+        ),
+        ("id,V\n3,4\n", "column 2 is `v` in 0.csv and `V` in 1.csv"),
+    ] {
+        // With the values of the second file under the names of the first.
+        let (is_error, out) = call(&["id,v\n1,2\n", other], "id,v\n1,2\n4,3\n");
+        assert!(is_error, "{other}: {out}");
+        let message = out["message"].as_str().unwrap();
+        assert!(message.contains(says), "{message}");
+        assert!(!message.contains(&*f.root.to_string_lossy()), "{message}");
+    }
+}
+
+/// Whole numbers that no `i64` holds, next to each other, in each layout of a JSON file.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_sees_every_digit_of_a_large_whole_number_in_json() {
+    let f = fixture();
+    let call = |one: (&str, String), other: (&str, String)| {
+        std::fs::write(f.root.join(one.0), one.1).unwrap();
+        std::fs::write(f.root.join(other.0), other.1).unwrap();
+        let args = json!({ "path": one.0, "against": other.0 });
+        one_call(tools(Some(&f.root), limits()), "checksum", args)
+    };
+    let same = |one: (&str, String), other: (&str, String)| {
+        let (is_error, out) = call(one, other);
+        assert!(!is_error, "{out}");
+        out["same"].as_bool().unwrap()
+    };
+    let lines = |x: &str| format!("{{\"id\":1,\"x\":{x}}}\n{{\"id\":2,\"x\":5}}\n");
+    let array = |x: &str| format!("[{{\"x\":{x},\"id\":1}},{{\"id\":2,\"x\":5}}]");
+    let csv = |x: &str| format!("id,x\n1,{x}\n2,5\n");
+    for (a, b) in [
+        ("9223372036854775808", "9223372036854775809"),
+        ("18446744073709551614", "18446744073709551615"),
+        ("-9223372036854775809", "-9223372036854775810"),
+        ("99999999999999999999999", "99999999999999999999998"),
+    ] {
+        assert!(!same(("a.ndjson", lines(a)), ("b.ndjson", lines(b))), "{a}");
+        assert!(!same(("a.json", array(a)), ("b.ndjson", lines(b))), "{a}");
+        assert!(same(("a.json", array(a)), ("b.ndjson", lines(a))), "{a}");
+        assert!(same(("a.json", array(a)), ("b.csv", csv(a))), "{a}");
+        assert!(!same(("a.json", array(a)), ("b.csv", csv(b))), "{a}");
+    }
+    // The largest and the smallest that are held are numbers, as they were.
+    for x in ["9223372036854775807", "-9223372036854775808"] {
+        let (is_error, out) = call(("a.ndjson", lines(x)), ("b.csv", csv(x)));
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(true), "{out}");
+        assert_eq!(
+            out["columns"][1]["form"], out["columns"][0]["form"],
+            "{out}"
+        );
+    }
+    // So is what is no whole number, and digits in a text are none.
+    for (a, b) in [
+        ("1e30", "1000000000000000000000000000000.0"),
+        ("1E+30", "10.0e29"),
+    ] {
+        let note = |x: &str| {
+            let digits = "\\\"99999999999999999999999,";
+            lines(x).replace("\"id\":1", &format!("\"id\":1,\"note\":\"{digits}\""))
+        };
+        assert!(same(("a.ndjson", note(a)), ("b.ndjson", note(b))), "{a}");
+    }
+    // A document that is one record.
+    let one = |x: &str| format!("{{\"id\": 1,\n \"x\": {x}\n}}");
+    let (a, b) = ("18446744073709551614", "18446744073709551615");
+    assert!(!same(("a.json", one(a)), ("b.json", one(b))));
+    assert!(same(("a.json", one(a)), ("b.json", one(a))));
+    assert!(same(("a.json", one("1e30")), ("b.json", one("10e29"))));
+    let (a, b) = ("99999999999999999999999", "99999999999999999999998");
+    assert!(!same(("a.json", one(a)), ("b.json", one(b))));
+    assert!(same(("a.json", one(a)), ("b.json", one(a))));
+    assert!(same(
+        ("a.json", one(a)),
+        ("b.ndjson", format!("{{\"x\":{a},\"id\":1}}"))
+    ));
+    // One that is read from inside a document.
+    for (other, is) in [(a, true), (b, false)] {
+        for (name, x) in [("a.json", a), ("b.json", other)] {
+            let doc = format!("{{\"n\": {b}, \"data\": {}}}", one(x));
+            std::fs::write(f.root.join(name), doc).unwrap();
+        }
+        let args = json!({ "path": "a.json", "against": "b.json", "json_path": "/data", "against_json_path": "/data" });
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(is), "{out}");
+    }
+}
+
+/// A long whole number in one field makes no text of the floats of another.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_takes_a_float_beside_a_long_whole_number_for_a_float() {
+    let f = fixture();
+    let long = "18446744073709551614";
+    let line = |id: &str, x: &str, of: &str| format!("{{\"id\":{id},\"x\":{x},\"of\":{of}}}");
+    for (id, of) in [
+        (long, "1"),
+        ("99999999999999999999", "1"),
+        ("1", &format!("[{long}]")),
+    ] {
+        for (a, b, one) in [("a.ndjson", "b.ndjson", false), ("a.json", "b.json", true)] {
+            let text = |x: &str, y: &str| match one {
+                true => line(id, x, of),
+                false => format!("{}\n{}\n", line(id, "1e20", of), line("2", y, of)),
+            };
+            std::fs::write(f.root.join(a), text("1e20", "1.0")).unwrap();
+            std::fs::write(f.root.join(b), text("10.0E+19", "1")).unwrap();
+            let args = json!({ "path": a, "against": b, "columns": ["id", "x"] });
+            let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+            assert!(!is_error, "{id} {a}: {out}");
+            assert_eq!(out["same"], json!(true), "{id} {a}: {out}");
+        }
+    }
+}
+
+/// So for a format that is read as JSON is: a map with `id`, and in the last one another field.
+#[cfg(all(feature = "sql", feature = "msgpack"))]
+#[test]
+fn checksum_sees_a_field_that_messagepack_has_late() {
+    let f = fixture();
+    for (name, last) in [("a", "x"), ("b", "y"), ("c", "x")] {
+        let mut body = b"\x81\xa2id\x01".repeat(30_000);
+        body.extend_from_slice(b"\x82\xa2id\x01\xa4note\xa1");
+        body.extend_from_slice(last.as_bytes());
+        std::fs::write(f.root.join(format!("{name}.msgpack")), body).unwrap();
+    }
+    for (other, same) in [("b.msgpack", false), ("c.msgpack", true)] {
+        let args = json!({ "path": "a.msgpack", "against": other });
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(same), "{out}");
+        assert_eq!(out["row_count"], json!(30_001), "{out}");
+    }
+}
+
+/// A column with no value in it has no type in a CSV: it is compared as the other table's is.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_compares_a_column_with_no_value() {
+    let f = fixture();
+    let csv = "id,name,score\n1,,\n";
+    std::fs::write(f.root.join("empty.csv"), csv).unwrap();
+    for (other, same) in [
+        ("id,name,score\n1,,\n", true),
+        ("id,name,score\n1,,2.5\n", false),
+    ] {
+        std::fs::write(f.root.join("other.csv"), other).unwrap();
+        let args = json!({ "path": "empty.csv", "against": "other.csv" });
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(!is_error, "{out}");
+        assert_eq!(out["same"], json!(same), "{out}");
+    }
+    let (is_error, out) = against(&f, csv, json!({}));
+    assert!(!is_error, "{out}");
+    let args = json!({ "path": "empty.csv" });
+    let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+    assert!(!is_error, "{out}");
+    assert_eq!(out["row_count"], json!(1), "{out}");
+}
+
+/// A column that is named in other capitals, and a type with no form that the other table lacks.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_takes_the_columns_that_both_tables_have() {
+    let f = fixture();
+    let csv = std::fs::read_to_string(f.root.join("people.csv")).unwrap();
+    let capitals = csv.replacen("id,name,score", "ID,Name,SCORE", 1);
+    let (is_error, out) = against(&f, &capitals, json!({ "columns": ["iD", "name"] }));
+    assert!(!is_error, "{out}");
+    assert_eq!(out["same"], json!(true), "{out}");
+    assert_eq!(out["columns"].as_array().unwrap().len(), 2, "{out}");
+    let (is_error, out) = against(&f, &capitals, json!({ "columns": ["ids"] }));
+    assert!(is_error, "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("no column is named `ids`"), "{message}");
+    let twice = csv.replacen("id,name,score", "ID,Id,score", 1);
+    let (is_error, out) = against(&f, &twice, json!({ "columns": ["id"] }));
+    assert!(is_error, "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("`id` could be `ID` or `Id`"), "{message}");
+
+    let call = |one: &str, other: &str| {
+        std::fs::write(f.root.join("one.ndjson"), one).unwrap();
+        std::fs::write(f.root.join("other.ndjson"), other).unwrap();
+        let args = json!({ "path": "one.ndjson", "against": "other.ndjson" });
+        one_call(tools(Some(&f.root), limits()), "checksum", args)
+    };
+    let (is_error, out) = call("{\"id\":1,\"tags\":[1]}\n", "{\"id\":1}\n");
+    assert!(!is_error, "{out}");
+    assert_eq!(out["same"], json!(false));
+    assert_eq!(out["same_in_shared_columns"], json!(true));
+    assert_eq!(out["only_in_path"], json!(["tags"]));
+    let (is_error, out) = call("{\"tags\":[1],\"id\":1}\n", "{\"id\":1,\"tags\":[1]}\n");
+    assert!(is_error, "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(
+        message.contains("`tags`") && !message.contains("`id`"),
+        "{message}"
+    );
+    let (is_error, out) = call("{\"id\":1,\"ID\":2}\n", "{\"id\":1}\n");
+    assert!(is_error, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("two columns are named `id`"),
+        "{out}"
+    );
+}
+
+/// The first table's failure is the answer, not that the second was stopped for it.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_says_why_one_table_cannot_be_read() {
+    let f = fixture();
+    let whole = std::fs::read(f.root.join("people.parquet")).unwrap();
+    std::fs::write(f.root.join("broken.parquet"), &whole[..whole.len() - 20]).unwrap();
+    for (path, against) in [
+        ("broken.parquet", "people.csv"),
+        ("people.csv", "broken.parquet"),
+    ] {
+        let args = json!({ "path": path, "against": against });
+        let (is_error, out) = one_call(tools(Some(&f.root), limits()), "checksum", args);
+        assert!(is_error, "{out}");
+        assert_ne!(out["error"], json!("cancelled"), "{out}");
+        assert!(out["message"].as_str().unwrap().contains("arquet"), "{out}");
+    }
+}
+
+/// The room for a result is shared by what is in it, and one that has none says the cap it was given.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_fits_the_smallest_results_it_may_give() {
+    let f = fixture();
+    std::fs::write(f.root.join("one.csv"), "id,name\n1,x\n").unwrap();
+    std::fs::write(f.root.join("other.csv"), "id,name,landed\n1,x,2\n").unwrap();
+    let args = json!({ "path": "one.csv", "against": "other.csv" });
+    let mut fitted = false;
+    for max_bytes in (300..1500).step_by(25) {
+        let limits = Limits {
+            max_bytes,
+            ..limits()
+        };
+        let (is_error, out) = one_call(tools(Some(&f.root), limits), "checksum", args.clone());
+        if is_error {
+            assert!(!fitted, "{max_bytes}: {out}");
+            assert_eq!(out["error"], json!("too_large"), "{out}");
+            let cap = format!("{max_bytes}-byte cap");
+            assert!(out["message"].as_str().unwrap().contains(&cap), "{out}");
+        } else {
+            fitted = true;
+            assert_eq!(out["same"], json!(false), "{out}");
+            assert!(out.to_string().len() <= max_bytes, "{max_bytes}: {out}");
+        }
+    }
+    let limits = Limits {
+        max_bytes: 1024,
+        ..limits()
+    };
+    let (is_error, out) = one_call(tools(Some(&f.root), limits), "checksum", args);
+    assert!(
+        !is_error && out["only_in_against"] == json!(["landed"]),
+        "{out}"
+    );
+}
+
+/// Column names that would not all fit are cut, wherever they are, and said to be.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_cuts_a_long_list_of_columns() {
+    let f = fixture();
+    let wide = |of: &str| {
+        let names: Vec<String> = (0..2000).map(|n| format!("{of}_{n:04}")).collect();
+        format!("id,{}\n1{}\n", names.join(","), ",2".repeat(2000))
+    };
+    std::fs::write(f.root.join("one.csv"), wide("left")).unwrap();
+    std::fs::write(f.root.join("other.csv"), wide("right")).unwrap();
+    let limits = limits();
+    let max = limits.max_bytes;
+    let args = json!({ "path": "one.csv", "against": "other.csv" });
+    let (is_error, out) = one_call(tools(Some(&f.root), limits), "checksum", args);
+    assert!(!is_error, "{out}");
+    assert!(out.to_string().len() <= max, "{}", out.to_string().len());
+    assert_eq!(out["same_in_shared_columns"], json!(true));
+    assert_eq!(out["columns"][0]["name"], json!("id"));
+    let kept = |list: &str| out[list].as_array().unwrap().len();
+    assert!(kept("only_in_path") > 0 && kept("only_in_against") > 0);
+    let left_out = 4000 - kept("only_in_path") - kept("only_in_against");
+    let note = out["note"].as_str().unwrap();
+    assert!(
+        note.starts_with(&format!("{left_out} more columns")),
+        "{note}"
+    );
+}
+
+/// A server that has its tables on another one's machine does not read them here, and one that
+/// caps a query's rows would give the checksum of some of them.
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_is_not_offered_of_tables_that_another_server_reads() {
+    use crate::engine::remote::RemoteEngine;
+    let remote: Arc<dyn crate::engine::Engine> =
+        Arc::new(RemoteEngine::new("http://127.0.0.1:9".to_string(), None));
+    let engines = EngineRegistry::new(remote.clone()).with_sql(remote);
+    assert!(engines.has_sql() && !engines.has_sql_here());
+    let ctx = crate::context::RequestContext::detached();
+    let source = crate::source::Source::with_format("t.csv", crate::source::Format::Csv);
+    let refused = crate::checksum::checksum(&ctx, &engines, &source, &[]).unwrap_err();
+    assert!(refused.to_string().contains("read every row"), "{refused}");
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_never_says_same_of_tables_with_other_columns() {
+    let f = fixture();
+    let csv = std::fs::read_to_string(f.root.join("people.csv")).unwrap();
+    // Names in capitals are the same names; a column more is not the same table.
+    let with = |last: &str| -> String {
+        let rows = csv.lines().skip(1).map(|l| format!("{l},{last}\n"));
+        std::iter::once("ID,Name,SCORE,landed\n".to_string())
+            .chain(rows)
+            .collect()
+    };
+    let (is_error, out) = against(&f, &with("x"), json!({}));
+    assert!(!is_error, "{out}");
+    assert_eq!(out["same"], json!(false), "{out}");
+    assert_eq!(out["same_in_shared_columns"], json!(true));
+    assert_eq!(out["only_in_path"], json!([]));
+    assert_eq!(out["only_in_against"], json!(["landed"]));
+    let (_, out) = one_call(
+        tools(Some(&f.root), limits()),
+        "checksum",
+        json!({ "path": "other.csv", "against": "people.parquet" }),
+    );
+    assert_eq!(out["same"], json!(false), "{out}");
+    assert_eq!(out["only_in_path"], json!(["landed"]));
+
+    // A column that is text in one of them has no form in common with a number.
+    let words = csv.replace("\n7,", "\nseven,");
+    let (is_error, out) = against(&f, &words, json!({}));
+    assert!(is_error, "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("`id` (Int64 and Utf8"), "{message}");
+    assert!(message.contains("`columns` digests"), "{message}");
+
+    let (is_error, out) = against(&f, "a,b\n1,2\n", json!({}));
+    assert!(is_error, "{out}");
+    // Nor does either path lead out of the root.
+    let (is_error, out) = one_call(
+        tools(Some(&f.root), limits()),
+        "checksum",
+        json!({ "path": "people.csv", "against": "/etc/hosts", "against_format": "csv" }),
+    );
+    assert!(is_error);
+    assert_eq!(out["error"], json!("forbidden"));
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn checksum_compares_a_decimal_with_a_float() {
+    use arrow_array::Decimal128Array;
+    let f = fixture();
+    let amounts = Decimal128Array::from(vec![Some(1050), None, Some(-225)])
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([("amount", Arc::new(amounts) as ArrayRef)]).unwrap();
+    let file = std::fs::File::create(f.root.join("people.parquet")).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // By itself each is written in its own type's form, and gives another sum.
+    let (_, out) = against(&f, "amount\n10.5\n\"\"\n-2.25\n", json!({}));
+    assert_eq!(out["same"], json!(true), "{out}");
+    assert_eq!(out["columns"][0]["form"], json!("rounded to 6 place(s)"));
+    let (_, out) = against(&f, "amount\n10.5\n\"\"\n-2.26\n", json!({}));
+    assert_eq!(out["same"], json!(false), "{out}");
 }
 
 #[cfg(feature = "sqlite")]
