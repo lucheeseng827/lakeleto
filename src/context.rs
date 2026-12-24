@@ -93,14 +93,7 @@ use crate::error::{CancelReason, EngineError, Result};
 /// no other state ordered against it, and a check that observes the flag one batch late is
 /// indistinguishable from one that was cancelled one batch later.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<Flag>);
-
-#[derive(Debug, Default)]
-struct Flag {
-    raised: AtomicBool,
-    /// A token that stops this one's holders too.
-    above: Option<CancelToken>,
-}
+pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -109,12 +102,11 @@ impl CancelToken {
 
     /// Ask every holder of this token to stop. Idempotent; never blocks.
     pub fn cancel(&self) {
-        self.0.raised.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.raised.load(Ordering::Relaxed)
-            || self.0.above.as_ref().is_some_and(CancelToken::is_cancelled)
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -363,17 +355,6 @@ impl RequestContext {
         self.span.as_ref()
     }
 
-    /// This context for parts of the call that one of them can stop, and the token that does. The
-    /// call's own token stops them as well.
-    #[cfg(any(feature = "sql", test))]
-    pub(crate) fn in_parts(&self) -> (Self, CancelToken) {
-        let part = CancelToken(Arc::new(Flag {
-            raised: AtomicBool::default(),
-            above: self.cancel.clone(),
-        }));
-        (self.clone().with_cancel(part.clone()), part)
-    }
-
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -438,18 +419,6 @@ mod tests {
         assert!(ctx.check().is_ok());
         assert_eq!(ctx.remaining(), None);
         assert_eq!(ctx.cancel_reason(), None);
-    }
-
-    #[test]
-    fn a_part_of_a_call_stops_with_it_and_not_it_with_the_part() {
-        let token = CancelToken::new();
-        let ctx = RequestContext::detached().with_cancel(token.clone());
-        let (one, stop) = ctx.in_parts();
-        let (other, _) = ctx.in_parts();
-        stop.cancel();
-        assert!(one.is_cancelled() && !other.is_cancelled() && !ctx.is_cancelled());
-        token.cancel();
-        assert!(other.is_cancelled());
     }
 
     #[test]

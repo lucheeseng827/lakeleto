@@ -384,8 +384,6 @@ mod with_sql {
         assert_eq!(fingerprint["rows"], 4);
         assert_eq!(fingerprint["files"], 1);
         assert_eq!(fingerprint["method"], "exact");
-        assert_eq!(fingerprint["table_types"], true);
-        assert_eq!(fingerprint["int96_micros"], true);
         let name_nulls = fingerprint["nulls"]
             .as_array()
             .unwrap()

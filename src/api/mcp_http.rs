@@ -397,8 +397,8 @@ async fn call(
     };
     tokio::pin!(cancelled);
     // A query takes one of the server's query places too, as `POST /v1/query` does, so an agent
-    // can't run more SQL at once than the web app may. A checksum reads whole tables by SQL.
-    let query_place = if matches!(name.as_str(), "query" | "checksum") {
+    // can't run more SQL at once than the web app may.
+    let query_place = if name == "query" {
         tokio::select! {
             admitted = admit_within(&st.queries, query_wait) => match admitted {
                 Some(place) => Some(place),
@@ -884,37 +884,31 @@ mod tests {
         assert_eq!(refusal(&body).as_deref(), Some("cancelled"), "{body}");
     }
 
-    /// A `query` or a `checksum` waiting for one of the server's query places is cancelled too.
-    /// Called directly, as a build without `sql` has neither tool to post.
+    /// A `query` waiting for one of the server's query places is cancelled too. Called directly,
+    /// as a build without `sql` has no `query` tool to post.
     #[tokio::test]
     async fn a_cancel_stops_a_query_waiting_for_its_place() {
-        for name in ["query", "checksum"] {
-            let home = tempfile::tempdir().unwrap();
-            let st = state(home.path(), 1, 0, Duration::from_secs(30));
-            let s = named(&st);
-            let request = {
-                let (st, s) = (st.clone(), s.clone());
-                tokio::spawn(async move {
-                    let args = json!({ "sql": "SELECT 1", "path": "none.csv" });
-                    let wait = Duration::from_secs(20);
-                    call(&st, Some(s), json!(3), name.into(), args, wait)
-                        .await
-                        .unwrap()
-                })
-            };
-            until_free(&st, 0, Duration::from_secs(5)).await;
-            post(&st, Some(&s), cancel(3)).await;
-            let reply = tokio::time::timeout(Duration::from_secs(1), request)
-                .await
-                .expect("answered at once")
-                .unwrap();
-            assert_eq!(
-                refusal(&reply).as_deref(),
-                Some("cancelled"),
-                "{name}: {reply}"
-            );
-            until_free(&st, 1, Duration::from_secs(1)).await;
-        }
+        let home = tempfile::tempdir().unwrap();
+        let st = state(home.path(), 1, 0, Duration::from_secs(30));
+        let s = named(&st);
+        let request = {
+            let (st, s) = (st.clone(), s.clone());
+            tokio::spawn(async move {
+                let sql = json!({ "sql": "SELECT 1" });
+                let wait = Duration::from_secs(20);
+                call(&st, Some(s), json!(3), "query".into(), sql, wait)
+                    .await
+                    .unwrap()
+            })
+        };
+        until_free(&st, 0, Duration::from_secs(5)).await;
+        post(&st, Some(&s), cancel(3)).await;
+        let reply = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("answered at once")
+            .unwrap();
+        assert_eq!(refusal(&reply).as_deref(), Some("cancelled"), "{reply}");
+        until_free(&st, 1, Duration::from_secs(1)).await;
     }
 
     /// A cancelled call's entry goes when it is cancelled: its `id` names a new call at once, and

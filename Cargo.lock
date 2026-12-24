@@ -3409,7 +3409,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "serde_urlencoded",
- "sha2 0.11.3",
  "snap",
  "sqlx",
  "tempfile",

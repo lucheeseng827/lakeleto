@@ -30,7 +30,7 @@ pub(crate) mod xml;
 pub(crate) mod yaml;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::BufRead;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -203,20 +203,6 @@ pub(crate) trait FormatReader: Send + Sync {
     /// The schema a read of `input` will have.
     fn schema(&self, input: Input<'_>, opts: &ReadOptions<'_>) -> Result<FileSchema>;
 
-    /// The schema that holds every value of `input` as it is written. [`schema`](Self::schema) of a
-    /// format with no types of its own is that of the first rows, and a later value is cut to it
-    /// with no error where it can be: a time's milliseconds, a field no earlier record has. So this
-    /// reads the whole input, until `ctx` is cancelled.
-    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
-    fn whole_schema(
-        &self,
-        _ctx: &RequestContext,
-        input: Input<'_>,
-        opts: &ReadOptions<'_>,
-    ) -> Result<SchemaRef> {
-        Ok(self.schema(input, opts)?.schema)
-    }
-
     /// Up to `row_limit` rows from the start (all of them when `None`), with their schema.
     fn read(
         &self,
@@ -256,23 +242,6 @@ pub(crate) trait FormatReader: Send + Sync {
             crate::engine::window_batches(batches, offset, limit),
         ))
     }
-}
-
-/// `inner`'s bytes, failing once `ctx` is cancelled: for a pass that hands no batch to a caller who
-/// could check.
-#[cfg_attr(not(feature = "sql"), allow(dead_code))]
-pub(crate) fn until_cancelled<'a, R: Read + 'a>(
-    ctx: &'a RequestContext,
-    inner: R,
-) -> impl BufRead + 'a {
-    struct Checked<'a, R>(&'a RequestContext, R);
-    impl<R: Read> Read for Checked<'_, R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.check().map_err(std::io::Error::other)?;
-            self.1.read(buf)
-        }
-    }
-    BufReader::with_capacity(64 * 1024, Checked(ctx, inner))
 }
 
 /// Every [`FormatReader`], in the order capability lists report them.
@@ -716,27 +685,6 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The types of all of a file's rows are read for as long as someone waits for them.
-    #[test]
-    fn a_pass_for_types_stops_when_cancelled() {
-        let token = crate::context::CancelToken::new();
-        let ctx = RequestContext::detached().with_cancel(token.clone());
-        let opts = ReadOptions {
-            batch_size: 2,
-            csv_infer_rows: 1,
-            json_path: None,
-        };
-        let csv = || csv::CSV.whole_schema(&ctx, Input::Bytes(b"a\n1\nx\n"), &opts);
-        let json =
-            || json::JSON.whole_schema(&ctx, Input::Bytes(b"{\"a\":1}\n{\"a\":2.5}\n"), &opts);
-        assert_eq!(csv().unwrap().fields().len(), 1);
-        assert_eq!(json().unwrap().fields().len(), 1);
-        token.cancel();
-        for stopped in [csv().unwrap_err(), json().unwrap_err()] {
-            assert!(matches!(stopped, EngineError::Cancelled(_)), "{stopped}");
-        }
-    }
 
     /// The most recently used values are kept within the budget, the least recently used dropped
     /// first; a value over the whole budget is never kept, and a key put again is replaced.

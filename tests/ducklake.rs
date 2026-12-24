@@ -424,34 +424,6 @@ fn sql_reads_a_ducklake_table() {
     assert_eq!(rows(&out.batches), [[Some(want.to_string())]]);
 }
 
-/// A DuckLake table's checksum by its files, those with rows in the catalog itself among them, is
-/// that of a reading of every row.
-#[cfg(feature = "sql")]
-#[test]
-fn a_ducklake_tables_checksum_is_kept_by_file() {
-    use lakeleto::checksum::{checksum, checksum_since};
-    let lake = Lake::sqlite();
-    let sql = lakeleto::engine::sql::DataFusionEngine::new().with_catalogs(lake.catalogs());
-    let sql = Arc::new(sql);
-    let engines = lakeleto::EngineRegistry::new(sql.clone()).with_sql(sql);
-    let mut digested = 0;
-    for name in lake.expected.as_object().unwrap().keys() {
-        let source = table(&format!("catalog://lake/main/{name}"));
-        // Nested columns have no digest.
-        let Ok(want) = checksum(&ctx(), &engines, &source, &[]) else {
-            continue;
-        };
-        digested += 1;
-        let (mut first, state) = checksum_since(&ctx(), &engines, &source, &[], None).unwrap();
-        let files = first.files.take().unwrap();
-        assert_eq!((first, files.read), (want.clone(), files.total), "{name}");
-        let (mut then, _) = checksum_since(&ctx(), &engines, &source, &[], Some(&state)).unwrap();
-        assert_eq!(then.files.take().unwrap().read, 0, "{name}");
-        assert_eq!(then, want, "{name}");
-    }
-    assert!(digested > 2, "{digested}");
-}
-
 /// A lake recorded with a relative data path names no place on its own: DuckDB resolves it
 /// against the directory it runs in. It is read only with `data-path` set.
 #[test]
@@ -648,34 +620,6 @@ fn a_filter_on_a_column_added_with_a_default_finds_the_older_rows() {
         let want = lake.expected["defaults"]["qty_7"].as_u64().unwrap() as usize;
         assert_eq!(scanned.matched_rows, want);
         assert_eq!(rows(&scanned.batch.batches).len(), want);
-    }
-}
-
-/// A DuckLake widens a column in more ways than Iceberg does, an integer to a `double` among them;
-/// the files written before have the old type, and are read in the new one.
-#[test]
-fn a_column_the_lake_widened_reads_in_its_new_type() {
-    let of = "column_name = 'qty' AND table_id = \
-              (SELECT table_id FROM ducklake_table WHERE table_name = 'defaults')";
-    let shown = |lake: &Lake| {
-        let (schema, batches) = read_all(lake, "catalog://lake/main/defaults");
-        (schema.field(1).data_type().clone(), rows(&batches))
-    };
-    let lake = Lake::sqlite();
-    let (_, before) = shown(&lake);
-    assert_eq!(before.len(), 60);
-    for (ty, arrow, after) in [
-        ("int64", arrow_schema::DataType::Int64, ""),
-        ("float64", arrow_schema::DataType::Float64, ".0"),
-    ] {
-        lake.edit(&format!(
-            "UPDATE ducklake_column SET column_type = '{ty}' WHERE {of}"
-        ));
-        let mut want = before.clone();
-        for row in &mut want {
-            row[1].as_mut().unwrap().push_str(after);
-        }
-        assert_eq!(shown(&lake), (arrow, want), "{ty}");
     }
 }
 

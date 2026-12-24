@@ -876,17 +876,6 @@ impl Engine for Traced {
         })
     }
 
-    fn every_row(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        only: &[String],
-    ) -> Result<RowStream> {
-        self.stream(ctx, "every_row", |ctx| {
-            self.inner.every_row(ctx, source, only)
-        })
-    }
-
     fn streams_incrementally(&self) -> bool {
         self.inner.streams_incrementally()
     }
@@ -902,18 +891,6 @@ impl Engine for Traced {
         at: Option<&crate::snapshot::SnapshotRef>,
     ) -> Result<crate::snapshot::TableMetadata> {
         self.run(ctx, "metadata", |ctx| self.inner.metadata(ctx, source, at))
-    }
-
-    fn file_sums(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        only: &[String],
-        known: &crate::engine::KnownSums,
-    ) -> Result<crate::engine::FileSums> {
-        self.run(ctx, "file_sums", |ctx| {
-            self.inner.file_sums(ctx, source, only, known)
-        })
     }
 
     fn stats(

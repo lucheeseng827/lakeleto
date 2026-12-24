@@ -427,9 +427,7 @@ mod imp {
 
     use super::*;
     use crate::engine::database::{MetaDb, MetaParam, MetaVal};
-    use crate::iceberg::{
-        ColumnRules, DataFileEntry, FileStats, IcebergField, IcebergSchema, TablePlan,
-    };
+    use crate::iceberg::{DataFileEntry, FileStats, IcebergField, IcebergSchema, TablePlan};
     use crate::snapshot::{SnapshotRef, TableMetadata};
 
     /// The lake's database, open, and the names its tables are read under.
@@ -1182,7 +1180,7 @@ mod imp {
                 name: c.name.clone(),
                 required: !c.nullable,
                 arrow_type: Some(arrow_type),
-                unmapped: None,
+                initial_default: c.initial_default.clone(),
             });
         }
         Ok(IcebergSchema { fields })
@@ -1258,12 +1256,7 @@ mod imp {
         let table = db
             .table(ctx, s, &root, &t.schema, &t.table)?
             .ok_or_else(|| missing(t, s))?;
-        let columns = db.columns(ctx, s, table.id)?;
-        let schema = schema_of(&db, &columns)?;
-        let defaults = schema.fields.iter().zip(&columns).filter_map(|(f, c)| {
-            Some((f.id, c.initial_default.as_deref()?, f.arrow_type.as_ref()?))
-        });
-        let defaults = ColumnRules::of_ducklake(defaults);
+        let schema = schema_of(&db, &db.columns(ctx, s, table.id)?)?;
         let files = db.data_files(ctx, s, &table, &root)?;
 
         let mut deletes: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
@@ -1286,7 +1279,6 @@ mod imp {
                 size: f.size,
                 deletes: deletes.remove(&f.id).unwrap_or_default(),
                 seq: 0,
-                added: Some(f.id),
                 stats: FileStats {
                     record_count: f.records,
                     ..Default::default()
@@ -1310,7 +1302,6 @@ mod imp {
                     size: Some(bytes.len() as u64),
                     deletes: BTreeSet::new(),
                     seq: 0,
-                    added: None,
                     stats: FileStats {
                         record_count: rows as i64,
                         ..Default::default()
@@ -1324,7 +1315,6 @@ mod imp {
         Ok(TablePlan {
             files: entries,
             schema: Some(schema),
-            columns: defaults,
             single_partition_spec: true,
             committed_ms: s.ms,
             schema_complete: true,
@@ -1497,8 +1487,9 @@ mod tests {
         }
     }
 
+    /// A file stays under the lake's data path, written relative or absolute.
     /// Text a catalog keeps reads as the value it names: floats exactly, infinity and NaN however
-    /// they are spelled, a UUID only from hex digits, and text as it is, its spaces too.
+    /// they are spelled, and a UUID only from hex digits.
     #[test]
     fn text_reads_as_the_value_it_names() {
         use arrow_array::Array;
@@ -1532,10 +1523,6 @@ mod tests {
         for bad in ["0.1.2", "nanx"] {
             assert!(crate::iceberg::array_from_text(&[Some(bad)], &DataType::Float64).is_err());
         }
-        let padded = [Some("  a b "), Some(""), None];
-        let texts = crate::iceberg::array_from_text(&padded, &DataType::Utf8).unwrap();
-        let texts = texts.as_any().downcast_ref::<arrow_array::StringArray>();
-        assert_eq!(texts.unwrap().iter().collect::<Vec<_>>(), padded);
         let signed = "+f".repeat(16);
         assert!(crate::iceberg::array_from_text(
             &[Some(signed.as_str())],
@@ -1544,7 +1531,6 @@ mod tests {
         .is_err());
     }
 
-    /// A file stays under the lake's data path, written relative or absolute.
     #[test]
     fn a_file_path_never_leaves_the_data_path() {
         let root = "s3://b/lake/";

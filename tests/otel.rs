@@ -555,9 +555,6 @@ mod traced {
         ) -> Result<RowStream> {
             self.stream(ctx, "query_stream_in_order")
         }
-        fn every_row(&self, ctx: &RequestContext, _: &Source, _: &[String]) -> Result<RowStream> {
-            self.stream(ctx, "every_row")
-        }
         fn streams_incrementally(&self) -> bool {
             true
         }
@@ -571,15 +568,6 @@ mod traced {
             _: Option<&lakeleto::snapshot::SnapshotRef>,
         ) -> Result<lakeleto::snapshot::TableMetadata> {
             self.note(ctx, "metadata")
-        }
-        fn file_sums(
-            &self,
-            ctx: &RequestContext,
-            _: &Source,
-            _: &[String],
-            _: &lakeleto::engine::KnownSums,
-        ) -> Result<lakeleto::engine::FileSums> {
-            self.note(ctx, "file_sums")
         }
         fn stats(
             &self,
@@ -618,14 +606,8 @@ mod traced {
             said(engine.scan(ctx, &source, &ScanSpec::default()).map(drop)),
             column(engine.query_stream(ctx, "SELECT 1", &[], None)),
             column(engine.query_stream_in_order(ctx, "SELECT 1", &[])),
-            column(engine.every_row(ctx, &source, &[])),
             said(engine.files(ctx, &source).map(drop)),
             said(engine.metadata(ctx, &source, None).map(drop)),
-            said(
-                engine
-                    .file_sums(ctx, &source, &[], &Default::default())
-                    .map(drop),
-            ),
             said(engine.stats(ctx, &source, &[], 1).map(drop)),
         ]
     }
@@ -651,7 +633,7 @@ mod traced {
 
         let direct = call_every_method(plain.as_ref(), &ctx);
         let calls = std::mem::take(&mut asked.lock().unwrap().calls);
-        assert_eq!(calls.len(), 14);
+        assert_eq!(calls.len(), 12);
         assert_eq!(call_every_method(traced.as_ref(), &ctx), direct);
         let through = std::mem::take(&mut asked.lock().unwrap().calls);
         let names = |calls: &[(&str, Option<SpanContext>)]| -> Vec<String> {
@@ -673,7 +655,7 @@ mod traced {
         let got = received(rx).await;
         let sent = decode(&got);
         let spans = spans(&sent);
-        assert_eq!(spans.len(), 14, "{spans:#?}");
+        assert_eq!(spans.len(), 12, "{spans:#?}");
         for span in &spans {
             assert_eq!(span.kind, SpanKind::Internal as i32);
             assert_eq!(span.trace_id, unhex(TRACE));
@@ -684,7 +666,7 @@ mod traced {
             assert!(through
                 .iter()
                 .any(|(_, seen)| seen.unwrap().span_id.to_vec() == span.span_id));
-            if !["engine.every_row", "engine.query_stream"].contains(&span.name.as_str()) {
+            if !span.name.starts_with("engine.query_stream") {
                 assert_eq!(span.status.as_ref().unwrap().code, SpanStatus::Error as i32);
                 assert_eq!(text(&span.attributes, "error.type"), "Other");
             }
@@ -694,8 +676,6 @@ mod traced {
         assert_eq!(
             names,
             [
-                "engine.every_row",
-                "engine.file_sums",
                 "engine.files",
                 "engine.metadata",
                 "engine.preview",

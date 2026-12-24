@@ -174,13 +174,6 @@ export function martExportUrl(i: Pick<MartDagpaneInput, "base" | "mart">): strin
 
 /** `major.minor` as two numbers, or null when it is not that: `1.9` is before `1.14`, which a
  *  comparison of text or of a decimal would get wrong. */
-/** Whether a server that states `protocol` speaks at least `major.minor`. One that states none, or
- *  something this page cannot read, does not. */
-export function protocolAtLeast(protocol: string | undefined, major: number, minor: number): boolean {
-  const p = protocolOf(protocol);
-  return !!p && (p[0] > major || (p[0] === major && p[1] >= minor));
-}
-
 function protocolOf(protocol: string | undefined): [number, number] | null {
   const m = /^(\d+)\.(\d+)$/.exec(protocol ?? "");
   return m ? [Number(m[1]), Number(m[2])] : null;

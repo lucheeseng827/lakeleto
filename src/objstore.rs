@@ -55,7 +55,6 @@ use object_store::path::Path as ObjPath;
 use object_store::{
     GetOptions, GetRange, ListResult, ObjectMeta, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
 };
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use url::Url;
@@ -1042,41 +1041,23 @@ impl Stores {
     ///
     /// `size`, when the caller knows it (an Iceberg manifest records every data file's), saves the
     /// `HEAD` that would otherwise find it. A reader is never left to find the size with a suffix
-    /// request, which some stores refuse. `settle` says, once the footer is known, how the rows
-    /// are read.
+    /// request, which some stores refuse.
     pub(crate) fn parquet(
         &self,
         uri: &str,
         size: Option<u64>,
-        options: ArrowReaderOptions,
-        settle: impl FnOnce(ArrowReaderMetadata) -> Result<ArrowReaderMetadata>,
     ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>> {
         let (store, path) = self.locate(uri)?;
         runtime().block_on(async move {
-            let mut reader = match size {
+            let reader = match size {
                 Some(size) => ParquetObjectReader::new(store, path).with_file_size(size),
                 None => object_reader(store, &path).await?,
             };
-            let footer = ArrowReaderMetadata::load_async(&mut reader, options).await;
-            let footer = settle(footer.map_err(EngineError::parquet)?)?;
-            Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
-                reader, footer,
-            ))
+            ParquetRecordBatchStreamBuilder::new(reader)
+                .await
+                .map_err(EngineError::parquet)
         })
     }
-}
-
-/// A Parquet reader for the object at `path`, its footer read: [`crate::int96::settled`].
-async fn parquet_stream(
-    store: Arc<dyn ObjectStore>,
-    path: &ObjPath,
-) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>> {
-    let mut reader = object_reader(store, path).await?;
-    let footer = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await;
-    let footer = crate::int96::settled(footer.map_err(EngineError::parquet)?, None)?;
-    Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
-        reader, footer,
-    ))
 }
 
 /// Schema + exact row count of a remote Parquet object (footer read only — a few KiB).
@@ -1094,7 +1075,10 @@ async fn parquet_schema_async(
     store: Arc<dyn ObjectStore>,
     path: ObjPath,
 ) -> Result<(SchemaRef, Option<u64>)> {
-    let builder = parquet_stream(store, &path).await?;
+    let reader = object_reader(store, &path).await?;
+    let builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(EngineError::parquet)?;
     let schema = builder.schema().clone();
     let rows = builder.metadata().file_metadata().num_rows();
     Ok((schema, (rows >= 0).then_some(rows as u64)))
@@ -1130,7 +1114,10 @@ async fn parquet_window_async(
     limit: usize,
     batch_size: usize,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let mut builder = parquet_stream(store, &path).await?;
+    let reader = object_reader(store, &path).await?;
+    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(EngineError::parquet)?;
     let schema = builder.schema().clone();
     builder = builder.with_batch_size(limit.clamp(1, batch_size));
     if offset > 0 {
