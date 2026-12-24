@@ -894,6 +894,345 @@ async fn root_confines_v1_query() {
     );
 }
 
+/// A link that a `<mart>@latest` could name is no way to a listing, and a folder that a link leads
+/// out of is refused without a word of what is there.
+#[cfg(unix)]
+#[tokio::test]
+async fn under_root_a_link_out_tells_nothing_of_where_it_leads() {
+    let base = tempfile::tempdir().unwrap();
+    let (root, outside) = (base.path().join("root"), base.path().join("out"));
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(outside.join("clients/acme")).unwrap();
+    std::fs::write(outside.join("clients/acme/.lakeleto-mart"), "{}").unwrap();
+    std::fs::write(outside.join("salaries.csv"), "id,v\n1,2\n").unwrap();
+    for link in ["plain", "some@latest", "data/ref"] {
+        std::os::unix::fs::symlink(&outside, root.join(link)).unwrap();
+    }
+    let mart = root.join("mart");
+    std::fs::create_dir_all(mart.join("promoted")).unwrap();
+    std::fs::write(mart.join(".lakeleto-mart"), "{}").unwrap();
+    let record = r#"{"record":1,"version":"v20261130T005320Z","promoted_at_ms":1,"lakeleto_version":"0",
+        "checks":[{"gate":"schema","status":"passed","reason":"SECRET"}]}"#;
+    std::fs::create_dir(outside.join("records")).unwrap();
+    std::fs::write(outside.join("records/000001.json"), record).unwrap();
+    std::fs::write(mart.join("v20261130T005320Z.parquet"), "").unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("records/000001.json"),
+        mart.join("promoted/000001.json"),
+    )
+    .unwrap();
+    // One whose records are elsewhere altogether, and one that says elsewhere what was withdrawn.
+    for (name, link, to) in [
+        ("mart2", "promoted", "records"),
+        ("mart3", "v20261130T005320Z.withdrawn", "salaries.csv"),
+    ] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join(".lakeleto-mart"), "{}").unwrap();
+        std::fs::write(root.join(name).join("v20261130T005320Z.parquet"), "").unwrap();
+        std::os::unix::fs::symlink(outside.join(to), root.join(name).join(link)).unwrap();
+    }
+    // A table's metadata: the file that is read, or the directory it is in.
+    let metadata = r#"{"schema":{"type":"struct","fields":[
+        {"id":1,"name":"SECRET","type":"long","required":false}]},"last-updated-ms":1}"#;
+    std::fs::create_dir_all(outside.join("metadata")).unwrap();
+    std::fs::write(outside.join("metadata/v1.metadata.json"), metadata).unwrap();
+    std::fs::create_dir_all(outside.join("log")).unwrap();
+    std::fs::write(
+        outside.join("log/00000000000000000000.json"),
+        r#"{"SECRET":"#,
+    )
+    .unwrap();
+    for (link, to) in [
+        ("ice/metadata/v1.metadata.json", "metadata/v1.metadata.json"),
+        ("ice2/metadata", "metadata"),
+        (
+            "delta/_delta_log/00000000000000000000.json",
+            "log/00000000000000000000.json",
+        ),
+        ("delta2/_delta_log", "log"),
+    ] {
+        std::fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.join(to), root.join(link)).unwrap();
+    }
+    for (uri, refused) in [
+        ("/v1/list?dir=plain", true),
+        ("/v1/list?dir=some@latest", true),
+        ("/v1/mart?path=some@latest", true),
+        ("/v1/mart?path=some@latest/clients/acme", true),
+        ("/v1/schema?path=data", true),
+        ("/v1/schema?path=data&format=parquet", true),
+        ("/v1/schema?path=mart@latest", true),
+        ("/v1/schema?path=mart/v20261130T005320Z.parquet", true),
+        ("/v1/mart?path=mart", true),
+        ("/v1/mart?path=mart2", true),
+        ("/v1/mart?path=mart3", true),
+        ("/v1/mart?path=none", false),
+        #[cfg(feature = "iceberg")]
+        ("/v1/schema?path=ice", true),
+        #[cfg(feature = "iceberg")]
+        ("/v1/files?path=ice2", true),
+        #[cfg(feature = "delta")]
+        ("/v1/schema?path=delta", true),
+        #[cfg(feature = "delta")]
+        ("/v1/files?path=delta2", true),
+    ] {
+        let app = router(
+            EngineRegistry::new(Arc::new(LocalReaderEngine::default())),
+            10_000,
+            None,
+            Some(std::fs::canonicalize(&root).unwrap()),
+            true,
+            generic_store(),
+        );
+        let r = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!status.is_success(), "{uri}: {body}");
+        assert_eq!(
+            status == StatusCode::FORBIDDEN,
+            refused,
+            "{uri}: {status} {body}"
+        );
+        for told in ["acme", "salaries", "SECRET"] {
+            assert!(!body.contains(told), "{uri}: {body}");
+        }
+    }
+}
+
+/// A directory whose links lead to the same ones over and over is refused by every read of it, with a
+/// root or without, whatever the format it is asked for in and whatever else is in it.
+#[cfg(all(feature = "sql", unix))]
+#[tokio::test]
+async fn a_directory_of_tangled_links_is_refused_by_every_read() {
+    let base = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(base.path()).unwrap();
+    // One that looks like a Delta table, and one whose links are where no Parquet file is looked for.
+    for (name, before) in [("log", ""), ("hidden", "_")] {
+        let at = |i: usize| root.join(name).join(format!("{before}{i}"));
+        std::fs::create_dir_all(root.join(name).join("_delta_log")).unwrap();
+        for i in 0..40 {
+            std::fs::create_dir(at(i)).unwrap();
+            for link in ["a", "b"] {
+                std::os::unix::fs::symlink(at(i + 1), at(i).join(link)).unwrap();
+            }
+        }
+        std::fs::create_dir(at(40)).unwrap();
+        std::fs::write(at(40).join("t.csv"), "id\n1\n").unwrap();
+        write_tiny_parquet(&at(40).join("t.parquet"));
+    }
+    for root in [None, Some(root.clone())] {
+        for uri in [
+            "/v1/schema?path=log&format=parquet",
+            "/v1/rows?path=log&format=parquet",
+            "/v1/rows?path=log&format=parquet&sort=id",
+            "/v1/files?path=log&format=parquet",
+            "/v1/rows?path=log&format=csv&sort=id",
+            "/v1/rows?path=hidden&format=csv&sort=id",
+        ] {
+            let named = format!("path={}/", base.path().display());
+            let app = router(
+                EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+                    .with_sql(Arc::new(lakeleto::engine::sql::DataFusionEngine::new())),
+                10_000,
+                None,
+                root.clone(),
+                true,
+                generic_store(),
+            );
+            let uri = match &root {
+                Some(_) => uri.to_string(),
+                None => uri.replace("path=", &named),
+            };
+            let r = app
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(!status.is_success(), "{uri}: {body}");
+            assert!(body.contains("over and over"), "{uri}: {status} {body}");
+        }
+    }
+}
+
+/// A Parquet file is read through a link by SQL too, whatever the file it leads to is called: a
+/// cache keeps its files under their digests, and links to them.
+#[cfg(all(feature = "sql", unix))]
+#[tokio::test]
+async fn under_root_sql_reads_a_parquet_file_through_a_link_to_any_name() {
+    let base = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(base.path()).unwrap();
+    std::fs::create_dir_all(root.join("blobs")).unwrap();
+    write_tiny_parquet(&root.join("blobs/3f1c9ab2"));
+    std::os::unix::fs::symlink("blobs/3f1c9ab2", root.join("train.parquet")).unwrap();
+    std::fs::copy(root.join("blobs/3f1c9ab2"), root.join("p[1].PARQUET")).unwrap();
+    for (path, confined) in [
+        ("train.parquet", true),
+        ("p%5B1%5D.PARQUET", true),
+        ("train.parquet", false),
+        ("p%5B1%5D.PARQUET", false),
+    ] {
+        let app = router(
+            EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+                .with_sql(Arc::new(lakeleto::engine::sql::DataFusionEngine::new())),
+            10_000,
+            None,
+            confined.then(|| root.clone()),
+            true,
+            generic_store(),
+        );
+        let uri = format!("/v1/rows?path={}/{path}&sort=id", root.display());
+        let r = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            status.is_success() && body.contains(r#"{"id":2}"#),
+            "{uri} {confined}: {status} {body}"
+        );
+    }
+}
+
+/// With no root a pattern is read, and of the files that it matches those that are Parquet by name.
+#[cfg(feature = "sql")]
+#[test]
+fn a_pattern_of_parquet_files_reads_those_among_others() {
+    let base = tempfile::tempdir().unwrap();
+    for name in ["part-0.parquet", "part-1.parquet"] {
+        write_tiny_parquet(&base.path().join(name));
+    }
+    std::fs::write(base.path().join("_SUCCESS"), "").unwrap();
+    std::fs::write(base.path().join("README"), "notes").unwrap();
+    for (pattern, rows) in [("*", 4), ("part-*", 4), ("*.par*", 4), ("part-0.*", 2)] {
+        let read = std::process::Command::new(env!("CARGO_BIN_EXE_lakeleto"))
+            .args(["query", "SELECT count(*) AS n FROM t", "-o", "json"])
+            .args(["--format", "parquet", "--file"])
+            .arg(base.path().join(pattern))
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&read.stdout).replace([' ', '\n'], "");
+        assert!(
+            out.contains(&format!("\"n\":{rows}")),
+            "{pattern}: {read:?}"
+        );
+    }
+}
+
+/// Under `--root`, nothing outside is read by a path that the system and DataFusion resolve
+/// differently: `..` from what is no directory, a name that DataFusion takes for a pattern, and a
+/// link among the files of a directory that it lists itself.
+#[cfg(all(feature = "sql", unix))]
+#[tokio::test]
+async fn under_root_the_sql_engine_reads_only_what_was_checked() {
+    let base = tempfile::tempdir().unwrap();
+    let (root, outside) = (base.path().join("root"), base.path().join("out"));
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("t.csv"), "id,v\n1,outside\n").unwrap();
+    let inside = "id,v\n1,inside\n";
+    std::fs::write(root.join("in.csv"), inside).unwrap();
+    // Named as a pattern is, beside what it would match.
+    std::fs::write(root.join("a[1].csv"), inside).unwrap();
+    std::fs::write(root.join("a1.csv"), "id,v\n1,another\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("t.csv"), root.join("link.csv")).unwrap();
+    std::os::unix::fs::symlink(outside.join("t.csv"), root.join("dir/link.csv")).unwrap();
+    // `deep/../..` is `p` to the system, and as text it is where the root is.
+    std::fs::create_dir_all(root.join("p/q/r")).unwrap();
+    std::fs::create_dir(root.join("p/out")).unwrap();
+    std::fs::write(root.join("p/out/t.csv"), inside).unwrap();
+    std::os::unix::fs::symlink(root.join("p/q/r"), root.join("deep")).unwrap();
+
+    let app = || {
+        router(
+            EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+                .with_sql(Arc::new(lakeleto::engine::sql::DataFusionEngine::new())),
+            10_000,
+            None,
+            Some(std::fs::canonicalize(&root).unwrap()),
+            true,
+            generic_store(),
+        )
+    };
+    // Each route that the SQL engine answers, and the reader's own beside them.
+    let ask = |path: &str, format: Option<&str>| {
+        let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        let format = format.map_or(String::new(), |f| format!("&format={f}"));
+        let get = |route: &str, rest: &str| {
+            Request::builder()
+                .uri(format!("/v1/{route}?path={path}{format}{rest}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        [
+            get("rows", "&sort=id"),
+            get("export", "&fmt=csv&sort=id"),
+            get("stats", ""),
+            get("preview", ""),
+        ]
+    };
+    let query = |path: &str, format: Option<&str>| {
+        let table = serde_json::json!({ "name": "t", "path": path, "format": format });
+        let body = serde_json::json!({ "sql": "SELECT * FROM t", "tables": [table] });
+        Request::builder()
+            .method("POST")
+            .uri("/v1/query")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (csv, no) = (Some("csv"), None);
+    for (path, format, read) in [
+        ("in.csv", no, true),
+        ("a[1].csv", no, true),
+        ("dir/../in.csv", no, true),
+        ("deep/../../out/t.csv", no, true),
+        ("none/../../out/t.csv", no, false),
+        ("in.csv/../../out/t.csv", no, false),
+        ("link.csv", no, false),
+        ("link.csv/.", no, false),
+        ("lin*.csv", no, false),
+        ("lin?.csv", no, false),
+        ("lin[k].csv", no, false),
+        ("dir/*.csv", no, false),
+        ("dir", csv, false),
+        ("dir/", csv, false),
+    ] {
+        let mut asked = Vec::from(ask(path, format));
+        asked.push(query(path, format));
+        for request in asked {
+            let what = format!("{} {path}", request.uri().path());
+            let r = app().oneshot(request).await.unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                !body.contains(",outside") && !body.contains("\"outside\""),
+                "{what}: {body}"
+            );
+            assert!(!body.contains("another"), "{what}: {body}");
+            if read {
+                assert!(
+                    status.is_success() && body.contains("inside"),
+                    "{what}: {status} {body}"
+                );
+            } else {
+                let refused = [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND];
+                assert!(refused.contains(&status), "{what}: {status} {body}");
+                // Nor does the refusal say where the root is.
+                assert!(!body.contains("/root"), "{what}: {body}");
+            }
+        }
+    }
+}
+
 /// Under `--root`, a relative path is the root's on every route that takes one, wherever the
 /// server was started: it answers what the same file named absolutely answers, and one that climbs
 /// out of the root is refused as any path outside it is.
@@ -2568,7 +2907,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.17");
+    assert_eq!(engines["protocol"], "1.14");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);
@@ -2928,13 +3267,12 @@ impl WorkspaceStore for RecordingStore {
     fn get(&self, id: &str) -> lakeleto::error::Result<lakeleto::workspace::Workspace> {
         self.inner.get(id)
     }
-    fn save_if(
+    fn save(
         &self,
         id: &str,
         ws: &lakeleto::workspace::Workspace,
-        expected: Option<u64>,
     ) -> lakeleto::error::Result<lakeleto::workspace::Workspace> {
-        self.inner.save_if(id, ws, expected)
+        self.inner.save(id, ws)
     }
     fn delete(&self, id: &str) -> lakeleto::error::Result<()> {
         self.inner.delete(id)
@@ -5301,368 +5639,4 @@ async fn a_server_with_a_token_answers_any_name() {
     assert_eq!(r.status(), StatusCode::OK);
     let (status, _) = addressed(app_auth("s3cret"), "/", Some("lakeleto.internal")).await;
     assert_eq!(status, StatusCode::OK);
-}
-
-// ---- a workspace save that cannot silently lose work (N0, protocol 1.15) ----
-
-/// One request to a workspace route, with headers: the status, the `ETag` and the body.
-async fn ws_call(
-    store: &Arc<dyn WorkspaceStore>,
-    method: &str,
-    id: &str,
-    if_match: Option<&str>,
-    body: Option<&serde_json::Value>,
-) -> (StatusCode, Option<String>, serde_json::Value) {
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(format!("/v1/workspaces/{id}"));
-    if let Some(v) = if_match {
-        builder = builder.header("if-match", v);
-    }
-    let req = match body {
-        Some(v) => builder
-            .header("content-type", "application/json")
-            .body(Body::from(v.to_string()))
-            .unwrap(),
-        None => builder.body(Body::empty()).unwrap(),
-    };
-    let resp = app_store(store.clone()).oneshot(req).await.unwrap();
-    let status = resp.status();
-    let etag = resp
-        .headers()
-        .get("etag")
-        .map(|v| v.to_str().unwrap().to_string());
-    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, etag, json)
-}
-
-#[tokio::test]
-async fn two_clients_on_one_version_the_second_save_is_a_409_with_the_document_as_it_is() {
-    let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
-    let id = store.create("shared").unwrap().id;
-
-    // Both load it. The ETag is the document's version, quoted.
-    let (st, etag, doc) = ws_call(&store, "GET", &id, None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let etag = etag.expect("GET names the version");
-    assert_eq!(etag, format!("\"{}\"", doc["updated_at_ms"]));
-
-    // The first saves two tabs, holding that version.
-    let mut first = doc.clone();
-    first["tabs"] = serde_json::json!([
-        { "id": "a1", "kind": "data", "ref_id": "c1" },
-        { "id": "a2", "kind": "data", "ref_id": "c2" },
-    ]);
-    let (st, etag1, saved) = ws_call(&store, "PUT", &id, Some(&etag), Some(&first)).await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    let etag1 = etag1.expect("a save names the new version");
-    assert_ne!(etag1, etag);
-
-    // The second, still holding the old one, is refused and handed the document as it is now.
-    let mut second = doc.clone();
-    second["tabs"] = serde_json::json!([{ "id": "b1", "kind": "data", "ref_id": "c3" }]);
-    let (st, etag_now, body) = ws_call(&store, "PUT", &id, Some(&etag), Some(&second)).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{body}");
-    assert_eq!(etag_now.as_deref(), Some(etag1.as_str()));
-    assert!(
-        body["error"].as_str().unwrap().contains("changed since"),
-        "{body}"
-    );
-    let tabs: Vec<&str> = body["current"]["tabs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        tabs,
-        ["a1", "a2"],
-        "the first writer's tabs are still there"
-    );
-    assert_eq!(store.get(&id).unwrap().tabs.len(), 2, "nothing was written");
-
-    // With the version it was handed, the second saves.
-    let (st, _, saved) = ws_call(&store, "PUT", &id, Some(&etag1), Some(&second)).await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    assert_eq!(saved["tabs"].as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn a_save_with_no_if_match_is_taken_as_before_and_one_that_cannot_be_read_is_a_400() {
-    let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
-    let id = store.create("solo").unwrap().id;
-    let (_, etag, mut doc) = ws_call(&store, "GET", &id, None, None).await;
-    let etag = etag.unwrap();
-
-    // An older client sends no precondition, and its body still says the version it loaded: the
-    // save is taken, twice over.
-    doc["name"] = "first".into();
-    let (st, ..) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
-    assert_eq!(st, StatusCode::OK);
-    doc["name"] = "second".into();
-    let (st, _, saved) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(saved["name"], "second");
-
-    // `*` asks only that the workspace exists.
-    let (st, ..) = ws_call(&store, "PUT", &id, Some("*"), Some(&doc)).await;
-    assert_eq!(st, StatusCode::OK);
-    // A weak tag, and a list of tags, are read for their versions.
-    let now = format!("\"{}\"", store.get(&id).unwrap().updated_at_ms);
-    let (st, ..) = ws_call(&store, "PUT", &id, Some(&format!("W/{now}")), Some(&doc)).await;
-    assert_eq!(st, StatusCode::OK);
-    let now = format!("\"{}\"", store.get(&id).unwrap().updated_at_ms);
-    let (st, ..) = ws_call(
-        &store,
-        "PUT",
-        &id,
-        Some(&format!("{etag}, {now}")),
-        Some(&doc),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    // A precondition that cannot be read is refused: taking it for none would overwrite.
-    for bad in ["\"yesterday\"", "12", "\"12", "", "\"-3\""] {
-        let before = store.get(&id).unwrap().updated_at_ms;
-        let (st, _, body) = ws_call(&store, "PUT", &id, Some(bad), Some(&doc)).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("If-Match"),
-            "{body}"
-        );
-        assert_eq!(
-            store.get(&id).unwrap().updated_at_ms,
-            before,
-            "{bad:?} wrote"
-        );
-    }
-    // A workspace that is not there is a 404, with or without one.
-    let (st, ..) = ws_call(&store, "PUT", "ws-nope", Some(&etag), Some(&doc)).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-}
-
-// ---- open tabs are each caller's own (protocol 1.16) ----
-
-/// One request to a route under a workspace: the status, the `ETag` and the body.
-async fn ws_sub_call(
-    store: &Arc<dyn WorkspaceStore>,
-    method: &str,
-    path: &str,
-    if_match: Option<&str>,
-    body: Option<serde_json::Value>,
-) -> (StatusCode, Option<String>, serde_json::Value) {
-    let mut builder = Request::builder().method(method).uri(path);
-    if let Some(v) = if_match {
-        builder = builder.header("if-match", v);
-    }
-    let req = match body {
-        Some(v) => builder
-            .header("content-type", "application/json")
-            .body(Body::from(v.to_string()))
-            .unwrap(),
-        None => builder.body(Body::empty()).unwrap(),
-    };
-    let resp = app_store(store.clone()).oneshot(req).await.unwrap();
-    let status = resp.status();
-    let etag = resp
-        .headers()
-        .get("etag")
-        .map(|v| v.to_str().unwrap().to_string());
-    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, etag, json)
-}
-
-#[tokio::test]
-async fn tabs_are_kept_beside_the_workspace_and_saved_under_their_own_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
-    let id = store.create("shared").unwrap().id;
-    let tabs = format!("/v1/workspaces/{id}/tabs");
-    let (_, ws_etag, _) = ws_call(&store, "GET", &id, None, None).await;
-
-    // Never saved: `tabs` is null at version 0, which is what a first save names.
-    let (st, etag, body) = ws_sub_call(&store, "GET", &tabs, None, None).await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        serde_json::json!({ "tabs": null, "updated_at_ms": 0 })
-    );
-    assert_eq!(etag.as_deref(), Some("\"0\""));
-
-    let two = serde_json::json!({ "tabs": [
-        { "id": "a1", "kind": "connection", "ref_id": "", "view": { "sql": "SELECT 1" } },
-        { "id": "a2", "kind": "connection", "ref_id": "", "view": { "sql": "SELECT 2" } },
-    ]});
-    let (st, etag1, saved) =
-        ws_sub_call(&store, "PUT", &tabs, Some("\"0\""), Some(two.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    assert_eq!(
-        saved["tabs"], two["tabs"],
-        "a tab's view comes back as it went in"
-    );
-    let etag1 = etag1.expect("a save names the new version");
-    assert_eq!(etag1, format!("\"{}\"", saved["updated_at_ms"]));
-
-    // A second window, still at "never saved", is refused and handed the tabs as they are.
-    let one = serde_json::json!({ "tabs": [{ "id": "b1", "kind": "connection", "ref_id": "", "view": {} }] });
-    let (st, etag_now, body) =
-        ws_sub_call(&store, "PUT", &tabs, Some("\"0\""), Some(one.clone())).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{body}");
-    assert_eq!(etag_now.as_deref(), Some(etag1.as_str()));
-    assert_eq!(body["current"]["tabs"], two["tabs"]);
-    assert!(
-        body["error"].as_str().unwrap().contains("changed since"),
-        "{body}"
-    );
-    let (st, ..) = ws_sub_call(&store, "PUT", &tabs, Some("yesterday"), Some(one.clone())).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    // Closing every tab is saved as that, not as "never saved".
-    let (st, _, closed) = ws_sub_call(
-        &store,
-        "PUT",
-        &tabs,
-        Some(&etag1),
-        Some(serde_json::json!({ "tabs": [] })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(closed["tabs"], serde_json::json!([]));
-    let (_, _, again) = ws_sub_call(&store, "GET", &tabs, None, None).await;
-    assert_eq!(again["tabs"], serde_json::json!([]));
-
-    // None of it touched the workspace document or its version.
-    let (_, ws_etag_now, doc) = ws_call(&store, "GET", &id, None, None).await;
-    assert_eq!(ws_etag_now, ws_etag);
-    assert_eq!(doc["tabs"], serde_json::json!([]));
-
-    // An export carries the caller's tabs, so an import reopens on them.
-    ws_sub_call(&store, "PUT", &tabs, None, Some(two.clone())).await;
-    let (st, _, bundle) = ws_sub_call(
-        &store,
-        "GET",
-        &format!("/v1/workspaces/{id}/export"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(bundle["workspace"]["tabs"], two["tabs"]);
-
-    // Imported, the bundle's tabs are the importer's own again, and the new document has none.
-    let (st, _, imported) =
-        ws_sub_call(&store, "POST", "/v1/workspaces/import", None, Some(bundle)).await;
-    assert_eq!(st, StatusCode::OK, "{imported}");
-    assert_eq!(imported["tabs"], serde_json::json!([]));
-    let new_id = imported["id"].as_str().unwrap();
-    let (_, _, theirs) = ws_sub_call(
-        &store,
-        "GET",
-        &format!("/v1/workspaces/{new_id}/tabs"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(theirs["tabs"], two["tabs"]);
-
-    // No workspace, no tabs.
-    let (st, ..) = ws_sub_call(&store, "GET", "/v1/workspaces/ws-nope/tabs", None, None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    let (st, ..) = ws_sub_call(
-        &store,
-        "PUT",
-        "/v1/workspaces/ws-nope/tabs",
-        None,
-        Some(one),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-}
-
-/// A store that keeps no tabs of its own answers `501`, which is what tells a client to keep
-/// them in the workspace document as before.
-#[tokio::test]
-async fn a_store_that_keeps_no_tabs_says_so_with_a_501() {
-    let store: Arc<dyn WorkspaceStore> = Arc::new(RecordingStore::new());
-    let id = store.create("old store").unwrap().id;
-    let tabs = format!("/v1/workspaces/{id}/tabs");
-    let (st, _, body) = ws_sub_call(&store, "GET", &tabs, None, None).await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{body}");
-    let (st, ..) = ws_sub_call(
-        &store,
-        "PUT",
-        &tabs,
-        None,
-        Some(serde_json::json!({ "tabs": [] })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
-    // Its export is the document as it is, and an import keeps a bundle's tabs in the new
-    // document, the only place such a store has for them.
-    let mut doc = store.get(&id).unwrap();
-    doc.tabs = vec![lakeleto::workspace::Tab {
-        id: "t1".into(),
-        kind: "connection".into(),
-        ref_id: String::new(),
-        view: serde_json::json!({ "sql": "SELECT 1" }),
-    }];
-    store.save(&id, &doc).unwrap();
-    let (st, _, bundle) = ws_sub_call(
-        &store,
-        "GET",
-        &format!("/v1/workspaces/{id}/export"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(bundle["workspace"]["tabs"][0]["id"], "t1");
-    let (st, _, imported) =
-        ws_sub_call(&store, "POST", "/v1/workspaces/import", None, Some(bundle)).await;
-    assert_eq!(st, StatusCode::OK, "{imported}");
-    assert_eq!(imported["tabs"][0]["id"], "t1");
-}
-
-// ---- notes (protocol 1.17) ----
-
-/// A note is part of the workspace document. A `PUT` from a client that does not know notes
-/// (its JSON has no `notes` key) keeps them; one with `"notes": []` removes them.
-#[tokio::test]
-async fn a_put_without_a_notes_key_keeps_the_notes_and_an_empty_list_removes_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
-    let id = store.create("with notes").unwrap().id;
-    let (_, _, mut doc) = ws_call(&store, "GET", &id, None, None).await;
-    assert!(
-        doc.get("notes").is_none(),
-        "no notes key until there are notes: {doc}"
-    );
-
-    doc["notes"] = serde_json::json!([{
-        "id": "n1", "title": "runbook/first", "body_md": "# Hello\n\n<script>alert(1)</script>",
-        "created_at_ms": 1, "updated_at_ms": 2, "anchors": [{ "conn": "c1" }],
-    }]);
-    let (st, _, saved) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    // The body is kept as it was written: the server never reads or renders it.
-    assert_eq!(saved["notes"][0]["body_md"], doc["notes"][0]["body_md"]);
-    assert_eq!(saved["notes"][0]["anchors"][0]["conn"], "c1");
-
-    let mut older = saved.clone();
-    older.as_object_mut().unwrap().remove("notes");
-    older["name"] = "from an older client".into();
-    let (st, _, kept) = ws_call(&store, "PUT", &id, None, Some(&older)).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(kept["name"], "from an older client");
-    assert_eq!(kept["notes"][0]["id"], "n1");
-
-    let mut cleared = kept.clone();
-    cleared["notes"] = serde_json::json!([]);
-    let (st, _, gone) = ws_call(&store, "PUT", &id, None, Some(&cleared)).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(gone["notes"], serde_json::json!([]));
 }

@@ -5,45 +5,19 @@
 //! spec's SQL, so a file and a warehouse table can be compared by two numbers.
 //!
 //! A type with no family under the spec (a list, a struct, a map, binary, a time of day,
-//! an interval, a half-precision float) is refused by name, never printed and hoped for.
-//! So is a value that the spec refuses, such as a decimal of more than 38 digits once
-//! scaled.
+//! an interval, a decimal over 38 digits, a half-precision float) is refused by name,
+//! never printed and hoped for.
 //!
 //! A timestamp finer than a microsecond is compared at the microsecond it falls in: a
 //! change below that is not seen.
-
-use std::collections::HashMap;
-use std::fmt;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Schema, TimeUnit};
 
-use crate::row_digest::native::{decimal_text, digest, float_text, write_cell, Checksum, Value};
-use crate::row_digest::{compare_as, folded, CompareAs, Family, MAX_PLACES};
-
-/// Why there is no digest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-    /// The spec gives this table no checksum: a type with no family, a value it refuses, or
-    /// two columns with one name.
-    Refused(String),
-    /// The caller asked what cannot be done: a column compared as its type is not, or at more
-    /// than [`MAX_PLACES`].
-    Asked(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Refused(why) | Error::Asked(why) => f.write_str(why),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
+use crate::row_digest::native::{digest, float_text, write_cell, Checksum, Value};
+use crate::row_digest::{compare_as, CompareAs, Family};
 
 /// A column that is compared, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +34,7 @@ pub fn family(data_type: &DataType) -> Option<Family> {
             Family::Exact { scale: Some(0) }
         }
         // A negative scale is a whole number that ends in zeros.
-        Decimal32(_, s) | Decimal64(_, s) | Decimal128(_, s) | Decimal256(_, s) => Family::Exact {
+        Decimal32(_, s) | Decimal64(_, s) | Decimal128(_, s) => Family::Exact {
             scale: Some(u32::from(s.max(&0).unsigned_abs())),
         },
         Float32 | Float64 => Family::Float,
@@ -80,7 +54,7 @@ pub fn family(data_type: &DataType) -> Option<Family> {
 ///
 /// `float_digits` is the places a float is rounded to
 /// ([`crate::row_digest::DEFAULT_FLOAT_DIGITS`] unless there is a reason).
-pub fn columns(schema: &Schema, float_digits: u32) -> Result<Vec<Column>, Error> {
+pub fn columns(schema: &Schema, float_digits: u32) -> Result<Vec<Column>, String> {
     let mut refused = Vec::new();
     let mut out = Vec::new();
     for field in schema.fields() {
@@ -91,59 +65,39 @@ pub fn columns(schema: &Schema, float_digits: u32) -> Result<Vec<Column>, Error>
         }
     }
     if !refused.is_empty() {
-        let why = format!("no digest for a column of {}", refused.join(", "));
-        return Err(Error::Refused(why));
+        return Err(format!("no digest for a column of {}", refused.join(", ")));
     }
     in_order(&mut out)?;
     Ok(out)
 }
 
-/// The spec's order: by name, which must tell the columns apart.
-fn in_order(columns: &mut [Column]) -> Result<(), Error> {
-    columns.sort_by_cached_key(|c| folded(&c.name));
+/// The spec's order: by lower-cased name, which must tell the columns apart.
+fn in_order(columns: &mut [Column]) -> Result<(), String> {
+    columns.sort_by_cached_key(|c| c.name.to_lowercase());
     match columns
         .windows(2)
-        .find(|w| folded(&w[0].name) == folded(&w[1].name))
+        .find(|w| w[0].name.to_lowercase() == w[1].name.to_lowercase())
     {
-        Some(w) => Err(two_named(&w[0].name)),
+        Some(w) => Err(format!(
+            "two columns are named `{}`, ignoring case",
+            w[0].name.to_lowercase()
+        )),
         None => Ok(()),
     }
 }
 
-fn two_named(name: &str) -> Error {
-    let name = folded(name);
-    Error::Refused(format!("two columns are named `{name}`, ignoring case"))
-}
-
-/// The columns of `batch` by name, in lower case, and `None` for a name that two have.
-fn by_name(batch: &RecordBatch) -> HashMap<String, Option<&ArrayRef>> {
-    let mut found = HashMap::with_capacity(batch.num_columns());
-    for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
-        found
-            .entry(folded(field.name()))
-            .and_modify(|one| *one = None)
-            .or_insert(Some(column));
-    }
-    found
-}
-
 /// The digest of every row of `batch`, over `columns` in any order.
 ///
-/// Columns are found by name, ignoring case. One the batch does not have is NULL in every
-/// row, as one added to a table after a file was written is. `Err` is a value the spec
-/// refuses, a column whose type cannot be compared as asked, or a name that two columns of
-/// the batch have.
-pub fn row_digests(batch: &RecordBatch, columns: &[Column]) -> Result<Vec<u64>, Error> {
+/// A column the batch does not have is NULL in every row, as one added to a table after
+/// a file was written is. `Err` is a value the spec refuses, or a column whose type
+/// cannot be compared as asked.
+pub fn row_digests(batch: &RecordBatch, columns: &[Column]) -> Result<Vec<u64>, String> {
     let mut columns = columns.to_vec();
     in_order(&mut columns)?;
-    let found = by_name(batch);
     let cells = columns
         .iter()
-        .map(|c| match found.get(&folded(&c.name)) {
-            Some(Some(a)) => {
-                writer(a, c.compare).map_err(|e| Error::Asked(format!("column `{}`: {e}", c.name)))
-            }
-            Some(None) => Err(two_named(&c.name)),
+        .map(|c| match batch.column_by_name(&c.name) {
+            Some(a) => writer(a, c.compare).map_err(|e| format!("column `{}`: {e}", c.name)),
             None => Ok(null()),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -153,7 +107,7 @@ pub fn row_digests(batch: &RecordBatch, columns: &[Column]) -> Result<Vec<u64>, 
             text.clear();
             for (write, c) in cells.iter().zip(&columns) {
                 write(row, &mut text)
-                    .map_err(|e| Error::Refused(format!("column `{}`, row {row}: {e}", c.name)))?;
+                    .map_err(|e| format!("column `{}`, row {row}: {e}", c.name))?;
             }
             Ok(digest(&text))
         })
@@ -161,14 +115,14 @@ pub fn row_digests(batch: &RecordBatch, columns: &[Column]) -> Result<Vec<u64>, 
 }
 
 /// Add `batch`'s rows to a table's checksum.
-pub fn add(to: &mut Checksum, batch: &RecordBatch, columns: &[Column]) -> Result<(), Error> {
+pub fn add(to: &mut Checksum, batch: &RecordBatch, columns: &[Column]) -> Result<(), String> {
     row_digests(batch, columns)?
         .into_iter()
         .for_each(|d| to.add(d));
     Ok(())
 }
 
-/// Writes one row's cell of one column, or says why the spec refuses its value.
+/// Writes one row's cell of one column.
 type Writer = Box<dyn Fn(usize, &mut String) -> Result<(), String>>;
 
 fn null() -> Writer {
@@ -216,14 +170,8 @@ fn rescale(v: i128, scale: i32, places: u32) -> Result<i128, String> {
     Ok(scaled)
 }
 
-/// A writer of the column `a`, or why it is not compared so.
 fn writer(a: &ArrayRef, compare: CompareAs) -> Result<Writer, String> {
     use DataType::*;
-    if matches!(compare, CompareAs::Scaled { places, .. } if places > MAX_PLACES) {
-        return Err(format!(
-            "nothing is compared at more than {MAX_PLACES} places"
-        ));
-    }
     macro_rules! number {
         ($t:ty, $scale:expr, $places:expr) => {{
             let (scale, places) = ($scale, $places);
@@ -244,18 +192,10 @@ fn writer(a: &ArrayRef, compare: CompareAs) -> Result<Writer, String> {
             })
         }};
     }
-    // DuckDB writes an infinite date or timestamp to a file as the largest number of its
-    // type, or minus that. A store refuses it, and so must this.
     macro_rules! timestamp {
         ($t:ty, $micros:expr) => {
             cells(a.as_primitive::<$t>().clone(), |a, row, out| {
-                let v = a.value(row);
-                if v.unsigned_abs() >= i64::MAX.unsigned_abs() {
-                    return Err(format!(
-                        "{v} is how a file holds an infinite timestamp, which has no microseconds"
-                    ));
-                }
-                let v = $micros(v).ok_or("a timestamp too far away to count")?;
+                let v = $micros(a.value(row)).ok_or("a timestamp too far away to count")?;
                 write_cell(out, &Value::Timestamp(v));
                 Ok(())
             })
@@ -287,19 +227,6 @@ fn writer(a: &ArrayRef, compare: CompareAs) -> Result<Writer, String> {
             Decimal32(_, s) => number!(Decimal32Type, i32::from(*s), places),
             Decimal64(_, s) => number!(Decimal64Type, i32::from(*s), places),
             Decimal128(_, s) => number!(Decimal128Type, i32::from(*s), places),
-            // Wider than an i128, so rounded as text. What is left fits one, or is refused.
-            Decimal256(_, s) => {
-                let scale = *s;
-                cells(
-                    a.as_primitive::<Decimal256Type>().clone(),
-                    move |a, row, out| {
-                        let exact = pointed(&a.value(row).to_string(), scale);
-                        let text = decimal_text(&exact, places).ok_or(TOO_WIDE)?;
-                        write_cell(out, &Value::Scaled(text.parse().map_err(|_| TOO_WIDE)?));
-                        Ok(())
-                    },
-                )
-            }
             // Widened first, which is exact.
             Float32 => float!(Float32Type, places),
             Float64 => float!(Float64Type, places),
@@ -311,13 +238,7 @@ fn writer(a: &ArrayRef, compare: CompareAs) -> Result<Writer, String> {
         }),
         (CompareAs::Date, Date32) => {
             cells(a.as_primitive::<Date32Type>().clone(), |a, row, out| {
-                let v = a.value(row);
-                if v.unsigned_abs() >= i32::MAX.unsigned_abs() {
-                    return Err(format!(
-                        "{v} is how a file holds an infinite date, which has no day number"
-                    ));
-                }
-                write_cell(out, &Value::Date(v));
+                write_cell(out, &Value::Date(a.value(row)));
                 Ok(())
             })
         }
@@ -349,27 +270,6 @@ fn writer(a: &ArrayRef, compare: CompareAs) -> Result<Writer, String> {
     })
 }
 
-/// An unscaled decimal's digits with its point put in. Arrow's own text of one is cut to the
-/// digits its type declares, with no word of it, and neither it nor Parquet holds a value to
-/// those.
-fn pointed(unscaled: &str, scale: i8) -> String {
-    let (sign, digits) = match unscaled.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", unscaled),
-    };
-    match usize::try_from(scale) {
-        Ok(scale) => {
-            let digits = format!("{digits:0>width$}", width = scale + 1);
-            let (int, frac) = digits.split_at(digits.len() - scale);
-            format!("{sign}{int}.{frac}")
-        }
-        Err(_) => {
-            let zeros = "0".repeat(scale.unsigned_abs().into());
-            format!("{sign}{digits}{zeros}")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -386,14 +286,7 @@ mod tests {
             .unwrap()
     }
 
-    fn refuses<T: fmt::Debug>(got: Result<T, Error>, why: &str) {
-        match got {
-            Err(Error::Refused(says)) if says.contains(why) => {}
-            other => panic!("not refused for {why}: {other:?}"),
-        }
-    }
-
-    fn all(b: &RecordBatch) -> Result<Vec<u64>, Error> {
+    fn all(b: &RecordBatch) -> Result<Vec<u64>, String> {
         row_digests(b, &columns(&b.schema(), 6)?)
     }
 
@@ -471,7 +364,6 @@ mod tests {
                     .unwrap(),
             )
         };
-        let wide = |v: &str, s: i8| -> ArrayRef { Arc::new(decimal256(v, s)) };
         same(
             vec![
                 Arc::new(Int8Array::from(vec![7])),
@@ -480,8 +372,6 @@ mod tests {
                 Arc::new(Float32Array::from(vec![7.0])),
                 decimal(700, 2),
                 decimal(70_000_000, 7),
-                wide("7", 0),
-                wide(&format!("7{}", "0".repeat(60)), 60),
             ],
             CompareAs::Scaled {
                 places: 6,
@@ -520,117 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_column_is_found_whatever_case_the_batch_spells_it_in() {
-        let ids = || -> ArrayRef { Arc::new(Int64Array::from(vec![1])) };
-        let notes = |v: Option<&str>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
-        let asked = columns(
-            &batch(vec![("id", ids()), ("note", notes(None))]).schema(),
-            6,
-        )
-        .unwrap();
-        let of = |b: &RecordBatch| row_digests(b, &asked);
-        let paid = of(&batch(vec![("id", ids()), ("note", notes(Some("paid")))]));
-        assert_eq!(
-            of(&batch(vec![("ID", ids()), ("Note", notes(Some("paid")))])),
-            paid
-        );
-        // NULL only where the batch has no such column, or holds a NULL.
-        let null = of(&batch(vec![("id", ids()), ("note", notes(None))]));
-        assert_eq!(of(&batch(vec![("id", ids())])), null);
-        assert_ne!(paid, null);
-        let twice = batch(vec![
-            ("id", ids()),
-            ("note", notes(None)),
-            ("Note", notes(Some("paid"))),
-        ]);
-        assert_eq!(of(&twice), Err(two_named("note")));
-        // Two that share a name, and are not asked for, are nobody's trouble.
-        let others = batch(vec![
-            ("id", ids()),
-            ("note", notes(Some("paid"))),
-            ("b", ids()),
-            ("B", ids()),
-        ]);
-        assert_eq!(of(&others), paid);
-        // A letter past Z is not another's capital.
-        let accents = batch(vec![("é", ids()), ("É", notes(Some("paid")))]);
-        assert_eq!(columns(&accents.schema(), 6).unwrap()[0].name, "É");
-    }
-
-    #[test]
-    fn an_infinite_date_or_timestamp_is_refused_as_a_file_holds_it() {
-        let one = |a: ArrayRef| all(&batch(vec![("v", a)]));
-        for days in [i32::MAX, -i32::MAX, i32::MIN] {
-            refuses(
-                one(Arc::new(Date32Array::from(vec![days]))),
-                "an infinite date",
-            );
-        }
-        for v in [i64::MAX, -i64::MAX, i64::MIN] {
-            let arrays: [ArrayRef; 4] = [
-                Arc::new(TimestampSecondArray::from(vec![v])),
-                Arc::new(TimestampMillisecondArray::from(vec![v])),
-                Arc::new(TimestampMicrosecondArray::from(vec![v])),
-                Arc::new(TimestampNanosecondArray::from(vec![v])),
-            ];
-            for a in arrays {
-                refuses(one(a), "an infinite timestamp");
-            }
-        }
-        assert!(one(Arc::new(Date32Array::from(vec![
-            i32::MAX - 1,
-            1 - i32::MAX
-        ])))
-        .is_ok());
-        assert!(one(Arc::new(TimestampMicrosecondArray::from(vec![
-            i64::MAX - 1,
-            1 - i64::MAX
-        ])))
-        .is_ok());
-    }
-
-    fn decimal256(v: &str, scale: i8) -> Decimal256Array {
-        let v: <Decimal256Type as ArrowPrimitiveType>::Native = v.parse().unwrap();
-        Decimal256Array::from(vec![v])
-            .with_precision_and_scale(76, scale)
-            .unwrap()
-    }
-
-    /// One with more digits than an i128 holds, as BigQuery exports a BIGNUMERIC.
-    #[test]
-    fn a_wide_decimal_is_compared_as_any_other_is() {
-        let texts = |v: &str, scale| {
-            let b = batch(vec![("v", Arc::new(decimal256(v, scale)) as ArrayRef)]);
-            all(&b).map(|d| d[0])
-        };
-        let nines = "9".repeat(38);
-        let is = |n: i128| Ok(row_digest(&[Value::Scaled(n)]));
-        // At 18 places at most: 1.5 and a tie, with 38 places each.
-        assert_eq!(
-            texts(&format!("15{}", "0".repeat(37)), 38),
-            is(1_500_000_000_000_000_000)
-        );
-        assert_eq!(texts(&format!("-5{}", "0".repeat(19)), 38), is(-1));
-        assert_eq!(texts(&format!("-4{}", "9".repeat(19)), 38), is(0));
-        assert_eq!(texts(&nines, 0), is(nines.parse().unwrap()));
-        assert_eq!(texts("12", -2), is(1_200));
-        // Every digit counts, more than the type declares too: neither Arrow nor Parquet holds
-        // a value to those, and Arrow's own text of one leaves the last of them out.
-        for v in [1_234_567, 1_234_599, -1_234_567, 12_345, 5, 0] {
-            let raw = <Decimal256Type as ArrowPrimitiveType>::Native::from_i128(v);
-            let wide = Decimal256Array::from(vec![raw]).with_precision_and_scale(5, 2);
-            let less = Decimal128Array::from(vec![v]).with_precision_and_scale(5, 2);
-            for a in [Arc::new(wide.unwrap()) as ArrayRef, Arc::new(less.unwrap())] {
-                assert_eq!(all(&batch(vec![("v", a)])).map(|d| d[0]), is(v));
-            }
-        }
-        assert_eq!(
-            texts(&format!("1{}", "0".repeat(38)), 0),
-            Err(Error::Refused(format!("column `v`, row 0: {TOO_WIDE}")))
-        );
-    }
-
-    #[test]
     fn a_number_is_rounded_with_a_five_going_away_from_zero_and_refused_past_38_digits() {
         assert_eq!(rescale(150, 2, 4), Ok(15_000));
         assert_eq!(rescale(25, 1, 0), Ok(3));
@@ -652,18 +431,16 @@ mod tests {
             Field::new("raw", DataType::Binary, true),
             Field::new("t", DataType::Time64(TimeUnit::Microsecond), true),
         ]);
-        refuses(
-            columns(&schema, 6),
-            "a column of `raw` (Binary), `t` (Time64(µs))",
+        let error = columns(&schema, 6).unwrap_err();
+        assert!(
+            error.contains("`raw`") && error.contains("`t`") && !error.contains("`id`"),
+            "{error}"
         );
         let schema = Schema::new(vec![
             Field::new("ID", DataType::Int64, false),
             Field::new("id", DataType::Int64, false),
         ]);
-        refuses(
-            columns(&schema, 6),
-            "two columns are named `id`, ignoring case",
-        );
+        assert!(columns(&schema, 6).unwrap_err().contains("ignoring case"));
 
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -674,38 +451,10 @@ mod tests {
             row_digests(&b, &columns(&schema, 6).unwrap()).unwrap(),
             vec![row_digest(&[Value::Scaled(1), Value::Null])]
         );
-    }
-
-    /// What the spec refuses is one thing, and a question that cannot be asked another.
-    #[test]
-    fn a_column_is_not_compared_as_what_it_is_not() {
-        let b = batch(vec![("id", Arc::new(Int64Array::from(vec![1])))]);
-        let asked = |compare| {
-            let name = "ID".into();
-            row_digests(&b, &[Column { name, compare }])
+        let wrong = Column {
+            name: "id".into(),
+            compare: CompareAs::Text,
         };
-        let at = |places| {
-            asked(CompareAs::Scaled {
-                places,
-                round: true,
-            })
-        };
-        assert!(at(MAX_PLACES).is_ok());
-        for (got, why) in [
-            (
-                asked(CompareAs::Text),
-                "column `ID`: Int64 is not compared as text",
-            ),
-            (
-                at(19),
-                "column `ID`: nothing is compared at more than 18 places",
-            ),
-            (
-                at(u32::MAX),
-                "column `ID`: nothing is compared at more than 18 places",
-            ),
-        ] {
-            assert_eq!(got, Err(Error::Asked(why.into())));
-        }
+        assert!(row_digests(&b, &[wrong]).unwrap_err().contains("`id`"));
     }
 }

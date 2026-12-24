@@ -55,8 +55,6 @@ use object_store::path::Path as ObjPath;
 use object_store::{
     GetOptions, GetRange, ListResult, ObjectMeta, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
 };
-#[cfg(any(feature = "iceberg", feature = "delta"))]
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use url::Url;
@@ -1043,26 +1041,21 @@ impl Stores {
     ///
     /// `size`, when the caller knows it (an Iceberg manifest records every data file's), saves the
     /// `HEAD` that would otherwise find it. A reader is never left to find the size with a suffix
-    /// request, which some stores refuse. `settle` says, once the footer is known, how the rows
-    /// are read.
+    /// request, which some stores refuse.
     pub(crate) fn parquet(
         &self,
         uri: &str,
         size: Option<u64>,
-        options: ArrowReaderOptions,
-        settle: impl FnOnce(ArrowReaderMetadata) -> Result<ArrowReaderMetadata>,
     ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>> {
         let (store, path) = self.locate(uri)?;
         runtime().block_on(async move {
-            let mut reader = match size {
+            let reader = match size {
                 Some(size) => ParquetObjectReader::new(store, path).with_file_size(size),
                 None => object_reader(store, &path).await?,
             };
-            let footer = ArrowReaderMetadata::load_async(&mut reader, options).await;
-            let footer = settle(footer.map_err(EngineError::parquet)?)?;
-            Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
-                reader, footer,
-            ))
+            ParquetRecordBatchStreamBuilder::new(reader)
+                .await
+                .map_err(EngineError::parquet)
         })
     }
 }

@@ -120,7 +120,9 @@ pub fn named_listing(
 /// anything anchored outside the root *before* [`Source::resolve`]/`detect` touches the
 /// filesystem — so an out-of-root path can't be used as an existence/type/readability oracle (via
 /// `detect`'s `is_dir`/`read_dir`/`sniff_magic`), nor trigger a recursive-`read_dir` DoS. A
-/// missing leaf *inside* the root is allowed through so the reader still returns a normal 404.
+/// missing leaf *inside* the root is allowed through so the reader still returns a normal 404;
+/// one named through `..` from what is not there is not, since a reader may resolve that as text and
+/// find a file outside.
 /// No-op when no root is configured (the default "point at any file" behaviour).
 pub fn entry(root: Option<&Path>, path: &str) -> Result<()> {
     let Some(root) = root else { return Ok(()) };
@@ -131,13 +133,23 @@ pub fn entry(root: Option<&Path>, path: &str) -> Result<()> {
         return Err(out_of_root());
     }
     // `<mart>@latest` is read from `<mart>`: its marker and records are read to resolve it, so
-    // that is the path confined, before any of them is (a symlinked `<mart>` included), and the
-    // refusal is the same whatever is or isn't there.
-    let path = path.strip_suffix(crate::mart::LATEST).unwrap_or(path);
+    // that is confined too, before any of them is (a symlinked `<mart>` included), and the
+    // refusal is the same whatever is or isn't there. And the name as given: a link may have it.
+    if let Some(mart) = path.strip_suffix(crate::mart::LATEST) {
+        under(root, Path::new(mart))?;
+    }
+    under(root, Path::new(path))
+}
+
+/// Refuse `path` unless it is under `root`, or would be if it were there.
+fn under(root: &Path, path: &Path) -> Result<()> {
     // Walk up to the nearest existing ancestor and canonicalize it (symlinks resolved). If that
     // lies under the root the request is in-root (a missing leaf 404s later); otherwise — or when
     // nothing along the path exists — it's refused with the same error, leaking nothing.
-    let mut cur = Path::new(path);
+    // Written plainly first: `link.csv/.` is there no more than `link.csv/x` is, and its parent is
+    // that of `link.csv`, which would then not be looked at.
+    let path: std::path::PathBuf = path.components().collect();
+    let mut cur = path.as_path();
     loop {
         if let Ok(canon) = std::fs::canonicalize(cur) {
             return if canon.starts_with(root) {
@@ -146,8 +158,13 @@ pub fn entry(root: Option<&Path>, path: &str) -> Result<()> {
                 Err(out_of_root())
             };
         }
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
+        // A link to nothing: refused as one to a file outside is, or it would tell that none is there.
+        if std::fs::symlink_metadata(cur).is_ok() {
+            return Err(out_of_root());
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(_), Some(p)) if !p.as_os_str().is_empty() => cur = p,
+            // `..`, or the end of the path.
             _ => return Err(out_of_root()),
         }
     }
@@ -168,9 +185,7 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
     let Some(root) = root else { return Ok(()) };
     match source.format {
         Format::Parquet if source.path.is_dir() => {
-            for f in crate::source::list_parquet_files(&source.path) {
-                canonical(root, &f)?;
-            }
+            crate::source::list_parquet_files_within(root, &source.path)?;
         }
         #[cfg(feature = "iceberg")]
         Format::Iceberg => {
@@ -185,12 +200,84 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
             // The planner memoizes, so this replay and the engine's own share one pass over the log.
             crate::engine::delta::plan_with_root(&source.path, Some(root))?;
         }
+        // A directory of files that DataFusion lists itself, and opens by path, following links.
+        _ if source.path.is_dir() => everything(root, &source.path)?,
         // A single file. [`entry`] checked the path it was asked for, which is this one but for a
         // mart's `<mart>@latest`: that resolves to a version file, reached through whatever
-        // symlink the mart's directory is, and checked here like any member. A file that is not
-        // there is left for the reader to report, as `entry` leaves it.
-        _ if source.path.is_file() => canonical(root, &source.path)?,
-        _ => {}
+        // symlink the mart's directory is, and checked here like any member. One that is not there
+        // is reported here, and no reader is asked to look for it: DataFusion takes a name that no
+        // file has for a pattern, which may match a link.
+        _ => {
+            resolved(root, &source.path)?;
+        }
+    }
+    Ok(())
+}
+
+/// `path` with every link on it resolved, which is to be under `root`: what a reader that opens files
+/// by path is given in its place, so that it reads what was checked. A file that is not there is that
+/// `io` error; a link to nothing is refused uniformly, so where it points is not told.
+pub fn resolved(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) if real.starts_with(root) => Ok(real),
+        // Not there at all: no link to follow, and nothing outside the root told.
+        Err(e) if std::fs::symlink_metadata(path).is_err() => Err(e.into()),
+        _ => Err(out_of_root()),
+    }
+}
+
+/// Refuse the mart at `dir` where its marker, a promotion record or a withdrawal is a link that leads
+/// out of `root`: what they say is in the answer. A version is checked as it is read.
+pub fn mart(root: Option<&Path>, dir: &Path) -> Result<()> {
+    let Some(root) = root else { return Ok(()) };
+    for entry in std::fs::read_dir(resolved(root, dir)?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let checked = if name == crate::mart::RECORDS {
+            everything(root, &entry.path())
+        } else if !name.to_string_lossy().ends_with(".parquet")
+            && entry.file_type().is_ok_and(|kind| kind.is_symlink())
+        {
+            resolved(root, &entry.path()).map(drop)
+        } else {
+            continue;
+        };
+        match checked {
+            // Taken away since it was listed.
+            Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            checked => checked?,
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a directory in which anything leads out of `root`, at any depth. Only a link can: what else
+/// is in a directory under the root is under it too, and is not looked at one by one.
+pub(crate) fn everything(root: &Path, dir: &Path) -> Result<()> {
+    let mut todo = vec![resolved(root, dir)?];
+    let mut seen = std::collections::HashSet::from([todo[0].clone()]);
+    while let Some(dir) = todo.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // Taken away since it was listed, as a directory being written to has it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let real = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => match resolved(root, &entry.path()) {
+                    Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    real => real?,
+                },
+                Ok(kind) if kind.is_dir() => entry.path(),
+                _ => continue,
+            };
+            // Once, or a link to a directory above it would have no end.
+            if real.is_dir() && seen.insert(real.clone()) {
+                todo.push(real);
+            }
+        }
     }
     Ok(())
 }
@@ -239,16 +326,7 @@ pub fn open(root: Option<&Path>, path: &Path) -> Result<std::fs::File> {
         regular(&file, path)?;
         return Ok(file);
     };
-    let real = match std::fs::canonicalize(path) {
-        Ok(real) => real,
-        // Not there at all: no link to follow, and nothing outside the root told.
-        Err(e) if std::fs::symlink_metadata(path).is_err() => return Err(e.into()),
-        Err(_) => return Err(out_of_root()),
-    };
-    if !real.starts_with(root) {
-        return Err(out_of_root());
-    }
-    open_resolved(root, &real, path)
+    open_resolved(root, &resolved(root, path)?, path)
 }
 
 /// Open `real`, the canonical path of `path`, found under `root`. On Linux the kernel resolves it
@@ -633,14 +711,6 @@ fn read_back_warning(
     })
 }
 
-/// Canonicalize `path` and require it under `root`; refuse (uniformly) on escape or any failure.
-fn canonical(root: &Path, path: &Path) -> Result<()> {
-    match std::fs::canonicalize(path) {
-        Ok(canon) if canon.starts_with(root) => Ok(()),
-        _ => Err(out_of_root()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +831,164 @@ mod tests {
             .join(elsewhere.file_name().unwrap())
             .join("t.csv");
         assert!(is_out_of_root(entry(Some(&root), climb.to_str().unwrap())));
+        // Nor from a directory that is not there, or from a file, where the system resolves nothing
+        // and a reader that resolves the text would.
+        std::fs::write(root.join("in.csv"), "a\n1\n").unwrap();
+        for from in ["none", "in.csv", "none/deeper/.."] {
+            let climb = root
+                .join(from)
+                .join("../..")
+                .join(elsewhere.file_name().unwrap())
+                .join("t.csv");
+            assert!(is_out_of_root(entry(Some(&root), climb.to_str().unwrap())));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_not_looked_for_by_its_reader() {
+        let (_dir, root) = scratch();
+        std::fs::write(root.join("a1.csv"), "a\n1\n").unwrap();
+        for name in ["none.csv", "a*.csv", "a?.csv", "a[1].csv"] {
+            let source = Source::with_format(root.join(name), Format::Csv);
+            let refused = members(Some(&root), &source);
+            assert!(
+                matches!(&refused, Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
+                "{name}: {refused:?}"
+            );
+            assert!(members(None, &source).is_ok());
+        }
+    }
+
+    /// A link may have the name that a mart's latest version is asked for by, and a link to nothing
+    /// is refused as one to a file is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_confined_by_the_name_asked_for_whatever_it_ends_in() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        let ask = |name: &str| entry(Some(&root), root.join(name).to_str().unwrap());
+        assert!(
+            ask("data@latest").is_ok(),
+            "nothing there: told as any missing file"
+        );
+        symlink(&elsewhere, root.join("data@latest")).unwrap();
+        symlink(&elsewhere, root.join("mart")).unwrap();
+        symlink(elsewhere.join("none"), root.join("gone")).unwrap();
+        std::fs::write(elsewhere.join("t.csv"), "a\n1\n").unwrap();
+        symlink(elsewhere.join("t.csv"), root.join("file.csv")).unwrap();
+        for name in [
+            "data@latest",
+            "data@latest/x.csv",
+            "mart@latest",
+            "gone",
+            "gone/x.csv",
+            "mart/.",
+            "file.csv/.",
+            "file.csv/",
+        ] {
+            assert!(is_out_of_root(ask(name)), "{name}");
+        }
+        std::fs::create_dir(root.join("in")).unwrap();
+        symlink(root.join("in"), root.join("own@latest")).unwrap();
+        assert!(ask("own@latest").is_ok());
+    }
+
+    /// A directory of Parquet files is refused at the first link that leads out, before what is
+    /// there has a say: whether it has Parquet files, or a mart.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_for_parquet_files_does_not_leave_the_root() {
+        use crate::source::{list_parquet_files, parquet_files_outside_marts, Unread};
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        let dir = root.join("dir");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.parquet"), "").unwrap();
+        let out = dir.join("sub/out");
+        let walked = || {
+            let detected = match parquet_files_outside_marts(Some(&root), &dir) {
+                Ok(files) => Ok(files.len()),
+                Err(Unread::OutOfRoot) => Err(true),
+                Err(Unread::Mart(_) | Unread::Tangled) => Err(false),
+            };
+            let source = Source::with_format(&dir, Format::Parquet);
+            let checked = members(Some(&root), &source);
+            assert_eq!(detected.is_ok(), checked.is_ok());
+            assert!(detected.is_ok() || is_out_of_root(checked));
+            detected
+        };
+        // Its own links are followed.
+        symlink(root.join("dir/sub"), root.join("dir/again")).unwrap();
+        assert_eq!(walked(), Ok(2));
+        symlink(&elsewhere, &out).unwrap();
+        assert_eq!(walked(), Err(true), "an empty directory outside");
+        std::fs::write(elsewhere.join(".lakeleto-mart"), "{}").unwrap();
+        std::fs::write(elsewhere.join("b.parquet"), "").unwrap();
+        assert_eq!(walked(), Err(true));
+        assert_eq!(list_parquet_files(&dir).len(), 4, "with no root it is read");
+        std::fs::remove_file(&out).unwrap();
+        // A file that is no part of the table may be a link to anywhere.
+        symlink(elsewhere.join("notes.txt"), dir.join("notes.txt")).unwrap();
+        assert_eq!(walked(), Ok(2));
+        for to in ["b.parquet", "none.parquet"] {
+            symlink(elsewhere.join(to), dir.join("c.parquet")).unwrap();
+            assert_eq!(walked(), Err(true), "{to}");
+            std::fs::remove_file(dir.join("c.parquet")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_root_is_refused_anywhere_in_a_directory_of_any_format() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = scratch();
+        let (_other, elsewhere) = scratch();
+        std::fs::write(elsewhere.join("t.csv"), "a\n1\n").unwrap();
+        let (dir, deep) = (root.join("dir"), root.join("dir/sub/deep"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("t.csv"), "a\n1\n").unwrap();
+        // Links within the root are followed, and one that leads back up is, once.
+        symlink(&dir, deep.join("up")).unwrap();
+        let source = Source::with_format(&dir, Format::Csv);
+        assert!(members(Some(&root), &source).is_ok());
+        for to in [
+            elsewhere.join("t.csv"),
+            elsewhere.clone(),
+            root.join("none"),
+        ] {
+            let link = deep.join("out");
+            symlink(&to, &link).unwrap();
+            assert!(is_out_of_root(members(Some(&root), &source)), "{to:?}");
+            std::fs::remove_file(link).unwrap();
+        }
+        // One that is written to meanwhile, with files that come and go, is read as it is.
+        let busy = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for i in 0.. {
+                    if !busy.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let (new, last) = (deep.join(format!("new{i}")), deep.join(format!("{i}.csv")));
+                    std::fs::write(&new, "a\n2\n").unwrap();
+                    std::fs::rename(&new, &last).unwrap();
+                    symlink(&last, &new).unwrap();
+                    std::fs::create_dir(deep.join("some")).unwrap();
+                    std::fs::remove_dir(deep.join("some")).unwrap();
+                    std::fs::remove_file(&new).unwrap();
+                    std::fs::remove_file(&last).unwrap();
+                }
+            });
+            let read: Vec<_> = (0..500).map(|_| members(Some(&root), &source)).collect();
+            busy.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                read.iter().all(|r| r.is_ok()),
+                "{:?}",
+                read.iter().find(|r| r.is_err())
+            );
+        });
     }
 
     #[cfg(unix)]

@@ -43,8 +43,6 @@ use crate::format::codec::{Decompressed, Stored};
 use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
-#[cfg(any(feature = "iceberg", feature = "delta"))]
-pub(crate) mod by_file;
 mod deep;
 mod memory;
 pub(crate) mod planned;
@@ -74,6 +72,31 @@ fn datafusion_path(path: &str) -> String {
     } else {
         path.to_string()
     }
+}
+
+/// The local file or directory at `path`, as DataFusion is told of it: what it reads by path, and
+/// checks nothing of.
+///
+/// Under a root that is the path the check resolved, and not the one asked for: DataFusion takes `..`
+/// out of a path as text, where the system follows links first. A name with `*`, `?` or `[` in it is
+/// told as a URL where a file has it, or DataFusion would read whatever that matches as a pattern.
+fn datafusion_local(ctx: &RequestContext, path: &std::path::Path) -> Result<String> {
+    let real = match ctx.root() {
+        Some(root) => crate::confine::resolved(root, path)?,
+        None => path.to_path_buf(),
+    };
+    let told = datafusion_path(&real.to_string_lossy());
+    if !told.contains(['*', '?', '[']) || !real.exists() {
+        return Ok(told);
+    }
+    let real = std::path::absolute(told)?;
+    let url = if real.is_dir() {
+        url::Url::from_directory_path(&real)
+    } else {
+        url::Url::from_file_path(&real)
+    };
+    url.map(String::from)
+        .map_err(|()| EngineError::Query(format!("{} has no URL", real.display())))
 }
 
 /// The Tokio runtime the DataFusion engine drives its async reads on. It is a **process-wide
@@ -442,7 +465,6 @@ impl DataFusionEngine {
                 None => Ok(()),
             };
         }
-        let path = datafusion_path(&table.source.path.to_string_lossy());
         // DataFusion's register_csv validates the path against CsvReadOptions.file_extension
         // (default ".csv") and rejects anything else — a `.tsv` (or `--format tsv` over any name)
         // errors with "File path '...' does not match the expected extension '.csv'". Tell it the
@@ -489,9 +511,20 @@ impl DataFusionEngine {
                 None => Ok(()),
             };
         }
+        let path = if table.source.is_remote() {
+            table.source.path.to_string_lossy().into_owned()
+        } else {
+            if table.source.path.is_dir() {
+                crate::source::untangled(&table.source.path)?;
+            }
+            datafusion_local(ctx, &table.source.path)?
+        };
         // Must precede the register_* call below: DataFusion resolves the store while *listing*
         // the URL, so a registry that does not yet know the bucket fails the registration itself.
         self.register_remote_store(ctx, session, &path)?;
+        // A Parquet file under a root is named by what a link to it resolved to, which can have any
+        // name. A pattern, or a prefix in a store, is of files of which only `.parquet` is read.
+        let one = !table.source.is_remote() && table.source.path.is_file();
         let ext = std::path::Path::new(&path)
             .extension()
             .and_then(|e| e.to_str())
@@ -502,7 +535,15 @@ impl DataFusionEngine {
         runtime().block_on(guarded(ctx, async {
             match table.source.format {
                 Format::Parquet => session
-                    .register_parquet(&table.name, &path, ParquetReadOptions::default())
+                    .register_parquet(
+                        &table.name,
+                        &path,
+                        if one {
+                            ParquetReadOptions::default().file_extension(&ext)
+                        } else {
+                            ParquetReadOptions::default()
+                        },
+                    )
                     .await
                     .map_err(|e| EngineError::Query(e.to_string())),
                 // Never compressed here: a compressed file is read in passes, above.
@@ -868,42 +909,6 @@ impl Default for DataFusionEngine {
 impl Engine for DataFusionEngine {
     fn name(&self) -> &str {
         "sql"
-    }
-
-    /// An Iceberg, a DuckLake or a Delta table's, planned and read as [`Self::register`] has it
-    /// planned and read. A flattened one is a view, which has no files.
-    #[cfg(any(feature = "iceberg", feature = "delta"))]
-    fn file_sums(
-        &self,
-        ctx: &RequestContext,
-        source: &Source,
-        only: &[String],
-        known: &super::KnownSums,
-    ) -> Result<super::FileSums> {
-        match source.format {
-            #[cfg(feature = "iceberg")]
-            Format::Iceberg if source.flatten.is_none() => by_file::sums(
-                ctx,
-                &self.local_reader().plan_iceberg(ctx, source)?,
-                only,
-                known,
-            ),
-            #[cfg(feature = "delta")]
-            Format::Delta if source.flatten.is_none() => by_file::sums(
-                ctx,
-                &self.local_reader().plan_delta(ctx, source)?,
-                only,
-                known,
-            ),
-            _ => Err(EngineError::UnsupportedOperation {
-                engine: self.name().to_string(),
-                op: format!("take the checksum of {} by its files", source.display()),
-                hint: "an Iceberg, Delta or DuckLake table, not flattened, has metadata that says \
-                       what each of its files adds; of anything else every row is read, without \
-                       `--state`"
-                    .to_string(),
-            }),
-        }
     }
 
     /// A table format's metadata is the local reader's to describe: the same one this engine

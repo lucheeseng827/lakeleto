@@ -67,7 +67,6 @@ pub mod flight;
 pub(crate) mod format;
 #[cfg(feature = "iceberg")]
 pub mod iceberg;
-mod place;
 
 /// Lakeleto's release repository, where its releases are tagged: what a report or an event names
 /// as what wrote it.

@@ -31,7 +31,6 @@
 //! | POST | `/v1/workspaces/{id}/runs` | run SQL/scan (root-confined), record it, cache on `cache:true` |
 //! | GET  | `/v1/workspaces/{id}/runs/{run_id}` | a window over a cached run result |
 //! | PUT/GET/HEAD | `/v1/workspaces/{id}/runs/{run_id}/result` | raw Parquet result bytes (sync up/down); `HEAD` says whether there is one without reading it |
-//! | GET/PUT | `/v1/workspaces/{id}/tabs` | the caller's open tabs, beside the document and under their own version |
 //! | GET  | `/v1/workspaces/{id}/export` | download a portable [`WorkspaceBundle`] |
 //! | POST | `/v1/workspaces/import` | import a bundle (always mints a fresh id) |
 //! | POST | `/v1/tables` | `{name, sql?, file?, tables[]}` → write the result as a NEW table (needs `--write-dir`) |
@@ -287,7 +286,6 @@ const ENDPOINTS: &[&str] = &[
     "GET|POST /v1/workspaces",
     "GET|PUT|DELETE /v1/workspaces/{id}",
     "GET|POST /v1/workspaces/{id}/history",
-    "GET|PUT /v1/workspaces/{id}/tabs",
     "GET /v1/workspaces/{id}/export",
     "GET /v1/workspaces/{id}/queries/{query_id}/export?fmt=csv|tsv|json|ndjson|parquet",
     "POST /v1/workspaces/import",
@@ -542,11 +540,17 @@ impl AppState {
     /// The source a request's `path` names, read as every route reads one: located and confined
     /// to `--root` ([`locate_within`]), resolved, and each file it reads confined too. With the
     /// path it is read from, which under `--root` is the root's when the request's was relative.
-    fn confined(&self, path: &str, read: &ReadAs) -> Result<(String, Source), ApiError> {
-        let path = locate_within(&self.root, path)?;
-        let source = self.resolve(&path, read)?;
-        confine_members(&self.root, &source)?;
-        Ok((path, source))
+    ///
+    /// Off the request threads: a directory is walked for what it holds.
+    async fn confined(&self, path: &str, read: &ReadAs) -> Result<(String, Source), ApiError> {
+        let (st, path, read) = (self.clone(), path.to_string(), read.clone());
+        blocking(move || {
+            let path = locate_within(&st.root, &path).map_err(|e| e.0)?;
+            let source = st.resolve(&path, &read).map_err(|e| e.0)?;
+            confine_members(&st.root, &source).map_err(|e| e.0)?;
+            Ok((path, source))
+        })
+        .await
     }
 
     /// One side of `GET /v1/diff`, by the rule `lakeleto diff` reads its arguments by
@@ -877,7 +881,6 @@ fn routes(state: AppState) -> Router {
             "/v1/workspaces/{id}",
             get(ws_get).put(ws_save).delete(ws_delete),
         )
-        .route("/v1/workspaces/{id}/tabs", get(ws_tabs).put(ws_save_tabs))
         .route(
             "/v1/workspaces/{id}/history",
             get(ws_history).post(ws_history_append),
@@ -1310,7 +1313,7 @@ pub use crate::link::encode_query;
 ///
 /// Every field is a string on purpose: a flattened struct is deserialized from buffered values, and
 /// a query string's buffered values are all text, so a number here would never parse.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct ReadAs {
     #[serde(default)]
     format: Option<String>,
@@ -1663,7 +1666,7 @@ async fn schema(
     State(st): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<TableSchema>, ApiError> {
-    let (_, source) = st.confined(&q.path, &q.read)?;
+    let (_, source) = st.confined(&q.path, &q.read).await?;
     let engine = st.engine(Need::Read(&source))?;
     let ctx = st.ctx();
     Ok(Json(blocking(move || engine.schema(&ctx, &source)).await?))
@@ -1676,7 +1679,7 @@ async fn files(
     State(st): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<TableFiles>, ApiError> {
-    let (_, source) = st.confined(&q.path, &q.read)?;
+    let (_, source) = st.confined(&q.path, &q.read).await?;
     let engine = st.engine(Need::Read(&source))?;
     let ctx = st.ctx();
     Ok(Json(blocking(move || engine.files(&ctx, &source)).await?))
@@ -1688,7 +1691,7 @@ async fn info(
     State(st): State<AppState>,
     Query(q): Query<SourceQuery>,
 ) -> Result<Json<SourceInfo>, ApiError> {
-    let (_, source) = st.confined(&q.path, &q.read)?;
+    let (_, source) = st.confined(&q.path, &q.read).await?;
     // Local files answer from the filesystem; a remote object answers from a `HEAD`. Both are
     // cheap and neither reads data — an unknown size here used to mean "this URI is remote".
     let size_bytes = if source.is_remote() {
@@ -1737,7 +1740,7 @@ async fn preview(
     headers: HeaderMap,
     Query(q): Query<PreviewQuery>,
 ) -> Result<Response, ApiError> {
-    let (_, source) = st.confined(&q.path, &q.read)?;
+    let (_, source) = st.confined(&q.path, &q.read).await?;
     // Bound a caller-supplied limit above by the same ceiling `POST /v1/query` enforces — otherwise
     // `?limit=999999999` materialises the whole table. Only the upper bound is clamped, so
     // `limit=0` (an explicit "no rows" probe) keeps returning zero rows; the absent-value default
@@ -1765,7 +1768,7 @@ async fn profile(
     State(st): State<AppState>,
     Query(q): Query<ProfileQuery>,
 ) -> Result<Json<TableProfile>, ApiError> {
-    let (_, source) = st.confined(&q.path, &q.read)?;
+    let (_, source) = st.confined(&q.path, &q.read).await?;
     // A caller-supplied `?scan=` is bounded above by the query ceiling so it can't ask the profiler
     // to walk an unbounded number of rows; the operator-configured default (trusted) is left as-is.
     // Only the upper bound is clamped — `scan=0` is the footer-statistics fast path (see
@@ -1801,14 +1804,14 @@ async fn query(
     // regardless of the build.
     let mut named = Vec::new();
     if let Some(f) = &body.file {
-        let (_, source) = st.confined(f, &ReadAs::default())?;
+        let (_, source) = st.confined(f, &ReadAs::default()).await?;
         named.push(NamedSource {
             name: "t".to_string(),
             source,
         });
     }
     for t in &body.tables {
-        let (_, source) = st.confined(&t.path, &t.read)?;
+        let (_, source) = st.confined(&t.path, &t.read).await?;
         named.push(NamedSource {
             name: t.name.clone(),
             source,
@@ -2127,7 +2130,7 @@ async fn rows(
     RawQuery(q): RawQuery,
 ) -> Result<Response, ApiError> {
     let params = parse_scan_params(&q.unwrap_or_default())?;
-    let (_, source) = st.confined(&params.path, &params.read)?;
+    let (_, source) = st.confined(&params.path, &params.read).await?;
     let spec = params.spec;
     let registry = st.engines.clone();
     let ctx = st.ctx();
@@ -2164,7 +2167,7 @@ async fn stats(
     RawQuery(q): RawQuery,
 ) -> Result<Json<TableProfile>, ApiError> {
     let params = parse_scan_params(&q.unwrap_or_default())?;
-    let (_, source) = st.confined(&params.path, &params.read)?;
+    let (_, source) = st.confined(&params.path, &params.read).await?;
     let filters = params.spec.filters;
     let scan = st.default_scan;
     let engine = st.engine(Need::Read(&source))?;
@@ -2279,8 +2282,14 @@ async fn diff(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Respo
             "`sample` shows rows compared by `key`: give a key".to_string()
         ));
     }
-    let (left, left_at) = st.diff_side(&left, &read)?;
-    let (right, right_at) = st.diff_side(&right, &read)?;
+    let sides = st.clone();
+    let ((left, left_at), (right, right_at)) = blocking(move || {
+        Ok((
+            sides.diff_side(&left, &read).map_err(|e| e.0)?,
+            sides.diff_side(&right, &read).map_err(|e| e.0)?,
+        ))
+    })
+    .await?;
     for side in [&left, &right] {
         if st.engine(Need::Read(side))?.name() == "remote" {
             return Err(ApiError(EngineError::UnsupportedOperation {
@@ -2394,7 +2403,7 @@ async fn export(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Res
     // the local and the SQL routes, are there to catch.
     params.spec.offset = 0;
     params.spec.limit = EXPORT_CAP + 1;
-    let (path, source) = st.confined(&params.path, &params.read)?;
+    let (path, source) = st.confined(&params.path, &params.read).await?;
     // What the lineage run names; nothing else wants it.
     #[cfg(not(feature = "openlineage"))]
     let _ = path;
@@ -2475,7 +2484,7 @@ async fn export_head(
     // the row cap included (`whole_view`); the `GET` does.
     params.spec.offset = 0;
     params.spec.limit = EXPORT_CAP + 1;
-    let (_, source) = st.confined(&params.path, &params.read)?;
+    let (_, source) = st.confined(&params.path, &params.read).await?;
     let spec = params.spec;
     let registry = st.engines.clone();
     let ctx = st.ctx();
@@ -2713,7 +2722,7 @@ async fn ws_query_export(
     } = saved_query_run(&st, &id, &query_id).await?;
     let file_stem = export_stem(&name);
 
-    let (_, source) = st.confined(&path, &read)?;
+    let (_, source) = st.confined(&path, &read).await?;
     let named = vec![NamedSource {
         name: "t".to_string(),
         source,
@@ -3139,7 +3148,10 @@ async fn mart(
     let limit = q.limit.unwrap_or(MART_VERSIONS_DEFAULT);
     let root = st.root.clone();
     let listing = blocking(move || match crate::mart::Mart::at(&dir) {
-        Some(mart) => Ok(named_from_root(mart.listing(limit)?, &dir, root.as_deref())),
+        Some(mart) => {
+            crate::confine::mart(root.as_deref().map(PathBuf::as_path), &dir)?;
+            Ok(named_from_root(mart.listing(limit)?, &dir, root.as_deref()))
+        }
         None if !dir.exists() => Err(EngineError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("{} does not exist", dir.display()),
@@ -3249,55 +3261,21 @@ async fn ws_create(
     Ok(Json(blocking(move || store.create(&name)).await?))
 }
 
-/// A workspace document with the `ETag` that names its version.
-fn versioned<T: serde::Serialize>(status: StatusCode, ws: &Workspace, body: &T) -> Response {
-    let mut resp = (status, Json(body)).into_response();
-    if let Ok(tag) = HeaderValue::from_str(&crate::workspace::etag(ws)) {
-        resp.headers_mut().insert(header::ETAG, tag);
-    }
-    resp
-}
-
 async fn ws_get(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Json<Workspace>, ApiError> {
     let store = st.store.clone();
-    let ws = blocking(move || store.get(&id)).await?;
-    Ok(versioned(StatusCode::OK, &ws, &ws))
+    Ok(Json(blocking(move || store.get(&id)).await?))
 }
 
-/// The request's `If-Match`, as the versions it names ([`crate::workspace::if_match_versions`]).
-/// Several header lines are one list. A value that is not text is as unreadable as any other.
-fn if_match(headers: &HeaderMap) -> Result<Option<Vec<u64>>, EngineError> {
-    let mut lines = Vec::new();
-    for value in headers.get_all(header::IF_MATCH) {
-        lines.push(value.to_str().map_err(|_| {
-            EngineError::Other("If-Match is not text, so it names no workspace version".into())
-        })?);
-    }
-    let joined = lines.join(", ");
-    crate::workspace::if_match_versions((!lines.is_empty()).then_some(joined.as_str()))
-}
-
-/// `PUT /v1/workspaces/{id}`. With `If-Match` it is a compare-and-set: a save that names a
-/// version the workspace is no longer at is a `409` carrying the current document, and writes
-/// nothing. Without one it is taken, as it was before protocol `1.15`.
 async fn ws_save(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
     Json(ws): Json<Workspace>,
-) -> Result<Response, ApiError> {
-    let versions = if_match(&headers)?;
+) -> Result<Json<Workspace>, ApiError> {
     let store = st.store.clone();
-    let outcome =
-        blocking(move || crate::workspace::save_or_current(&*store, &id, &ws, versions.as_deref()))
-            .await?;
-    Ok(match outcome {
-        Ok(saved) => versioned(StatusCode::OK, &saved, &saved),
-        Err(refused) => versioned(StatusCode::CONFLICT, &refused.current, &refused),
-    })
+    Ok(Json(blocking(move || store.save(&id, &ws)).await?))
 }
 
 async fn ws_delete(
@@ -3318,72 +3296,12 @@ async fn ws_history(
     Ok(Json(serde_json::json!({ "history": history })))
 }
 
-/// `GET /v1/workspaces/{id}/tabs`: the caller's open tabs for the workspace, with the `ETag`
-/// a save of them names. This server tells no caller from another, so it keeps one set per
-/// workspace.
-async fn ws_tabs(
-    State(st): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<Response, ApiError> {
-    let store = st.store.clone();
-    let set = blocking(move || store.tabs(&id, crate::workspace::ONE_CALLER)).await?;
-    Ok(tabs_response(StatusCode::OK, &set, &set))
-}
-
-fn tabs_response<T: serde::Serialize>(
-    status: StatusCode,
-    set: &crate::workspace::TabSet,
-    body: &T,
-) -> Response {
-    let mut resp = (status, Json(body)).into_response();
-    if let Ok(tag) = HeaderValue::from_str(&set.etag()) {
-        resp.headers_mut().insert(header::ETAG, tag);
-    }
-    resp
-}
-
-/// The body of `PUT /v1/workspaces/{id}/tabs`.
-#[derive(Deserialize)]
-struct TabsBody {
-    tabs: Vec<crate::workspace::Tab>,
-}
-
-/// `PUT /v1/workspaces/{id}/tabs`: replace the caller's open tabs. With `If-Match` it is the
-/// compare-and-set a save of the workspace is: a stale one is a `409` with the tabs as they
-/// are. The workspace document and its version are not touched.
-async fn ws_save_tabs(
-    State(st): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    Json(body): Json<TabsBody>,
-) -> Result<Response, ApiError> {
-    let versions = if_match(&headers)?;
-    let store = st.store.clone();
-    let outcome = blocking(move || {
-        crate::workspace::save_tabs_or_current(
-            &*store,
-            &id,
-            crate::workspace::ONE_CALLER,
-            &body.tabs,
-            versions.as_deref(),
-        )
-    })
-    .await?;
-    Ok(match outcome {
-        Ok(saved) => tabs_response(StatusCode::OK, &saved, &saved),
-        Err(refused) => tabs_response(StatusCode::CONFLICT, &refused.current, &refused),
-    })
-}
-
 async fn ws_export(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let store = st.store.clone();
-    let bundle = blocking(move || {
-        crate::workspace::export_with_tabs(&*store, &id, crate::workspace::ONE_CALLER)
-    })
-    .await?;
+    let bundle = blocking(move || store.export(&id)).await?;
     let fname = sanitize_filename(&bundle.workspace.name);
     let body = serde_json::to_vec_pretty(&bundle)
         .map_err(|e| ApiError(EngineError::Other(e.to_string())))?;
@@ -3402,13 +3320,7 @@ async fn ws_import(
     Json(bundle): Json<WorkspaceBundle>,
 ) -> Result<Json<Workspace>, ApiError> {
     let store = st.store.clone();
-    // The bundle's tabs become the importer's own: see `import_with_tabs`.
-    Ok(Json(
-        blocking(move || {
-            crate::workspace::import_with_tabs(&*store, &bundle, crate::workspace::ONE_CALLER)
-        })
-        .await?,
-    ))
+    Ok(Json(blocking(move || store.import(&bundle)).await?))
 }
 
 /// `POST /v1/workspaces/:id/runs` — run a query/scan, record it in history, cache its result.
@@ -3418,7 +3330,7 @@ async fn ws_run(
     Json(req): Json<RunRequest>,
 ) -> Result<Response, ApiError> {
     // Confine + resolve the source up front (same gate as the read handlers).
-    let (_, source) = st.confined(&req.path, &req.read)?;
+    let (_, source) = st.confined(&req.path, &req.read).await?;
 
     let sql = req.sql.filter(|s| !s.trim().is_empty());
     let cache = req.cache.unwrap_or(false);
@@ -3672,14 +3584,14 @@ async fn create_table(
     wd.target(&body.name)?;
     let mut named = Vec::new();
     if let Some(f) = &body.file {
-        let (_, source) = st.confined(f, &ReadAs::default())?;
+        let (_, source) = st.confined(f, &ReadAs::default()).await?;
         named.push(NamedSource {
             name: "t".to_string(),
             source,
         });
     }
     for t in &body.tables {
-        let (_, source) = st.confined(&t.path, &t.read)?;
+        let (_, source) = st.confined(&t.path, &t.read).await?;
         named.push(NamedSource {
             name: t.name.clone(),
             source,

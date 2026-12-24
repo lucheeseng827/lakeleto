@@ -631,7 +631,7 @@ mod serve {
         let (status, engines) = get(app.clone(), "/v1/engines").await;
         assert_eq!(status, 200);
         assert!(listed(&engines), "{engines}");
-        assert_eq!(engines["protocol"], "1.17");
+        assert_eq!(engines["protocol"], "1.14");
 
         let (status, answer) = get(app, &lineage_of(&table)).await;
         assert_eq!(status, 200, "{answer}");

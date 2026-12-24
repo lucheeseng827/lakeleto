@@ -561,7 +561,7 @@ fn report(
 ) -> Result<DriftReport> {
     refuse(source)?;
     let root = &source.path;
-    let files = crate::source::list_parquet_files(root);
+    let files = crate::source::parquet_files(root)?;
     if files.is_empty() {
         return Err(EngineError::UnsupportedFormat {
             detail: format!("{} contains no .parquet files", source.display()),

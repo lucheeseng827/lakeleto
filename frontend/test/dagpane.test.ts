@@ -227,13 +227,3 @@ test("an area is a line pane, and a donut is bars: each says what the saved char
   // A look or a curve is Lakeleto's own: a plain line pane has no note.
   assert.equal(paneFor({ kind: "line", x: "week", y: "n", look: "glow", curve: "step" }, cols).note, undefined);
 });
-
-test("a server's protocol is compared as two numbers, and one it does not state is before any", async () => {
-  const { protocolAtLeast } = await import("../src/dagpane.ts");
-  assert.equal(protocolAtLeast("1.17", 1, 17), true);
-  assert.equal(protocolAtLeast("1.9", 1, 17), false, "1.9 is before 1.17");
-  assert.equal(protocolAtLeast("1.20", 1, 17), true);
-  assert.equal(protocolAtLeast("2.0", 1, 17), true);
-  assert.equal(protocolAtLeast(undefined, 1, 17), false);
-  assert.equal(protocolAtLeast("latest", 1, 17), false);
-});

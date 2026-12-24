@@ -306,7 +306,14 @@ impl Mart {
             ))
         };
         let text = std::fs::read_to_string(&path).map_err(|e| bad(e.to_string()))?;
-        let record: Promotion = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        // Said without what is there: a link in a record's place can lead to any file.
+        let record: Promotion = serde_json::from_str(&text).map_err(|e| {
+            bad(format!(
+                "it is no promotion record, from line {} column {} on",
+                e.line(),
+                e.column()
+            ))
+        })?;
         if record.record != number || parse_version(&record.version).is_none() {
             return Err(bad("it does not say what its name says".to_string()));
         }
@@ -878,15 +885,17 @@ pub fn served_version(path: &Path) -> Option<(String, State)> {
 ///   read through their metadata, are not walked).
 /// - An unpromoted version is refused unless `unpromoted` says the reader asked for one.
 pub fn resolve_path(path: &Path, unpromoted: bool) -> Result<Option<PathBuf>> {
-    resolve_path_with(path, unpromoted, true)
+    resolve_path_with(path, unpromoted, None, true)
 }
 
 /// [`resolve_path`]. With `walk` false, a directory that holds a mart is left for the caller to
 /// refuse in the walk it reads the directory by ([`crate::source::parquet_files_outside_marts`]),
-/// as detection does, so that a directory read walks its tree once.
+/// as detection does, so that a directory read walks its tree once. Nothing outside `root`, where
+/// the reader is confined to one, is walked, and no mart's record there is read.
 pub(crate) fn resolve_path_with(
     path: &Path,
     unpromoted: bool,
+    root: Option<&Path>,
     walk: bool,
 ) -> Result<Option<PathBuf>> {
     let Some(text) = path.to_str() else {
@@ -904,7 +913,11 @@ pub(crate) fn resolve_path_with(
             )));
         }
         let base = Path::new(base);
-        let Some(mart) = Mart::at(base) else {
+        let mart = Mart::at(base);
+        if mart.is_some() {
+            crate::confine::mart(root, base)?;
+        }
+        let Some(mart) = mart else {
             return Err(EngineError::Other(format!(
                 "{} is not a mart, so it has no `@latest`: a mart is written by `lakeleto \
                  create-table <name> --version`",
@@ -932,11 +945,12 @@ pub(crate) fn resolve_path_with(
             )));
         }
         if walk {
-            if let Some(inner) = mart_within(path) {
-                return Err(holds_mart(path, &inner));
-            }
+            mart_within(root, path)?;
         }
         return Ok(None);
+    }
+    if let Some(mart) = path.parent().and_then(Mart::at) {
+        crate::confine::mart(root, mart.dir())?;
     }
     if let Some((mart, version, State::Unpromoted)) = version_of(path)? {
         if !unpromoted {
@@ -951,8 +965,22 @@ pub(crate) fn resolve_path_with(
     Ok(None)
 }
 
+/// The refusal for reading `dir` as one table.
+pub(crate) fn unread(dir: &Path, why: crate::source::Unread) -> EngineError {
+    match why {
+        crate::source::Unread::Mart(inner) => holds_mart(dir, &inner),
+        crate::source::Unread::OutOfRoot => crate::confine::out_of_root(),
+        crate::source::Unread::Tangled => EngineError::Other(format!(
+            "{} is not read: its links lead to the same directories over and over, so that more than {} \
+             entries were listed again",
+            dir.display(),
+            crate::shift::thousands(crate::source::LISTED_AGAIN as u64)
+        )),
+    }
+}
+
 /// The refusal for reading `dir`, which holds the mart `inner`, as one table.
-pub(crate) fn holds_mart(dir: &Path, inner: &Path) -> EngineError {
+fn holds_mart(dir: &Path, inner: &Path) -> EngineError {
     EngineError::Other(format!(
         "{} holds the mart {}, and read as one table it would read every version of it: read \
          the mart by `@latest` or by version instead",
@@ -961,14 +989,17 @@ pub(crate) fn holds_mart(dir: &Path, inner: &Path) -> EngineError {
     ))
 }
 
-/// A mart in or under `dir`, the first found: what a Parquet directory read of `dir` would union,
+/// Refuse a `dir` with a mart in or under it, which a Parquet directory read of it would union:
 /// found by the same walk that read makes, symlinked directories included. A Delta or Iceberg
 /// table is read through its metadata, never walked, so neither is searched.
-fn mart_within(dir: &Path) -> Option<PathBuf> {
+fn mart_within(root: Option<&Path>, dir: &Path) -> Result<()> {
     if dir.join("_delta_log").is_dir() || dir.join("metadata").is_dir() {
-        return None;
+        return Ok(());
     }
-    crate::source::parquet_files_outside_marts(dir).err()
+    match crate::source::parquet_files_outside_marts(root, dir) {
+        Ok(_) => Ok(()),
+        Err(why) => Err(unread(dir, why)),
+    }
 }
 
 #[cfg(test)]

@@ -711,6 +711,11 @@ pub struct DirListing {
     pub entries: Vec<DirEntry>,
 }
 
+/// The most entries a walk of a directory lists again, in directories that links have led it to before,
+/// where that is also ten times what it has listed first. Each link to a directory reads it once more,
+/// so links among a few of them multiply.
+pub(crate) const LISTED_AGAIN: usize = 100_000;
+
 /// The most entries [`size_on_disk`] walks before it gives up and reports no size.
 const SIZE_WALK_MAX_ENTRIES: usize = 1_000_000;
 
@@ -753,64 +758,148 @@ pub fn size_on_disk(path: &Path) -> Option<u64> {
 /// Collect the `.parquet` files under `dir` (recursively, so Hive-partitioned subdirs work),
 /// sorted for a deterministic read order. Sidecar/marker entries whose name starts with `.` or
 /// `_` (`_SUCCESS`, `_common_metadata`, `.crc`, …) are skipped.
+///
+/// A link to a directory is followed, but for one that leads back to a directory it is in: that has
+/// no end, and each file under it would be read again and again.
+///
+/// None of a directory that [`parquet_files`] refuses.
 pub fn list_parquet_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect_parquet_files(dir, &mut out, None);
-    out.sort();
-    out
+    parquet_files(dir).unwrap_or_default()
+}
+
+/// [`list_parquet_files`], refused where links lead to the same directories over and over.
+pub(crate) fn parquet_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let walk = ParquetWalk::default();
+    walk.files(dir).map_err(|why| crate::mart::unread(dir, why))
+}
+
+/// Refuse a directory that a reader of all its files is about to list, as [`parquet_files`] does.
+#[cfg(feature = "sql")]
+pub(crate) fn untangled(dir: &Path) -> Result<()> {
+    let walk = ParquetWalk {
+        every: true,
+        ..ParquetWalk::default()
+    };
+    let files = walk.files(dir);
+    files.map(drop).map_err(|why| crate::mart::unread(dir, why))
+}
+
+/// [`list_parquet_files`] for a caller confined to `root`: refused, uniformly, where the walk meets
+/// a link to a directory or to a `.parquet` file that leads out of it, or to nothing. Told where it
+/// is met, so nothing outside is walked, and nothing there has a say in the answer.
+pub(crate) fn list_parquet_files_within(root: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
+    let walk = ParquetWalk {
+        root: Some(root),
+        ..ParquetWalk::default()
+    };
+    walk.files(dir).map_err(|why| crate::mart::unread(dir, why))
 }
 
 /// [`list_parquet_files`], unless `dir` is or holds a mart ([`crate::mart`]): then the first
 /// mart's directory found, whose every version reading `dir` as one table would union. The same
 /// walk a directory read makes, so telling it costs a marker check per directory, not a walk.
+/// Under a `root` it is [`list_parquet_files_within`]'s, and refused as that is.
 pub(crate) fn parquet_files_outside_marts(
+    root: Option<&Path>,
     dir: &Path,
-) -> std::result::Result<Vec<PathBuf>, PathBuf> {
-    let mut out = Vec::new();
-    let mut mart = None;
-    collect_parquet_files(dir, &mut out, Some(&mut mart));
-    match mart {
-        Some(mart) => Err(mart),
-        None => {
-            out.sort();
-            Ok(out)
-        }
-    }
+) -> std::result::Result<Vec<PathBuf>, Unread> {
+    let walk = ParquetWalk {
+        root,
+        marts: true,
+        ..ParquetWalk::default()
+    };
+    walk.files(dir)
 }
 
-fn collect_parquet_files(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    mut mart: Option<&mut Option<PathBuf>>,
-) {
-    if let Some(found) = mart.as_deref_mut() {
-        if found.is_some() {
-            return;
+/// Why a directory of `.parquet` files is not read as one table.
+pub(crate) enum Unread {
+    /// It is or holds the mart here.
+    Mart(PathBuf),
+    /// Something it would read is outside the root.
+    OutOfRoot,
+    /// Links lead to the same directories more than [`LISTED_AGAIN`] allows.
+    Tangled,
+}
+
+/// A walk of a directory for its `.parquet` files.
+#[derive(Default)]
+struct ParquetWalk<'a> {
+    /// Nothing outside it is walked or listed.
+    root: Option<&'a Path>,
+    /// Whether to stop at a mart.
+    marts: bool,
+    /// Whether to go into a directory whatever its name is.
+    every: bool,
+    files: Vec<PathBuf>,
+    /// Where the walk is: the directories it came through, links resolved.
+    way: Vec<PathBuf>,
+    /// Where it has been, how many entries it listed there, and how many it has listed there since.
+    been: std::collections::HashSet<PathBuf>,
+    first: usize,
+    again: usize,
+}
+
+impl ParquetWalk<'_> {
+    fn files(mut self, dir: &Path) -> std::result::Result<Vec<PathBuf>, Unread> {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            self.walk(dir, real)?;
         }
-        if crate::mart::Mart::at(dir).is_some() {
-            *found = Some(dir.to_path_buf());
-            return;
-        }
+        self.files.sort();
+        Ok(self.files)
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') || name.starts_with('_') {
-            continue; // skip _SUCCESS / _common_metadata / .crc / hidden
+
+    /// `dir`, which is `real` with its links resolved, and is asked for by that: each link on the way
+    /// would be followed again for each entry.
+    fn walk(&mut self, dir: &Path, real: PathBuf) -> std::result::Result<(), Unread> {
+        if self.marts && crate::mart::Mart::at(&real).is_some() {
+            return Err(Unread::Mart(dir.to_path_buf()));
         }
-        let path = entry.path();
-        if path.is_dir() {
-            collect_parquet_files(&path, out, mart.as_deref_mut());
-        } else if path
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| x.eq_ignore_ascii_case("parquet"))
-        {
-            out.push(path);
+        let Ok(entries) = std::fs::read_dir(&real) else {
+            return Ok(());
+        };
+        let first = self.been.insert(real.clone());
+        self.way.push(real.clone());
+        for entry in entries.flatten() {
+            self.first += usize::from(first);
+            self.again += usize::from(!first);
+            if self.again > LISTED_AGAIN.max(self.first.saturating_mul(10)) {
+                return Err(Unread::Tangled);
+            }
+            let name = entry.file_name();
+            let named = name.to_string_lossy();
+            if !self.every && (named.starts_with('.') || named.starts_with('_')) {
+                continue; // skip _SUCCESS / _common_metadata / .crc / hidden
+            }
+            let (path, at) = (dir.join(&name), real.join(&name));
+            let parquet = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("parquet"));
+            let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            let real = if link {
+                std::fs::canonicalize(&at).ok()
+            } else {
+                Some(at.clone())
+            };
+            let is_dir = real.as_ref().is_some_and(|real| real.is_dir());
+            if let (true, Some(root)) = (link && (is_dir || parquet), self.root) {
+                let gone = std::fs::symlink_metadata(&at).is_err();
+                if !gone && !real.as_ref().is_some_and(|real| real.starts_with(root)) {
+                    return Err(Unread::OutOfRoot);
+                }
+            }
+            match real {
+                Some(real) if is_dir => {
+                    if !(link && self.way.contains(&real)) {
+                        self.walk(&path, real)?;
+                    }
+                }
+                _ if !is_dir && parquet => self.files.push(path),
+                _ => {}
+            }
         }
+        self.way.pop();
+        Ok(())
     }
 }
 
@@ -1265,6 +1354,75 @@ mod tests {
     // ---------------------------------------------------------------------------------------
     // A database source's password is the one secret that has to ride on a `Source`
     // ---------------------------------------------------------------------------------------
+
+    /// A link back up has no end, and each file would be read at every depth of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_back_up_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::create_dir_all(at.join("x")).unwrap();
+        std::fs::create_dir_all(at.join("y")).unwrap();
+        std::fs::write(at.join("x/a.parquet"), "").unwrap();
+        for (to, link) in [
+            (".", "me"),
+            (".", "me_too"),
+            ("..", "x/up"),
+            ("../y", "x/other"),
+            ("../x", "y/other"),
+        ] {
+            symlink(to, at.join(link)).unwrap();
+        }
+        // By its own name, and by way of `y`, which has a link to it.
+        let files = list_parquet_files(at);
+        assert_eq!(
+            files,
+            [at.join("x/a.parquet"), at.join("y/other/a.parquet")]
+        );
+        assert_eq!(list_parquet_files(&at.join("me")).len(), 2);
+    }
+
+    /// Links among a few directories multiply: thirty in a row with two to the next are a billion.
+    #[cfg(unix)]
+    #[test]
+    fn links_that_lead_to_the_same_directories_over_and_over_are_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..30 {
+            std::fs::create_dir(at.join(i.to_string())).unwrap();
+            for link in ["a", "b"] {
+                symlink(format!("../{}", i + 1), at.join(format!("{i}/{link}"))).unwrap();
+            }
+        }
+        std::fs::create_dir(at.join("30")).unwrap();
+        std::fs::write(at.join("30/t.parquet"), "").unwrap();
+        for root in [None, Some(at.as_path())] {
+            let read = parquet_files_outside_marts(root, &at.join("0"));
+            assert!(matches!(read, Err(Unread::Tangled)));
+        }
+        let told = list_parquet_files_within(&at, &at.join("0")).unwrap_err();
+        assert!(told.to_string().contains("over and over"), "{told}");
+        assert!(parquet_files(&at.join("0")).is_err());
+        assert_eq!(list_parquet_files(&at.join("0")).len(), 0);
+        // A few are read as often as they are linked to.
+        let few = parquet_files_outside_marts(Some(&at), &at.join("25"));
+        assert_eq!(few.map(|files| files.len()).ok(), Some(32));
+    }
+
+    /// A walk goes on past the limit where that is no more than the directory's own size accounts for.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_directory_with_a_link_to_it_is_read() {
+        let mut walk = ParquetWalk::default();
+        let dir = tempfile::tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(at.join("t.parquet"), "").unwrap();
+        walk.been.insert(at.clone());
+        (walk.first, walk.again) = (LISTED_AGAIN + 1, LISTED_AGAIN + 1);
+        assert_eq!(walk.files(&at).map(|files| files.len()).ok(), Some(1));
+    }
 
     #[test]
     fn redaction_replaces_the_password_and_keeps_everything_useful() {

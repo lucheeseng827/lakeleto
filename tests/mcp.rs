@@ -224,6 +224,34 @@ fn a_client_session_over_stdio() {
     assert!(server.close().success());
 }
 
+/// `..` from what is no directory, a pattern that matches a link and a directory with a link in it
+/// are how the SQL engine could be led out of the root.
+#[cfg(all(feature = "sql", unix))]
+#[test]
+fn query_over_stdio_reads_nothing_outside_the_root() {
+    let f = fixture();
+    std::fs::create_dir_all(f.root.join("dir")).unwrap();
+    std::fs::write(f.home.join("t.csv"), "id,v\n1,outside\n").unwrap();
+    for link in ["link.csv", "dir/link.csv"] {
+        std::os::unix::fs::symlink(f.home.join("t.csv"), f.root.join(link)).unwrap();
+    }
+    let mut server = Server::start(&f.home, &["--root", f.root.to_str().unwrap()]);
+    for (path, error) in [
+        ("none/../../home/t.csv", "forbidden"),
+        ("orders.csv/../../home/t.csv", "forbidden"),
+        ("link.csv", "forbidden"),
+        ("lin*.csv", "not_found"),
+        ("lin[k].csv", "not_found"),
+        ("dir", "forbidden"),
+    ] {
+        let asked = json!({ "sql": "SELECT * FROM t", "path": path, "format": "csv" });
+        let (is_error, out) = server.call("query", asked);
+        assert!(is_error, "{path}: {out}");
+        assert_eq!(out["error"], json!(error), "{path}: {out}");
+    }
+    assert!(server.close().success());
+}
+
 #[cfg(feature = "sql")]
 #[test]
 fn query_over_stdio_is_read_only() {

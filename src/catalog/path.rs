@@ -56,7 +56,7 @@ impl PathCatalog {
         // A mart is read by `@latest` or by version, and an unpromoted version by no one who did
         // not ask for it: decided before a named format, which would otherwise skip straight past
         // detection.
-        let resolved = crate::mart::resolve_path(path, ctx.unpromoted())?;
+        let resolved = crate::mart::resolve_path_with(path, ctx.unpromoted(), ctx.root(), true)?;
         let path = resolved.as_deref().unwrap_or(path);
         PathCatalog::resolve_as(path, format)
     }
@@ -227,7 +227,7 @@ impl Catalog for PathCatalog {
         // since a mart's directory would otherwise be read as one table of every version.
         // A directory holding a mart is told in the walk below, which a directory read makes
         // anyway.
-        let resolved = crate::mart::resolve_path_with(table, ctx.unpromoted(), false)?;
+        let resolved = crate::mart::resolve_path_with(table, ctx.unpromoted(), ctx.root(), false)?;
         let path = resolved.as_deref().unwrap_or(table);
 
         // A snapshot address (`<table>@<snapshot>`) is `diff`'s to read, which splits it off
@@ -355,12 +355,12 @@ impl Catalog for PathCatalog {
             // Otherwise a directory of `.parquet` files (incl. Hive-partitioned subdirs, and the
             // `foo.parquet/part-*.parquet` split-file shape) is read as one multi-file dataset.
             // A mart under it would be read as every one of its versions at once.
-            match crate::source::parquet_files_outside_marts(path) {
+            match crate::source::parquet_files_outside_marts(ctx.root(), path) {
                 Ok(files) if !files.is_empty() => {
                     return Ok(TableHandle::new(path, Format::Parquet));
                 }
                 Ok(_) => {}
-                Err(inner) => return Err(crate::mart::holds_mart(path, &inner)),
+                Err(why) => return Err(crate::mart::unread(path, why)),
             }
             return Err(EngineError::UnsupportedFormat {
                 detail: format!(
