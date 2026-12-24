@@ -4,14 +4,15 @@
 // history store, cached-result re-open, a two-run compare, a run-across-connections runner, and
 // export/import. Open tabs + grid state persist through the store, so a reload restores the
 // workbench. Falls back to an offline localStorage store + sample tables when no server answers.
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ApiError, SaveConflict, TabsConflict, connectLakeleto, displayPath, LakeletoHttpClient, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Workspace, type WsTab, type TabSet, type WsNote, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ApiError, SaveConflict, TabsConflict, connectLakeleto, displayPath, LakeletoHttpClient, isDatabaseUri, isJsonSource, type Backend, type Conn, type Row, type RunRecord, type Column, type Workspace, type WsTab, type TabSet, type WsNote, type WorkspaceBundle, type WsConnection, type WsMeta, type WsSavedQuery } from "./api";
 import { Banner, Button, Chip, InlineEdit } from "./components";
 import { editedName, folderAndName, nextWorkspaceName } from "./naming";
 import { TableView } from "./TableView";
 import { MartView } from "./mart";
 import { DriftView } from "./drift";
 import { asChart, defaultChart, LAYER_ROWS, type LayerAnswer, type SavedViz } from "./chartmath";
+import type { LiveAnswers } from "./liveblocks";
 import { capsForMart, dagpaneManifest, exportIsWhole, manifestFileName, martDagpaneManifest, martMaxRows, TOKEN_ENV, protocolAtLeast } from "./dagpane";
 import { buildDoc, docToTabs, HistoryPanel, isKept, newDataTab, newLauncherTab, newNoteTab, newTabId, resolveVars, ResultView, Sidebar, TabStrip, WorkspaceBar, basename, type OpenTab } from "./workspace";
 import { CommandPalette, CompareView, LauncherView, RowDetail, RunnerModal, type PaletteItem, type RunJob } from "./extras";
@@ -180,6 +181,7 @@ export function Root() {
   return <><App key={generation} conn={conn} onConnect={() => setDialog(true)} />{dlg}</>;
 }
 
+const NO_RUNS: RunRecord[] = [];
 export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) {
   // Whether this connection's page is still the one shown: `Root` mounts an App per connection,
   // so a handler that awaits the server checks this before it acts on the answer.
@@ -195,7 +197,11 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [closedTabs, setClosedTabs] = useState<OpenTab[]>([]);
-  const [history, setHistory] = useState<RunRecord[]>([]);
+  // The past runs of one workspace, with whose they are: the last one's are never shown as this one's.
+  const [runsRead, setRunsRead] = useState<{ ws: string; runs: RunRecord[] } | null>(null);
+  const runsAsked = useRef(0);
+  const historyRead = runsRead && runsRead.ws === wsId ? runsRead.runs : null;
+  const history = historyRead ?? NO_RUNS;
   const [listing, setListing] = useState<import("./api").Listing | null>(null);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showHistory, setShowHistory] = useState(true);
@@ -430,6 +436,41 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
     const stale = (t: OpenTab) => t.kind === "note" && titles.has(t.path) && titles.get(t.path) !== t.title;
     if (tabs.some(stale)) setTabs((ts) => ts.map((t) => (stale(t) ? { ...t, title: titles.get(t.path)! } : t)));
   }, [ws?.notes, tabs]);
+  // ---- results in notes (`liveblocks.ts`) ----
+  // Kept for the open workspace, by what was asked, so two notes that show one query share its
+  // answer. Never saved: a note holds the question. Asked as a chart's layers are, through
+  // /v1/query, so running a note is not in the run history; and one after another, so a note of
+  // thirty charts is not thirty queries at once.
+  const [blockAnswers, setBlockAnswers] = useState<LiveAnswers>(new Map());
+  const blockQueue = useRef<Promise<void>>(Promise.resolve());
+  const blocksAsked = useRef(new Set<string>());
+  /** Ask for each of `asks` that is not being asked already, in turn, unless another workspace is
+   *  opened first, or another server is: what still waits is not sent to the one left. */
+  const askBlocks = (asks: { key: string; sig: string; ask: (be: Backend) => Promise<{ columns: Column[]; rows: Row[] }> }[]) => {
+    if (!backend) return;
+    const load = loads.current, be = backend;
+    const put = (key: string, sig: string, answer: LayerAnswer) => { if (loads.current === load) setBlockAnswers((m) => new Map(m).set(key, { sig, at: Date.now(), answer })); };
+    for (const a of asks) {
+      if (blocksAsked.current.has(a.key)) continue;
+      blocksAsked.current.add(a.key);
+      put(a.key, a.sig, { busy: true });
+      blockQueue.current = blockQueue.current.then(async () => {
+        if (loads.current !== load || !mounted.current) return;
+        try {
+          const r = await a.ask(be);
+          put(a.key, a.sig, { columns: r.columns, rows: r.rows.slice(0, LAYER_ROWS), longer: r.rows.length > LAYER_ROWS });
+        } catch (e) { put(a.key, a.sig, { error: (e as Error).message }); }
+        if (loads.current === load) blocksAsked.current.delete(a.key);
+      });
+    }
+  };
+  const loadBlockRun = useCallback((runId: string) => {
+    const id = live.current.wsId;
+    if (id) askBlocksNow.current([{ key: "r:" + runId, sig: "", ask: (be) => be.wsRunResult(id, runId, 0, LAYER_ROWS + 1) }]);
+  }, []);
+  const askBlocksNow = useRef(askBlocks);
+  askBlocksNow.current = askBlocks;
+  const resolveNow = useCallback((s: string) => resolveVars(s, ws?.variables), [ws?.variables]);
   /** What a note's links into the workspace lead to. A link to something that is gone is drawn
    *  as a broken one and leads nowhere. */
   const noteLinks: NoteLinks = {
@@ -549,8 +590,11 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
 
   const loadHistory = async (id: string) => {
     if (!backend) return;
+    const asked = ++runsAsked.current;
     setHistoryBusy(true);
-    try { setHistory(await backend.wsHistory(id)); } catch { /* ignore */ } finally { setHistoryBusy(false); }
+    // The last read asked for is the one shown, whatever order the answers come in.
+    try { const runs = await backend.wsHistory(id); if (runsAsked.current === asked) setRunsRead({ ws: id, runs }); }
+    catch { /* ignore */ } finally { if (runsAsked.current === asked) setHistoryBusy(false); }
   };
 
   const selectWorkspace = async (id: string) => {
@@ -573,6 +617,7 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
       loads.current++;
       setMode(mode);
       setWs(w); setWsId(id); setCompareSel(null);
+      setBlockAnswers(new Map()); blocksAsked.current = new Set(); blockQueue.current = Promise.resolve();
       // A tab on a note that is gone, or that this server keeps no notes for, is not reopened.
       let t = docToTabs({ ...w, tabs: stored }).filter((x) => x.kind !== "note" || (notesOffered && (w.notes ?? []).some((n) => n.id === x.path)));
       const heldDoc = { value: mode === "doc" ? { ...w, tabs: asAppTabs(w.tabs) } : w, version: w.updated_at_ms };
@@ -1089,7 +1134,9 @@ export function App({ conn, onConnect }: { conn: Conn; onConnect: () => void }) 
               onBrowse={() => setPaletteOpen(true)} list={backend ? (d) => backend.list(d) : undefined} />
           ) : active.kind === "note" ? (
             ws ? <NoteView key={active.id} note={(ws.notes || []).find((n) => n.id === active.path) ?? null} ws={ws}
-              onPatch={(p) => patchNote(active.path, p)} links={noteLinks} linkedFrom={index.notes.get(active.path) ?? []} onOpen={openNote} /> : null
+              onPatch={(p) => patchNote(active.path, p)} links={noteLinks} linkedFrom={index.notes.get(active.path) ?? []} onOpen={openNote}
+              live={{ ws, resolve: resolveNow, history: historyRead, answers: blockAnswers, onLoad: loadBlockRun,
+                onRun: backend ? (jobs) => askBlocks(jobs.map((j) => ({ key: j.key, sig: j.sig, ask: (be) => be.query(j.req) }))) : undefined }} /> : null
           ) : active.kind === "mart" ? <MartView key={active.id} backend={conn.backend} tab={active} canDiff={canDiff}
               onOpen={(p, title) => openWithoutBrowsing(p, title)} onDiff={(p, title, baseline) => openWithoutBrowsing(p, title, baseline)}
               onOpenInDagpane={conn.mode === "live" ? openMartInDagpane : undefined} />

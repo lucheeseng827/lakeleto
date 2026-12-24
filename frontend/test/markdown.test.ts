@@ -179,3 +179,13 @@ test("a link the picker writes for a name with brackets in it is a link", () => 
   parseMarkdown("[a\\](".repeat(50_000));
   assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
 });
+
+test("a live block is its line, and an unfinished one does not take the rest of the note", () => {
+  assert.deepEqual(parseMarkdown("a\n```lakeleto query=q1 view=chart\n```\nb"), [para(text("a")), { t: "live", info: "query=q1 view=chart" }, para(text("b"))]);
+  // Being typed: the fence is not closed yet, and what follows is still read.
+  assert.deepEqual(parseMarkdown("```lakeleto query=q\n\n# After"), [{ t: "live", info: "query=q" }, { t: "heading", level: 1, children: [text("After")] }]);
+  assert.deepEqual(parseMarkdown("```lakeleto-old\nx\n```"), [{ t: "code", lang: "lakeleto-old", text: "x" }]);
+  const started = Date.now();
+  assert.equal(parseMarkdown("```lakeleto query=q\n".repeat(20_000)).length, 20_000);
+  assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
+});

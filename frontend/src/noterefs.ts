@@ -10,6 +10,7 @@
 // the workspace is shared with reads the note, and a database's address can hold its password.
 // Pure, so `test/noterefs.test.ts` runs it.
 import type { WsConnection, WsNote } from "./api.ts";
+import { parseLive } from "./liveblocks.ts";
 import { linkTarget, parseMarkdown, type Block, type Inline, type LinkTarget } from "./markdown.ts";
 
 /** What a note is attached to: a saved source or a path, and a column of it or the whole. */
@@ -72,7 +73,13 @@ function refsOf(n: WsNote): Refs {
   let r = read.get(n);
   if (!r) {
     r = { anchors: anchorsOf(n), queries: [], notes: [] };
-    for (const to of linksIn(parseMarkdown(typeof n.body_md === "string" ? n.body_md : ""))) {
+    const blocks = parseMarkdown(typeof n.body_md === "string" ? n.body_md : "");
+    for (const b of blocks) {
+      if (b.t !== "live") continue;
+      const live = parseLive(b.info);
+      if (!("error" in live) && "query" in live.ref) r.queries.push(live.ref.query);
+    }
+    for (const to of linksIn(blocks)) {
       if (to.kind === "query") r.queries.push(to.id);
       else if (to.kind === "note") r.notes.push(to.id);
       else if (to.kind === "conn") r.anchors.push(to.column === undefined ? { conn: to.id } : { conn: to.id, column: to.column });

@@ -107,3 +107,8 @@ test("typing in one note reads only that note again", () => {
   }
   assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
 });
+
+test("a note that shows a query's result is about that query", () => {
+  const ix = noteIndex({ connections: [], notes: [note("n1", "```lakeleto query=q1\n```"), note("n2", "```lakeleto run=q1\n```")] }, same);
+  assert.deepEqual(ids(ix.queries.get("q1")), ["n1"]);
+});

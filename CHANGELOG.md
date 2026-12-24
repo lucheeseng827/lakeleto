@@ -37,10 +37,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     notes are about them and open them, and a note lists the notes that link to it. Notes are in
     the command palette too.
   - **Notes' tabs reopen with the workspace**, titled as the note is now.
+  - **A note can show results.** "Insert result…" puts a saved query's table or chart in a note,
+    with the queries laid over the chart, or the kept result of a past run as it was that day.
+    "Run note" runs the queries it shows, one after another; a query edited since its answer
+    says so. Opening a note runs nothing, and running one adds nothing to the run history.
   - A note is attached to a saved source, or to a plain path. A table opened by a database or
     bucket address is saved as a source first: a note is read by everyone in the workspace, and
     such an address can hold a password.
-  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 24 KB; no dependency was added.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 35 KB; no dependency was added.
 
 - **A teammate's change shows up without saving first.** The web app looks at the workspace
   when its window comes back into view, and once a minute while it is in view (never more

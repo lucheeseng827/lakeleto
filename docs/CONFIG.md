@@ -1686,6 +1686,30 @@ say, and drops them, the save fails after the fact and the message says the rest
 folder does not know `notes`, and its next save of a workspace writes the file without them.
 Export the workspaces that have notes first: a newer Lakeleto imports them back.
 
+**Results in a note.** A fenced block shows a result where it is written:
+
+````
+```lakeleto query=q-9c2e view=chart
+```
+```lakeleto run=run-18f3
+```
+````
+
+- `query=<saved query id>` shows what the query answers, over the source it was saved with, up to
+  its first 200 rows. It runs when a person presses Run on the note or the block, never because
+  the note was opened: a note and its queries can come in a bundle someone sent. It is asked
+  through `POST /v1/query`, so it is not in the run history. The answer is not saved in the note.
+- `run=<run id>` shows the result kept of a past run ("Save result rows" in the History panel),
+  as it was, and runs nothing. A run whose result was not kept says so, as does every run in an
+  imported workspace, since a bundle does not carry results.
+- `view=table` or `view=chart`, else as the query was saved. `kind=`, `x=` and `y=` pick another
+  chart, and any left out is filled in to fit; a chart the answer has no columns for says so and
+  shows one that fits. A value with a space in it is written in double quotes.
+- An answer to a query that changed since, by its SQL, source or a variable, says so. A changed
+  query laid over a chart is not drawn until the block runs again.
+
+A note shows its first 30 results. An app from before this shows the block as the code it is.
+
 **What a note is attached to.** `anchors`, a list on the note, attaches it to a dataset or a
 column: `{ "conn": "<connection id>", "column": "city" }`, or `{ "path": "sales/2026.parquet" }`
 for a table that is not a saved source; `column` is left out for the whole. The web app shows the

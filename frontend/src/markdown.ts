@@ -33,6 +33,8 @@ export type Block =
   | { t: "list"; ordered: boolean; items: Inline[][] }
   | { t: "quote"; children: Inline[] }
   | { t: "code"; lang: string; text: string }
+  /** A saved query's or a past run's result, shown here (`liveblocks.ts` reads `info`). */
+  | { t: "live"; info: string }
   | { t: "rule" };
 
 const ID = "[A-Za-z0-9_.~-]+";
@@ -164,7 +166,10 @@ function closeOfLink(src: string, open: number, find: (mark: string, from: numbe
   return null;
 }
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)(.*)$/;
+/** How far below its line a live block's closing fence is looked for. It holds nothing between, so
+ *  one that is not closed by then is being typed, and is its line alone. */
+const LIVE_LINES = 8;
 const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*)$/;
 /** A heading's words: the line after its marks, without the closing `#`s some write. Done by
  *  hand and from the end, since a pattern for it reads a long run of spaces again and again. */
@@ -190,10 +195,15 @@ export function parseMarkdown(src: string): Block[] {
     if (fence) {
       flush();
       const mark = fence[1];
+      const closes = (l: string) => { const t = l.trim(); return t.length >= mark.length && t === mark[0].repeat(t.length); };
+      if (fence[2] === "lakeleto") {
+        out.push({ t: "live", info: fence[3].trim() });
+        for (let j = i + 1; j < lines.length && j <= i + LIVE_LINES; j++) if (closes(lines[j])) { i = j; break; }
+        continue;
+      }
       const body: string[] = [];
       for (i++; i < lines.length; i++) {
-        const t = lines[i].trim();
-        if (t.length >= mark.length && t === mark[0].repeat(t.length)) break;
+        if (closes(lines[i])) break;
         body.push(lines[i]);
       }
       out.push({ t: "code", lang: fence[2] || "", text: body.join("\n") });

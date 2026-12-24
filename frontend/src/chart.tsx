@@ -9,9 +9,9 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import type { Bin, Column, Row } from "./api";
 import {
-  across, addLayer, answerOf, arcPath, areaPathOf, axisNameOf, chartFits, continuous, curvesFor, DAY, defaultChart, donutSlices, evenBins, kindsFor, labelOf,
+  across, addLayer, answerOf, arcPath, areaPathOf, axisNameOf, chartAsked, chartFits, continuous, curvesFor, DAY, defaultChart, donutSlices, evenBins, kindsFor, labelOf,
   layered, layerRefusal, layerSlots, LAYER_ROWS, LAYERS_MAX, layerXRefusal, legendOf, layersToRun, looksFor, nextChart, niceStep, numberLabel, pathOf,
-  plotSeries, removeLayer, roundBins, scaleOf, seriesOf, slotColor, SLOTS, ticks, valueOf, zeroBased, type ChartKind, type ChartSpec, type Curve,
+  plotSeries, removeLayer, roundBins, scaleOf, seriesOf, slotColor, SLOTS, ticks, valueOf, zeroBased, type ChartAsk, type ChartKind, type ChartSpec, type Curve,
   type Layer, type LayerAnswer, type Look, type Plotted, type ResultMode, type Series, type SeriesRows, type Slot,
 } from "./chartmath";
 import { Banner, Button, Select } from "./components";
@@ -522,6 +522,50 @@ export function ResultPane({ columns, rows, mode, chart, onMode, onChart, table,
   );
 }
 
+/** What a chart with layers draws: its own answer, then each layer's that can be, and what became
+ *  of each layer. */
+function laidOver(spec: ChartSpec, columns: Column[], rows: Row[], nameOf: (id: string) => string | undefined, answer: (l: Layer) => LayerAnswer | undefined): { drawn: Drawn[]; states: { text: string; tone: "muted" | "err" }[] } {
+  const xCol = columns.find((c) => c.name === spec.x)!;
+  const yCol = columns.find((c) => c.name === spec.y)!;
+  const named = seriesOf(spec, nameOf);
+  const drawn: Drawn[] = [{ series: named[0], rows: { x: xCol, y: yCol, rows }, longer: false }];
+  const states = (spec.layers ?? []).map((l, i): { text: string; tone: "muted" | "err" } => {
+    const a = answer(l);
+    if (nameOf(l.query) === undefined || (a && "gone" in a)) return { text: "the saved query it read is gone from this workspace", tone: "err" };
+    if (!a || "busy" in a) return { text: "running…", tone: "muted" };
+    if ("unrun" in a) return { text: a.unrun, tone: "err" };
+    if ("error" in a) return { text: `failed: ${a.error}`, tone: "err" };
+    const why = layerRefusal(l, xCol, a.columns);
+    if (why) return { text: `not drawn: ${why}`, tone: "err" };
+    drawn.push({ series: named[i + 1], rows: { x: a.columns.find((c) => c.name === l.x)!, y: a.columns.find((c) => c.name === l.y)!, rows: a.rows }, longer: a.longer });
+    return { text: "drawn", tone: "muted" };
+  });
+  return { drawn, states };
+}
+
+/** A saved chart drawn as it was saved, with nothing to change it by: in a note. A chart this
+ *  answer hasn't the columns for is not drawn wrong: the first that fits is, and it says so. */
+export function SavedChart({ chart, ask, columns, rows, note, nameOf, answer }: {
+  chart?: ChartSpec; ask: ChartAsk; columns: Column[]; rows: Row[]; note?: string;
+  nameOf: (id: string) => string | undefined; answer: (l: Layer) => LayerAnswer | undefined;
+}) {
+  const kept = chart && chartFits(chart, columns) ? chart : null;
+  const other = kept ? null : chartAsked(columns, ask);
+  const spec = kept ?? other?.spec;
+  if (!spec) return <div style={caption}>There is nothing in this answer to draw: a chart needs a column of numbers. Its rows are there as a table.</div>;
+  const over = spec.layers?.length && layered(spec.kind) ? laidOver(spec, columns, rows, nameOf, answer) : null;
+  return (
+    <>
+      {!kept && (chart || !other?.asked) && <div style={caption}>The chart asked for can't be drawn from this answer's columns, so this is one that can.</div>}
+      {over && over.drawn.length > 1 && spec.kind !== "histogram" && spec.kind !== "donut"
+        ? <LayeredChart kind={spec.kind} look={spec.look} curve={spec.curve} drawn={over.drawn} note={note} />
+        : <Chart spec={ownOnly(spec)} columns={columns} rows={rows} note={note} />}
+      {over?.states.map((s, i) => (s.text === "drawn" ? null
+        : <div key={i} style={{ ...caption, ...(s.tone === "err" ? { color: "var(--err-fg)" } : {}) }}>{nameOf(spec.layers![i].query) ?? "a layer"}: {s.text}</div>))}
+    </>
+  );
+}
+
 /** The chart, with the saved queries laid over it that can be drawn, and under it a line for each
  *  layer: drawn, running, failed, refused or gone, each with its colour and a remove button. A
  *  layer that can't be drawn never stops the chart (ADR-0004 decision 3). */
@@ -536,21 +580,8 @@ function LayersOver({ spec, columns, rows, note, layers, nameOf, set }: {
   if (!layers) return <>{own}<div style={caption}>This chart's {count} {all.length === 1 ? "is" : "are"} drawn when its query runs in a tab, not over a kept result: this is its own answer only.</div></>;
   if (spec.kind === "histogram" || spec.kind === "donut") return <>{own}<div style={caption}>This chart's {count} {all.length === 1 ? "is" : "are"} not drawn on a {spec.kind}: change its kind to draw {all.length === 1 ? "it" : "them"}.</div></>;
 
-  const xCol = columns.find((c) => c.name === spec.x)!;
-  const yCol = columns.find((c) => c.name === spec.y)!;
-  const named = seriesOf(spec, nameOf);
   const slots = layerSlots(spec);
-  const drawn: Drawn[] = [{ series: named[0], rows: { x: xCol, y: yCol, rows }, longer: false }];
-  const states = all.map((l, i): { text: string; tone: "muted" | "err" } => {
-    const a = answerOf(layers.answers, l.query);
-    if (nameOf(l.query) === undefined || (a && "gone" in a)) return { text: "the saved query it read is gone from this workspace", tone: "err" };
-    if (!a || "busy" in a) return { text: "running…", tone: "muted" };
-    if ("error" in a) return { text: `failed: ${a.error}`, tone: "err" };
-    const why = layerRefusal(l, xCol, a.columns);
-    if (why) return { text: `not drawn: ${why}`, tone: "err" };
-    drawn.push({ series: named[i + 1], rows: { x: a.columns.find((c) => c.name === l.x)!, y: a.columns.find((c) => c.name === l.y)!, rows: a.rows }, longer: a.longer });
-    return { text: "drawn", tone: "muted" };
-  });
+  const { drawn, states } = laidOver(spec, columns, rows, nameOf, (l) => answerOf(layers.answers, l.query));
   const remove = (i: number) => set({ layers: removeLayer(spec, i) });
   const recolour = (i: number, color: Slot) => set({ layers: all.map((l, j) => (j === i ? { ...l, color } : l)) });
   return (
@@ -598,6 +629,7 @@ function LayerPicker({ chartX, queries, answers, onRun, onAdd, onCancel }: {
   else if (!a || "busy" in a) body = say(`Running ${name}…`);
   else if ("error" in a) body = say(`${name} failed: ${a.error}`);
   else if ("gone" in a) body = say("That saved query is gone from this workspace.");
+  else if ("unrun" in a) body = say(a.unrun);
   else if (!xs.length) body = say(`No column of its answer lies along the chart's x: ${chartX.name} is ${axisNameOf(chartX)}, and none of its ${cols!.length} columns is.`);
   else if (!ys.length) body = say("No column of its answer is a number to draw up y.");
   else body = (<>
