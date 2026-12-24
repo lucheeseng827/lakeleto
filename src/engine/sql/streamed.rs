@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use arrow_schema::SchemaRef;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::streaming::PartitionStream;
@@ -86,10 +87,13 @@ impl Streams {
             .with_extension(Arc::new(self.clone()));
         // Parquet's old timestamps, as every other reader here has them ([`crate::int96`]).
         config.options_mut().execution.parquet.coerce_int96 = Some("us".to_string());
-        Ok(SessionContext::new_with_config_rt(
-            memory.config(config),
-            memory.runtime()?,
-        ))
+        let state = SessionStateBuilder::new()
+            .with_config(memory.config(config))
+            .with_runtime_env(memory.runtime()?)
+            .with_default_features()
+            .with_analyzer_rules(super::far_dates::analyzer())
+            .with_optimizer_rules(super::far_dates::optimizer());
+        Ok(SessionContext::new_with_state(state.build()))
     }
 
     /// Whether any table was registered here, to be read in passes.

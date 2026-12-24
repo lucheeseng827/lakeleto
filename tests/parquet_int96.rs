@@ -203,8 +203,7 @@ fn a_file_has_the_dates_that_were_written() {
         filters: vec![FilterSpec {
             column: "at".to_string(),
             op: FilterOp::Gt,
-            // Within what nanoseconds hold: SQL compares with no other date yet, of any file.
-            value: "2200-01-01T00:00:00".to_string(),
+            value: "9000-01-01T00:00:00".to_string(),
         }],
     };
     for engine in [&local as &dyn Engine, &sql] {
@@ -220,7 +219,7 @@ fn a_file_has_the_dates_that_were_written() {
     }
     let last = queried(&sql, &source, "SELECT max(at) AS at FROM t");
     assert_eq!(last, (us(None), vec![FAR[2].to_string()]));
-    let few = "SELECT id FROM t WHERE at < TIMESTAMP '1700-01-01'";
+    let few = "SELECT id FROM t WHERE at < TIMESTAMP '1600-01-01'";
     assert_eq!(queried(&sql, &source, few).1, ["1"]);
 }
 

@@ -50,6 +50,7 @@ use crate::source::{Flatten, Format, Source};
 #[cfg(any(feature = "iceberg", feature = "delta"))]
 pub(crate) mod by_file;
 mod deep;
+mod far_dates;
 mod memory;
 mod parquet_files;
 pub(crate) mod planned;

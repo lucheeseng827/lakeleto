@@ -135,9 +135,28 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **What is left:** SQL over files in a store, or over a pattern of local ones (`data/*.parquet`), still
     reads a far date wrong inside a list whose parts have other names than the Parquet format gives them,
     such as Hive's (`bag.array_element`). SQL over one local file or a folder reads it right, and so does
-    the grid, until it is told to sort or filter a file in a store, which SQL does. And a timestamp column
-    of any file still cannot be compared with a date outside of 1677 to 2262, in SQL
-    (`WHERE at < TIMESTAMP '9999-01-01'`) or by a filter in the grid; as a date it can (`at::date`).
+    the grid, until it is told to sort or filter a file in a store, which SQL does.
+- **SQL compares a timestamp with a date before 1677 or after 2262.** `WHERE at < '9999-12-31'` was refused
+  ("Overflow converting 9999-12-31 00:00:00 to Nanosecond") for a table of any format, whatever the unit
+  of its column, and so was such a filter in the grid. It now finds the right rows, for `=`, `<>`, `<`, `<=`,
+  `>`, `>=`, `BETWEEN` and `IN`, with a text, a `TIMESTAMP` or a `DATE`.
+  - **A date column with such a date in it** compares with a timestamp too. It was refused as well.
+  - **A column in nanoseconds beside a time in another unit** that nanoseconds do not hold, such as
+    `at < arrow_cast('9999-12-31', 'Timestamp(µs)')`, found no row and said nothing.
+  - **A date beside a column that has a time zone** is compared whatever the season. `day <= at` was refused
+    ("Selectivity is out of limit") for some columns, whose times lie on both sides of a change of the clock.
+  - **A time with more digits than the column has is compared as it is written.** In a column of seconds
+    `at = '2024-05-06T00:00:00.5'` found the row of `00:00:00`, and `at < '2024-05-06T00:00:00.5'` did not.
+    The same was so of a digit below a millisecond or a microsecond in a column of those.
+    What a query rounds itself is still rounded, as in `at = '2024-05-06T00:00:00.5'::timestamp(0)`.
+  - **What is left:** such a date is refused as before where it is not itself compared with a column, as in
+    `SELECT TIMESTAMP '9999-12-31'`, `coalesce(at, TIMESTAMP '9999-12-31')`, `CASE at WHEN '9999-12-31'` or
+    `at < (SELECT DATE '9999-12-31')`: there, write `'9999-12-31'::timestamp(6)`. So are `to_timestamp()` of one
+    and a cast to `TIMESTAMP` of a column that has one. And where a column itself has such a date, so are:
+    `(SELECT max(at) FROM t) > '2024-01-01'`; `at IN ('9999-12-31', ns)` with a column `ns` in nanoseconds; a
+    date column beside a timestamp column in `JOIN … USING` and in most `IN (SELECT …)`, in
+    `at BETWEEN day AND '…'` if `at` has a time zone, and in some `ORDER BY` and `PARTITION BY`, such as by
+    `day < ns`; and a timestamp column that is a dictionary.
 - **A CSV file with line breaks inside quotes is no longer refused by a query.** The columns' types are inferred
   from its first 1,000 rows, and these were cut in parts of some KB at any line break, so that a query of all but
   the smallest of such files failed with "unequal lengths between records". Where it did, the types are now those
