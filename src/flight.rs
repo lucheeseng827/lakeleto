@@ -350,20 +350,12 @@ impl Inner {
     /// listing and footers — for each query that registers it. A name that is none of them is left
     /// for the engine to refuse, in its own words.
     fn referenced(&self, sql: &str) -> Result<Vec<NamedSource>, EngineError> {
-        use datafusion::sql::parser::DFParser;
-        let statements = DFParser::parse_sql(sql)
-            .map_err(|e| EngineError::Query(format!("could not parse SQL: {e}")))?;
         let mut names = Vec::new();
-        for statement in &statements {
-            let (references, _ctes) =
-                datafusion::sql::resolve::resolve_table_references(statement, true)
-                    .map_err(|e| EngineError::Query(e.to_string()))?;
-            for reference in references {
-                let ours = reference.catalog().is_none_or(|c| c == CATALOG)
-                    && reference.schema().is_none_or(|s| s == SCHEMA);
-                if ours {
-                    names.push(reference.table().to_string());
-                }
+        for reference in crate::engine::sql::table_references(sql)? {
+            let ours = reference.catalog().is_none_or(|c| c == CATALOG)
+                && reference.schema().is_none_or(|s| s == SCHEMA);
+            if ours {
+                names.push(reference.table().to_string());
             }
         }
         Ok(self

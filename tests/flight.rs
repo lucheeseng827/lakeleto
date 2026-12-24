@@ -446,6 +446,23 @@ async fn a_read_only_server_refuses_what_writes_and_leaves_the_rest_to_fall_back
     assert_eq!(code(&e), Code::InvalidArgument, "{e}");
 }
 
+/// A statement of any depth is answered or refused, and the server goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_that_nests_too_deep_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&fixtures(dir.path()), limits(), Some(TOKEN)).await;
+    let mut c = client(&server.addr, Some(TOKEN)).await;
+    let conditions = |n: usize| {
+        let conditions: Vec<_> = (0..n).map(|i| format!("id <> {}", i + 3)).collect();
+        format!("SELECT * FROM orders WHERE {}", conditions.join(" AND "))
+    };
+    let e = query(&mut c, &conditions(20_000)).await.unwrap_err();
+    assert_eq!(code(&e), Code::InvalidArgument, "{e}");
+    assert!(e.to_string().contains("nests more than 2000 levels"), "{e}");
+    let two = query(&mut c, &conditions(300)).await.unwrap();
+    assert_eq!(two.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_result_over_the_cap_is_an_error_not_a_short_result() {
     let dir = tempfile::tempdir().unwrap();

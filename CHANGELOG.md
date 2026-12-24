@@ -157,6 +157,19 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     date column beside a timestamp column in `JOIN … USING` and in most `IN (SELECT …)`, in
     `at BETWEEN day AND '…'` if `at` has a time zone, and in some `ORDER BY` and `PARTITION BY`, such as by
     `day < ns`; and a timestamp column that is a dictionary.
+- **A query that nests very deep is refused, where it ended the process.** A long `a AND b AND c …`, a sum, a
+  `UNION` or a chain of `WITH` tables is planned a level inside another. A query of many hundreds of levels (25
+  KB of text can have 2,000) overflowed the thread's stack, which ended a server along with all that it ran, in
+  `serve`, `flight`, `mcp`, the grid's filters and `lakeleto query` alike. A query now has the stack that its
+  levels need, and one of too many is an error that says so (`400` over HTTP): of more than 2,000 in one
+  expression, one `UNION` or the joins of one `FROM`, or 5,000 in all, `WITH` tables that are made of one
+  another counted together ([OPERATIONS.md](docs/OPERATIONS.md)). So is one of more than 100 brackets inside one
+  another, most of which the parser refused at 50 already, and one that makes a column whose type nests more
+  than 100 levels. An `IN (…)` list, a `CASE`'s branches and a `SELECT`'s columns are no levels, and may be as
+  many as before; but the branches of a `CASE` that comes down to one condition, as `CASE … THEN 'a' … END =
+  'a'` does if at most two of them give `'a'`, are planned as conditions, and count. A `NATURAL JOIN` or an
+  `INTERSECT` of tables with thousands of columns could end the process too, by a text of 30 bytes, and is
+  answered.
 - **A CSV file with line breaks inside quotes is no longer refused by a query.** The columns' types are inferred
   from its first 1,000 rows, and these were cut in parts of some KB at any line break, so that a query of all but
   the smallest of such files failed with "unequal lengths between records". Where it did, the types are now those

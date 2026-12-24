@@ -161,6 +161,19 @@ it. `chmod 600` it, or move the secret to its variable.
   place comes back. One that keeps reading steadily, however slowly, is not cut, and keeps its
   place for as long as its answer takes: there is no minimum rate or total time yet. A stream from a database or remote engine, which answer whole, keeps its place among the
   four until it is delivered or cut.
+- **A query nests at most 2,000 levels in one part, and 5,000 in all.** Each condition of a long
+  `a AND b AND c`, each term of a sum, each `UNION`, each join and each filter of the grid is a
+  level of its part. In all, a `WITH` table or a subquery that is made of another has the levels
+  of that one too, then two or more of its own and those of its longest expression; and four sort
+  keys, join keys or aggregates are a level. The branches of a `CASE` are none, unless it comes
+  down to one condition: all of them give `true` or `false`, or values that are compared with one
+  (`CASE … THEN 'a' … END = 'a'`), and at most two give the one answer or the other. A query of
+  more is refused with `400`, since planning takes stack for each level, and time for each pair of
+  them: near the limits it takes seconds, and minutes where hundreds of tables are joined. A list
+  of values belongs in one `IN (…)`, of any length, or in a table of its own to join. Each thread
+  that runs or reads for a query has room for that many levels, which shows as gigabytes under
+  `VIRT` in `top`: it is 60 MB of addresses for each, and no memory until a query reaches it.
+  `ulimit -v` counts it; a container's limit does not.
 - **MCP calls are small.** A `lakeleto mcp` call returns at most `--max-rows` rows (1,000) and
   `--max-bytes` of JSON (32 KiB), and is answered within `--timeout` seconds (30). Each call runs
   on a thread of its own, so an agent's parallel calls run at once, up to 16 (one more is

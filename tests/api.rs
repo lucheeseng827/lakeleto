@@ -894,6 +894,37 @@ async fn root_confines_v1_query() {
     );
 }
 
+/// A query of any depth is answered or refused as the caller's mistake, by a server that goes on.
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn a_query_that_nests_too_deep_is_a_bad_request() {
+    let app = router(
+        EngineRegistry::local(),
+        10_000,
+        None,
+        None,
+        true,
+        generic_store(),
+    );
+    for (conditions, status) in [(20_000, StatusCode::BAD_REQUEST), (300, StatusCode::OK)] {
+        let conditions: Vec<_> = (0..conditions).map(|i| format!("{i} >= 0")).collect();
+        let sql = format!("SELECT count(*) FROM t WHERE {}", conditions.join(" AND "));
+        let body = serde_json::json!({ "sql": sql, "file": CSV }).to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/query")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let r = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(r.status(), status);
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let said = String::from_utf8_lossy(&bytes);
+        let refused = said.contains("nests more than 2000 levels");
+        assert_eq!(refused, status == StatusCode::BAD_REQUEST, "{said}");
+    }
+}
+
 /// A link that a `<mart>@latest` could name is no way to a listing, and a folder that a link leads
 /// out of is refused without a word of what is there.
 #[cfg(unix)]

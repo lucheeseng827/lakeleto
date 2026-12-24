@@ -1420,19 +1420,15 @@ fn keyed_cte(key: &[String], compared: &[String]) -> String {
     )
 }
 
-/// Whether a row both sides have differs in any compared column, in SQL over `d`.
+/// Whether a row both sides have differs in any compared column, in SQL over `d`. In groups, since
+/// each `OR` after another is planned a level deeper, and a query may nest only so many.
 fn any_differs(compared: usize) -> String {
     if compared == 0 {
-        "FALSE".to_string()
-    } else {
-        format!(
-            "({})",
-            (0..compared)
-                .map(|i| format!("d{i}"))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        )
+        return "FALSE".to_string();
     }
+    let differs: Vec<String> = (0..compared).map(|i| format!("d{i}")).collect();
+    let groups = differs.chunks(50).map(|group| group.join(" OR "));
+    format!("(({}))", groups.collect::<Vec<_>>().join(") OR ("))
 }
 
 /// `prefix0, prefix1, …` for `n` columns.

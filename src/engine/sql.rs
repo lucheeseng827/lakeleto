@@ -27,8 +27,10 @@ use datafusion::prelude::{
 // `StreamExt::next` on the DataFusion batch stream — the streaming query path pulls one batch at a
 // time rather than collecting.
 use datafusion::object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
-use datafusion::sql::parser::{DFParser, Statement as DfStatement};
+use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
+#[cfg(feature = "flight")]
+use datafusion::sql::{resolve::resolve_table_references, TableReference};
 use futures::{StreamExt, TryStreamExt};
 
 use self::positioned::Positioned;
@@ -52,6 +54,7 @@ pub(crate) mod by_file;
 mod deep;
 mod far_dates;
 mod memory;
+mod nesting;
 mod parquet_files;
 pub(crate) mod planned;
 mod positioned;
@@ -162,10 +165,17 @@ fn runtime() -> &'static tokio::runtime::Runtime {
             .unwrap_or(1);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            .thread_stack_size(nesting::WORKER_STACK)
             .enable_all()
             .build()
             .expect("build tokio runtime for DataFusion engine")
     })
+}
+
+/// Wait on [`runtime`] for a query of the text `sql`, on a stack that is enough for it
+/// ([`nesting`]): a query is planned, and its rows are asked for, on the thread that waits.
+fn wait_for<T>(sql: &str, query: impl std::future::Future<Output = T>) -> T {
+    nesting::on_stack(nesting::stack_for(sql), || runtime().block_on(query))
 }
 
 /// How often the watchdog below wakes to re-read the context while a query runs.
@@ -852,20 +862,24 @@ impl DataFusionEngine {
                 }
             };
             let keyed = format!("{key} AS {key_alias}, {position} FROM {numbered}");
-            let found = runtime().block_on(guarded(
-                ctx,
-                deep::window(
-                    session,
-                    &format!("SELECT {keyed}"),
-                    &format!("SELECT {}, {keyed}", select_list(columns)),
-                    columns.len(),
-                    sort.descending,
-                    spec.offset,
-                    spec.limit,
-                    deep::SAMPLE,
-                    spill,
+            let band = format!("SELECT {}, {keyed}", select_list(columns));
+            let found = wait_for(
+                &band,
+                guarded(
+                    ctx,
+                    deep::window(
+                        session,
+                        &format!("SELECT {keyed}"),
+                        &band,
+                        columns.len(),
+                        sort.descending,
+                        spec.offset,
+                        spec.limit,
+                        deep::SAMPLE,
+                        spill,
+                    ),
                 ),
-            ))?;
+            )?;
             if let Some((window, matched)) = found {
                 return Ok((window, Some(matched)));
             }
@@ -985,13 +999,14 @@ impl DataFusionEngine {
         session: &SessionContext,
         sql: &str,
     ) -> Result<RowBatch> {
-        runtime().block_on(guarded(ctx, async {
+        let rows = guarded(ctx, async {
             let (schema, plan, task) = physical(session, sql, None).await?;
             let batches = datafusion::physical_plan::collect(plan, task)
                 .await
                 .map_err(query_error)?;
             Ok(RowBatch { schema, batches })
-        }))
+        });
+        wait_for(sql, rows)
     }
 
     /// [`Self::collect_sql`] for a query that ends in a TopK, with how many rows the TopK took in
@@ -1002,13 +1017,14 @@ impl DataFusionEngine {
         session: &SessionContext,
         sql: &str,
     ) -> Result<(RowBatch, Option<usize>)> {
-        runtime().block_on(guarded(ctx, async {
+        let rows = guarded(ctx, async {
             let (schema, plan, task) = physical(session, sql, None).await?;
             let batches = datafusion::physical_plan::collect(plan.clone(), task)
                 .await
                 .map_err(query_error)?;
             Ok((RowBatch { schema, batches }, rows_into_topk(&plan)))
-        }))
+        });
+        wait_for(sql, rows)
     }
 }
 
@@ -1183,13 +1199,14 @@ impl Engine for DataFusionEngine {
         ensure_read_only(sql)?;
         retrying(ctx, |streams| {
             let session = self.session_with(ctx, tables, streams)?;
-            runtime().block_on(guarded(ctx, async {
+            let rows = guarded(ctx, async {
                 let (schema, plan, task) = physical(&session, sql, Some(cap)).await?;
                 let batches = datafusion::physical_plan::collect(plan, task)
                     .await
                     .map_err(query_error)?;
                 Ok(RowBatch { schema, batches })
-            }))
+            });
+            wait_for(sql, rows)
         })
     }
 
@@ -1343,12 +1360,14 @@ impl DataFusionEngine {
         sql: &str,
         cap: Option<usize>,
     ) -> Result<RowStream> {
-        let (schema, mut stream) = runtime().block_on(guarded(ctx, async {
+        let opened = guarded(ctx, async {
             let (schema, plan, task) = physical(&session, sql, cap).await?;
             let stream = datafusion::physical_plan::execute_stream(plan, task)
                 .map_err(|e| EngineError::Query(e.to_string()))?;
             Ok((schema, stream))
-        }))?;
+        });
+        let (schema, stream) = wait_for(sql, opened)?;
+        let mut stream = nesting::Deep::new(stream, nesting::stack_to_read(sql));
         let mut first = next_batch(ctx, &mut stream)?;
 
         // `session` is moved into the closure and kept alive for as long as the stream is pulled.
@@ -1483,8 +1502,7 @@ impl DataFusionEngine {
         session: &SessionContext,
         sql: &str,
     ) -> Result<Running> {
-        let (schema, plan, task) =
-            runtime().block_on(guarded(ctx, physical(session, sql, None)))?;
+        let (schema, plan, task) = wait_for(sql, guarded(ctx, physical(session, sql, None)))?;
         let task = runtime().spawn(datafusion::physical_plan::collect(plan, task));
         Ok(Running { schema, task })
     }
@@ -1634,7 +1652,17 @@ async fn physical(
         streamed::planning_failed(session, &e);
         EngineError::Query(e.to_string())
     };
-    let mut df = session.sql(sql).await.map_err(unplanned)?;
+    // What `SessionContext::sql` does, with a look at how deep the query nests before each step.
+    let mut statements = nesting::parsed(sql)?;
+    let (Some(statement), true) = (statements.pop_front(), statements.is_empty()) else {
+        return Err(EngineError::Query("not one SQL statement".to_string()));
+    };
+    let plan = session.state().statement_to_plan(statement).await;
+    let plan = nesting::measured(plan.map_err(unplanned)?)?;
+    let mut df = session
+        .execute_logical_plan(plan)
+        .await
+        .map_err(unplanned)?;
     // An EXPLAIN is a plan's description, whose rows its plan bounds, and DataFusion plans one
     // only at the root: a limit above it fails to plan.
     let explain = matches!(
@@ -1652,16 +1680,18 @@ async fn physical(
 /// The next batch of `stream`, under `ctx`'s deadline and cancellation; `None` at its end.
 fn next_batch(
     ctx: &RequestContext,
-    stream: &mut SendableRecordBatchStream,
+    stream: &mut nesting::Deep<SendableRecordBatchStream>,
 ) -> Result<Option<RecordBatch>> {
-    runtime().block_on(guarded(ctx, async {
-        match stream.next().await {
-            Some(Ok(b)) => Ok(Some(b)),
-            // Past `retrying`, which maps a refusal of memory for the rest of the query.
-            Some(Err(e)) => Err(memory::or_out_of_memory(query_error(e))),
-            None => Ok(None),
-        }
-    }))
+    stream.with(|stream| {
+        runtime().block_on(guarded(ctx, async {
+            match stream.next().await {
+                Some(Ok(b)) => Ok(Some(b)),
+                // Past `retrying`, which maps a refusal of memory for the rest of the query.
+                Some(Err(e)) => Err(memory::or_out_of_memory(query_error(e))),
+                None => Ok(None),
+            }
+        }))
+    })
 }
 
 /// One flattened column as an expression over its top-level column — `user['geo']['lat']` — and
@@ -2044,24 +2074,39 @@ fn count_value(rb: &RowBatch) -> usize {
 pub const CATALOG: &str = "lakeleto_tables";
 pub const SCHEMA: &str = "main";
 
+/// The tables that `sql` names, those of its own `WITH` left out.
+#[cfg(feature = "flight")]
+pub(crate) fn table_references(sql: &str) -> Result<Vec<TableReference>> {
+    nesting::on_stack(nesting::stack_for(sql), || {
+        let mut tables = Vec::new();
+        for statement in &nesting::parsed(sql)? {
+            let (named, _with) = resolve_table_references(statement, true)
+                .map_err(|e| EngineError::Query(e.to_string()))?;
+            tables.extend(named);
+        }
+        Ok(tables)
+    })
+}
+
 /// Reject any SQL that is not a single read-only query. `COPY TO`, `CREATE`, any DML/DDL,
 /// `EXPLAIN ANALYZE` (which executes), and multi-statement smuggling are all denied.
 pub fn ensure_read_only(sql: &str) -> Result<()> {
-    let stmts = DFParser::parse_sql(sql)
-        .map_err(|e| EngineError::Query(format!("could not parse SQL: {e}")))?;
-    if stmts.len() != 1 {
-        return Err(EngineError::Query(format!(
-            "exactly one SQL statement is allowed (got {})",
-            stmts.len()
-        )));
-    }
-    if !statement_is_read_only(&stmts[0]) {
-        return Err(EngineError::Query(
-            "only read queries are allowed — SELECT / WITH, or EXPLAIN (without ANALYZE)"
-                .to_string(),
-        ));
-    }
-    Ok(())
+    nesting::on_stack(nesting::stack_for(sql), || {
+        let stmts = nesting::parsed(sql)?;
+        if stmts.len() != 1 {
+            return Err(EngineError::Query(format!(
+                "exactly one SQL statement is allowed (got {})",
+                stmts.len()
+            )));
+        }
+        if !statement_is_read_only(&stmts[0]) {
+            return Err(EngineError::Query(
+                "only read queries are allowed — SELECT / WITH, or EXPLAIN (without ANALYZE)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn statement_is_read_only(stmt: &DfStatement) -> bool {

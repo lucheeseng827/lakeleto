@@ -443,6 +443,29 @@ fn rows_matched_by_key_are_counted_added_removed_changed_and_unchanged() {
     }
 }
 
+/// More columns than are asked after in one group: each of them still counts.
+#[cfg(feature = "sql")]
+#[test]
+fn a_change_in_any_of_many_columns_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = |name: &str, changed: &[usize]| {
+        let header: Vec<String> = (0..120).map(|c| format!("c{c}")).collect();
+        let mut text = format!("id,{}\n", header.join(","));
+        for id in 0..120 {
+            let values = (0..120).map(|c| i32::from(c == id && changed.contains(&c)).to_string());
+            text += &format!("{id},{}\n", values.collect::<Vec<_>>().join(","));
+        }
+        write(dir.path(), name, &text)
+    };
+    let before = table("before.csv", &[]);
+    let after = table("after.csv", &[0, 49, 50, 99, 100, 119]);
+    let k = keyed(&before, &after, "id", &[]);
+    assert_eq!(
+        (&k["changed"], &k["unchanged"]),
+        (&serde_json::json!(6), &serde_json::json!(114))
+    );
+}
+
 #[cfg(feature = "sql")]
 #[test]
 fn fail_on_rows_exits_three_only_for_the_rows_it_names() {

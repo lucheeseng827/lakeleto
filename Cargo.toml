@@ -148,6 +148,7 @@ csv = "1"
 # --- optional engine backends + server (all OFF by default; heavy compiles stay opt-in) --
 datafusion = { version = "54", optional = true }     # `sql` — full SQL engine over the same trait
 async-trait = { version = "0.1", optional = true }   # `sql` — DataFusion's async `TableProvider`
+stacker = { version = "0.1", optional = true }       # `sql` — stack for a deeply nested query
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"], optional = true }  # `remote` (the Lakeleto Cloud seam) and `catalog` (Iceberg REST)
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }  # `sql`/`serve` — async runtime
 axum = { version = "0.8", optional = true }          # `serve` — the HTTP/JSON backend the SPA + Lakeleto Cloud speak
@@ -218,11 +219,14 @@ default = []
 # why a `--features sql` build could not see it.)
 # `dep:async-trait` implements DataFusion's `TableProvider` for a CSV table whose rows carry their
 # place in the file (`engine::sql::positioned`). DataFusion already builds it, so no crate is added.
+# `dep:stacker` gives a deeply nested query the stack it needs (`engine::sql::nesting`); DataFusion
+# already builds that too.
 sql = [
   "dep:datafusion",
   "dep:tokio",
   "dep:futures",
   "dep:async-trait",
+  "dep:stacker",
   "dep:url",
   "dep:md-5",
   "dep:sha2",
