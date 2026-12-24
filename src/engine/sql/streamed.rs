@@ -81,9 +81,11 @@ impl Streams {
     /// A session whose planning failures these streams hear of ([`planning_failed`]), its
     /// operators holding at most what `memory` allows.
     pub(super) fn session(&self, memory: &SqlMemory) -> Result<SessionContext> {
-        let config = SessionConfig::new()
+        let mut config = SessionConfig::new()
             .with_default_catalog_and_schema(super::CATALOG, super::SCHEMA)
             .with_extension(Arc::new(self.clone()));
+        // Parquet's old timestamps, as every other reader here has them ([`crate::int96`]).
+        config.options_mut().execution.parquet.coerce_int96 = Some("us".to_string());
         Ok(SessionContext::new_with_config_rt(
             memory.config(config),
             memory.runtime()?,

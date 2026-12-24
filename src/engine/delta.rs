@@ -1556,7 +1556,8 @@ pub(crate) fn project_file_batch(
         } else {
             match src.index_of(field.name()) {
                 Ok(i) => {
-                    let col = batch.column(i).clone();
+                    // A file of nanoseconds has the same time as one of old timestamps.
+                    let col = crate::int96::in_folder(batch.column(i), dt);
                     if col.data_type() == dt {
                         cols.push(col);
                     } else {

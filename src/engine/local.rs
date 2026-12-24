@@ -14,8 +14,8 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, SortOptions};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 #[cfg(any(feature = "iceberg", feature = "delta"))]
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::ProjectionMask;
 
@@ -598,8 +598,7 @@ impl LocalReaderEngine {
         match source.format {
             Format::Parquet => {
                 let file = File::open(&source.path)?;
-                let builder =
-                    ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
+                let builder = crate::int96::reader(file, None)?;
                 let schema = builder.schema().clone();
                 let rows = builder.metadata().file_metadata().num_rows();
                 let row_count = if rows >= 0 { Some(rows as u64) } else { None };
@@ -641,8 +640,7 @@ impl LocalReaderEngine {
         match source.format {
             Format::Parquet => {
                 let file = File::open(&source.path)?;
-                let mut builder =
-                    ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
+                let mut builder = crate::int96::reader(file, None)?;
                 let schema = builder.schema().clone();
                 let bs = row_limit
                     .map(|n| n.clamp(1, self.batch_size))
@@ -705,8 +703,7 @@ impl LocalReaderEngine {
         match source.format {
             Format::Parquet => {
                 let file = File::open(&source.path)?;
-                let mut builder =
-                    ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
+                let mut builder = crate::int96::reader(file, None)?;
                 // Column-projection push-down: decode only the requested columns.
                 if let Some(cols) = projection.filter(|c| !c.is_empty()) {
                     let mask = ProjectionMask::columns(
@@ -836,6 +833,8 @@ impl LocalReaderEngine {
             });
         }
         let mut fields: Vec<Field> = Vec::new();
+        // The types that each of them has in the files, few of which have one of their own.
+        let mut kinds: Vec<Vec<DataType>> = Vec::new();
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut part_keys: Vec<String> = Vec::new();
         let mut total: i64 = 0;
@@ -851,31 +850,33 @@ impl LocalReaderEngine {
                 (Ok(meta), Some(stamps)) => stamps.push(FileStamp::of(f, &meta)),
                 _ => read = None,
             }
-            let builder =
-                ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
-            let rows = builder.metadata().file_metadata().num_rows().max(0);
+            let footer = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
+                .map_err(EngineError::parquet)?;
+            let rows = footer.metadata().file_metadata().num_rows().max(0);
             total += rows;
             file_rows.push(rows as u64);
-            for field in builder.schema().fields() {
-                match index.get(field.name()) {
-                    None => {
-                        index.insert(field.name().clone(), fields.len());
-                        fields.push(field.as_ref().clone().with_nullable(true));
-                    }
-                    Some(&i) if fields[i].data_type() != field.data_type() => {
-                        return Err(EngineError::UnsupportedFormat {
-                            detail: format!(
-                                "parquet dataset schema mismatch: column `{}` is `{}` in one file \
-                                 but `{}` in {}",
-                                field.name(),
-                                fields[i].data_type(),
-                                field.data_type(),
-                                f.display()
-                            ),
-                        });
-                    }
-                    Some(_) => {}
+            for field in crate::int96::columns(&footer).iter() {
+                let i = index.get(field.name()).copied().unwrap_or_else(|| {
+                    index.insert(field.name().clone(), fields.len());
+                    fields.push(field.as_ref().clone().with_nullable(true));
+                    kinds.push(Vec::new());
+                    kinds.len() - 1
+                });
+                if kinds[i].contains(field.data_type()) {
+                    continue;
                 }
+                kinds[i].push(field.data_type().clone());
+                let ty = crate::int96::agreed(&kinds[i]).map_err(|[one, here]| {
+                    EngineError::UnsupportedFormat {
+                        detail: format!(
+                            "parquet dataset schema mismatch: column `{}` is `{one}` in one file \
+                             but `{here}` in {}",
+                            field.name(),
+                            f.display()
+                        ),
+                    }
+                })?;
+                fields[i].set_data_type(ty);
             }
             // Discover partition keys from this file's `key=value` dirs (first-seen order).
             for (k, _) in crate::source::hive_partitions(f, &source.path) {
@@ -930,9 +931,8 @@ impl LocalReaderEngine {
             }
             self.footers_read
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut builder =
-                ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(ctx.root(), f)?)
-                    .map_err(EngineError::parquet)?;
+            let file = crate::confine::open(ctx.root(), f)?;
+            let mut builder = crate::int96::reader(file, Some(&layout.data))?;
             let frows = builder.metadata().file_metadata().num_rows().max(0) as usize;
             if to_skip >= frows {
                 to_skip -= frows; // whole file precedes the window
@@ -1006,8 +1006,7 @@ impl LocalReaderEngine {
                 }
             )));
         }
-        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&source.path)?)
-            .map_err(EngineError::parquet)?;
+        let builder = crate::int96::reader(File::open(&source.path)?, None)?;
         let meta = builder.metadata().clone();
         let arrow_schema = builder.schema().clone();
         let parquet_schema = meta.file_metadata().schema_descr();
@@ -1703,7 +1702,7 @@ fn unify_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
     for tf in target.fields() {
         match src.index_of(tf.name()) {
-            Ok(i) => cols.push(batch.column(i).clone()),
+            Ok(i) => cols.push(crate::int96::in_folder(batch.column(i), tf.data_type())),
             Err(_) => cols.push(arrow_array::new_null_array(tf.data_type(), n)),
         }
     }
@@ -1888,7 +1887,9 @@ impl DataFiles {
     /// footer is read, its rows are not yet.
     #[cfg(feature = "delta")]
     fn open_at(&self, path: &std::path::Path, size: Option<u64>) -> Result<ParquetFile> {
-        self.open_with(path, size, ArrowReaderOptions::new(), Ok)
+        self.open_with(path, size, ArrowReaderOptions::new(), |footer| {
+            crate::int96::settled(footer, None)
+        })
     }
 
     /// Open the file at `path` with `options`, to be read as `settle` says once its footer is known.
@@ -2476,6 +2477,30 @@ impl LocalReaderEngine {
             layout,
         })
     }
+
+    /// Lay out the one file `source` names as [`Self::plan_dataset`] does a directory, but for its
+    /// columns, which are as they are in it.
+    pub(crate) fn plan_file(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+    ) -> Result<PlannedDataset> {
+        let file = crate::confine::open(ctx.root(), &source.path)?;
+        let file = crate::int96::reader(file, None)?;
+        let rows = file.metadata().file_metadata().num_rows().max(0) as u64;
+        let layout = DatasetLayout {
+            full: file.schema().clone(),
+            data: file.schema().clone(),
+            part_keys: Vec::new(),
+            rows: Some(rows),
+            file_rows: vec![rows],
+        };
+        Ok(PlannedDataset {
+            files: vec![source.path.clone()],
+            parts: vec![Vec::new()],
+            layout: Arc::new(layout),
+        })
+    }
 }
 
 #[cfg(feature = "sql")]
@@ -2548,11 +2573,8 @@ impl PlannedTable for PlannedDataset {
             Some(indices) => indices.clone(),
             None => (0..self.layout.full.fields().len()).collect(),
         };
-        let builder = ParquetRecordBatchReaderBuilder::try_new(crate::confine::open(
-            ctx.root(),
-            &self.files[i],
-        )?)
-        .map_err(EngineError::parquet)?;
+        let file = crate::confine::open(ctx.root(), &self.files[i])?;
+        let builder = crate::int96::reader(file, Some(&self.layout.data))?;
         let wanted: Vec<&str> = indices
             .iter()
             .filter(|&&j| j < data)
@@ -2581,10 +2603,10 @@ impl PlannedTable for PlannedDataset {
                 .zip(columns.schema.fields())
                 .map(|(&j, field)| {
                     if j < data {
-                        return batch
-                            .column_by_name(field.name())
-                            .cloned()
-                            .unwrap_or_else(|| arrow_array::new_null_array(field.data_type(), n));
+                        return match batch.column_by_name(field.name()) {
+                            Some(column) => crate::int96::in_folder(column, field.data_type()),
+                            None => arrow_array::new_null_array(field.data_type(), n),
+                        };
                     }
                     match self.partition_value(i, field.name()) {
                         Some(v) => Arc::new(StringArray::from(vec![v; n])) as ArrayRef,

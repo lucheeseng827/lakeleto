@@ -98,6 +98,10 @@ pub struct Fingerprint {
     /// gave a nested column of an Iceberg table the type its first data file has it in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub table_types: bool,
+    /// Whether a Parquet column of 96-bit timestamps is in microseconds in `columns`. Lakeleto 0.7.3
+    /// and older, which do not say, gave it in nanoseconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub int96_micros: bool,
 }
 
 /// A gate, by the name the report gives it.
@@ -306,6 +310,7 @@ pub fn measure(
                 bytes: None,
                 updated_ms: None,
                 table_types: true,
+                int96_micros: true,
             },
             engine: reader.name().to_string(),
             notes: Vec::new(),
@@ -380,6 +385,7 @@ pub fn measure(
             bytes: seen.bytes,
             updated_ms: seen.updated_ms,
             table_types: true,
+            int96_micros: true,
         },
         engine,
         notes,
@@ -560,15 +566,22 @@ pub fn overall(gates: &[Gate]) -> Status {
 /// The columns of `base`, to hold `measured`'s against. A baseline that has not the table's own types
 /// ([`Fingerprint::table_types`]) has a nested column of an Iceberg table's as its first data file
 /// does, and where a file of the one type is a file of the other that is no change to the table. A
-/// field of another id is another field, whatever it is called.
+/// field of another id is another field, whatever it is called. One of a Parquet file that has not
+/// [`Fingerprint::int96_micros`] may have nanoseconds where the file has 96-bit timestamps, and does
+/// not say where: microseconds in their place are no change, once.
 fn baseline_columns(base: &Fingerprint, measured: &Fingerprint) -> Vec<ColumnSchema> {
     let mut columns = base.columns.clone();
-    if base.format == "iceberg" && !base.table_types {
+    let iceberg = base.format == "iceberg" && !base.table_types;
+    let parquet = base.format == "parquet" && !base.int96_micros && measured.int96_micros;
+    if iceberg || parquet {
         for column in &mut columns {
             let now = measured.columns.iter().find(|c| c.name == column.name);
             let same = |now: &&ColumnSchema| {
                 let (was, is) = (type_in(&column.data_type), type_in(&now.data_type));
                 was.zip(is).is_some_and(|((was, ids), (is, own))| {
+                    if parquet {
+                        return crate::int96::in_micros(&was, &is) == is && ids == own;
+                    }
                     is.is_nested() && is_in(&was, &is) && (ids.is_empty() || ids == own)
                 })
             };
@@ -1720,6 +1733,7 @@ mod tests {
             bytes: None,
             updated_ms,
             table_types: false,
+            int96_micros: false,
         }
     }
 
@@ -1940,6 +1954,60 @@ mod tests {
                 Status::Fail,
                 "{was} {is}"
             );
+        }
+    }
+
+    /// A baseline from before a Parquet file's 96-bit timestamps were in microseconds is of the same
+    /// table. One that says they are is held to the letter, as is every other change.
+    #[test]
+    fn microseconds_are_the_same_as_nanoseconds_in_an_older_baseline() {
+        let of = |format: &str, ty: &DataType, int96_micros| Fingerprint {
+            format: format.to_string(),
+            columns: vec![ColumnSchema {
+                name: "at".to_string(),
+                data_type: ty.to_string(),
+                nullable: true,
+            }],
+            int96_micros,
+            ..fingerprint(None, None)
+        };
+        let gate = |base: Fingerprint, now: Fingerprint| {
+            judge(&now, Some(&base), &Limits::default(), 0, "").0[0].status
+        };
+        let time = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let (micro, nano) = (TimeUnit::Microsecond, TimeUnit::Nanosecond);
+        let inside = |ty: DataType, other: DataType| {
+            let list = DataType::List(Field::new("array \"element\"", ty, true).into());
+            DataType::Struct(vec![Field::new("a", list, true), Field::new("b", other, true)].into())
+        };
+        let int = DataType::Int64;
+        for zone in [None, Some("UTC")] {
+            let (was, is) = (time(nano, zone), time(micro, zone));
+            for (was, is) in [
+                (was.clone(), is.clone()),
+                (inside(was, int.clone()), inside(is, int.clone())),
+            ] {
+                let status =
+                    |format, before, now| gate(of(format, &was, before), of(format, &is, now));
+                assert_eq!(status("parquet", false, true), Status::Pass, "{was}");
+                assert_eq!(status("parquet", true, true), Status::Fail, "{was}");
+                assert_eq!(status("parquet", false, false), Status::Fail, "{was}");
+                assert_eq!(status("delta", false, true), Status::Fail, "{was}");
+                // And not the other way about.
+                let back = gate(of("parquet", &is, false), of("parquet", &was, true));
+                assert_eq!(back, Status::Fail, "{was}");
+            }
+        }
+        for (was, is) in [
+            (time(nano, None), time(micro, Some("UTC"))),
+            (time(nano, None), time(TimeUnit::Millisecond, None)),
+            (
+                inside(time(nano, None), int),
+                inside(time(micro, None), DataType::Utf8),
+            ),
+        ] {
+            let status = gate(of("parquet", &was, false), of("parquet", &is, true));
+            assert_eq!(status, Status::Fail, "{was} {is}");
         }
     }
 

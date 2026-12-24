@@ -1058,9 +1058,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Read an `offset..offset+limit` window from a cached-result Parquet file into a [`RowBatch`].
 fn read_parquet_window(path: &Path, offset: usize, limit: usize) -> Result<RowBatch> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let file = fs::File::open(path)?; // NotFound → 404
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(EngineError::parquet)?;
+    let builder = crate::int96::reader(file, None)?;
     collect_parquet_window(builder, offset, limit)
 }
 
@@ -1068,9 +1067,8 @@ fn read_parquet_window(path: &Path, offset: usize, limit: usize) -> Result<RowBa
 /// [`read_parquet_window`]: a `RemoteStore` downloads a cached result's raw bytes and windows
 /// them locally, and `put_result_bytes` uses it to parse-validate an upload.
 pub fn parquet_window_from_bytes(parquet: &[u8], offset: usize, limit: usize) -> Result<RowBatch> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let bytes = bytes::Bytes::copy_from_slice(parquet);
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(EngineError::parquet)?;
+    let builder = crate::int96::reader(bytes, None)?;
     collect_parquet_window(builder, offset, limit)
 }
 

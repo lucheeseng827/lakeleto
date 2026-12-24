@@ -55,7 +55,6 @@ use object_store::path::Path as ObjPath;
 use object_store::{
     GetOptions, GetRange, ListResult, ObjectMeta, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
 };
-#[cfg(any(feature = "iceberg", feature = "delta"))]
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
@@ -1067,6 +1066,19 @@ impl Stores {
     }
 }
 
+/// A Parquet reader for the object at `path`, its footer read: [`crate::int96::settled`].
+async fn parquet_stream(
+    store: Arc<dyn ObjectStore>,
+    path: &ObjPath,
+) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>> {
+    let mut reader = object_reader(store, path).await?;
+    let footer = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await;
+    let footer = crate::int96::settled(footer.map_err(EngineError::parquet)?, None)?;
+    Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
+        reader, footer,
+    ))
+}
+
 /// Schema + exact row count of a remote Parquet object (footer read only — a few KiB).
 pub fn parquet_schema(uri: &str) -> Result<(SchemaRef, Option<u64>)> {
     parquet_schema_with(uri, &StoreOptions::from_env())
@@ -1082,10 +1094,7 @@ async fn parquet_schema_async(
     store: Arc<dyn ObjectStore>,
     path: ObjPath,
 ) -> Result<(SchemaRef, Option<u64>)> {
-    let reader = object_reader(store, &path).await?;
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(EngineError::parquet)?;
+    let builder = parquet_stream(store, &path).await?;
     let schema = builder.schema().clone();
     let rows = builder.metadata().file_metadata().num_rows();
     Ok((schema, (rows >= 0).then_some(rows as u64)))
@@ -1121,10 +1130,7 @@ async fn parquet_window_async(
     limit: usize,
     batch_size: usize,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let reader = object_reader(store, &path).await?;
-    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(EngineError::parquet)?;
+    let mut builder = parquet_stream(store, &path).await?;
     let schema = builder.schema().clone();
     builder = builder.with_batch_size(limit.clamp(1, batch_size));
     if offset > 0 {

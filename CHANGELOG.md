@@ -110,6 +110,34 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **A far date in Parquet's old timestamp type is the date that was written.** Spark, Hive and Impala
+  write timestamps in 96 bits (`INT96`). Lakeleto read them as nanoseconds since 1970, which reach from
+  1677 to 2262, and showed any date outside of that as another one, with nothing said: the `9999-12-31`
+  that often stands for "no end" was `1816-03-29`. It was so in the grid, SQL, `profile`, `diff` and
+  `checksum`, for files, folders, stores and Delta tables (Iceberg tables have an entry of their own below).
+  - **They are read as microseconds now,** and shown as `Timestamp(µs)` where they were `Timestamp(ns)`.
+    The digits below a microsecond are left out, as DuckDB leaves them out. Where the writer noted another
+    unit or a time zone for the column, as PyArrow can, it is read as that says.
+  - **The `checksum` of a table with a far date in such a column is another one than before.** So can that
+    of a Delta table be whose files have digits below a microsecond: a time before 1970 was rounded up and
+    is rounded down, as in any other file, and a list of the old type, which is digested as text, has
+    them no more. Any other table's is the same.
+  - **A folder in which older files have the old type, and newer ones all microseconds or all nanoseconds,
+    is one table** in microseconds, where most were refused for a column of two types; `lakeleto drift`
+    finds no conflict in it either. If the newer ones are in UTC, so is the column. Where a writer noted
+    another unit or a time zone for the old ones, the newer ones must have the same, as before.
+  - **`lakeleto check` takes the two types for one** in a baseline of a Parquet file or folder that an
+    earlier version wrote. Such a baseline does not say which of its columns had the old type, so a column
+    of today's nanoseconds that is rewritten in microseconds passes too, until the baseline is written
+    again (`--update`). One that this version takes through a `--remote-url` server of an earlier one says
+    that the column changed, once that server is upgraded. `lakeleto diff` says that the types differ where
+    one file has the old type and the other has nanoseconds.
+  - **What is left:** SQL over files in a store, or over a pattern of local ones (`data/*.parquet`), still
+    reads a far date wrong inside a list whose parts have other names than the Parquet format gives them,
+    such as Hive's (`bag.array_element`). SQL over one local file or a folder reads it right, and so does
+    the grid, until it is told to sort or filter a file in a store, which SQL does. And a timestamp column
+    of any file still cannot be compared with a date outside of 1677 to 2262, in SQL
+    (`WHERE at < TIMESTAMP '9999-01-01'`) or by a filter in the grid; as a date it can (`at::date`).
 - **A CSV file with line breaks inside quotes is no longer refused by a query.** The columns' types are inferred
   from its first 1,000 rows, and these were cut in parts of some KB at any line break, so that a query of all but
   the smallest of such files failed with "unequal lengths between records". Where it did, the types are now those
@@ -182,8 +210,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a file of deleted positions whose paths a writer had as Arrow's large text was refused.
 - **The old 96-bit timestamps in an Iceberg table's files are the dates they are.** Spark and Hive
   write them. One before 1677 or after 2262, such as `9999-12-31` for no end date, read as another
-  date where the file had no Arrow schema beside its own. In a Delta table and in a Parquet file by
-  itself it still does. A `timestamp_ns` column, which has no such dates, keeps all its digits.
+  date where the file had no Arrow schema beside its own. A `timestamp_ns` column, which has no such
+  dates, keeps all its digits.
 - **An Iceberg file's column that is not of the table's type is refused, by its name,** unless
   Iceberg widens the one to the other: an `int` to a `long`, a `float` to a `double`, a decimal to
   one of more digits, or a date to a timestamp. A value that did not convert, such as text in a

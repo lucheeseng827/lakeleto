@@ -51,6 +51,7 @@ use crate::source::{Flatten, Format, Source};
 pub(crate) mod by_file;
 mod deep;
 mod memory;
+mod parquet_files;
 pub(crate) mod planned;
 mod positioned;
 mod streamed;
@@ -611,18 +612,14 @@ impl DataFusionEngine {
         let register = |schema: Option<&Schema>| {
             runtime().block_on(guarded(ctx, async {
                 match table.source.format {
-                    Format::Parquet => session
-                        .register_parquet(
-                            &table.name,
-                            &path,
-                            if one {
-                                ParquetReadOptions::default().file_extension(&ext)
-                            } else {
-                                ParquetReadOptions::default()
-                            },
-                        )
-                        .await
-                        .map_err(|e| EngineError::Query(e.to_string())),
+                    Format::Parquet => {
+                        let options = if one {
+                            ParquetReadOptions::default().file_extension(&ext)
+                        } else {
+                            ParquetReadOptions::default()
+                        };
+                        parquet_files::register(session, &table.name, &path, options).await
+                    }
                     // Never compressed here: a compressed file is read in passes, above.
                     Format::Csv | Format::Tsv => session
                         .register_csv(
@@ -675,6 +672,16 @@ impl DataFusionEngine {
             let found =
                 found.map_err(|e| EngineError::Query(format!("table `{}`: {e}", table.name)))?;
             register(found.as_deref())?;
+        }
+        if one && table.source.format == Format::Parquet {
+            let open = || crate::confine::open(ctx.root(), &table.source.path);
+            if runtime().block_on(parquet_files::misses(session, &table.name, open))? {
+                let query =
+                    |e: datafusion::error::DataFusionError| EngineError::Query(e.to_string());
+                session.deregister_table(&table.name).map_err(query)?;
+                let planned = self.local_reader().plan_file(ctx, &table.source)?;
+                planned::register(session, table, Arc::new(planned), ctx)?;
+            }
         }
         match table.source.flatten {
             Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
