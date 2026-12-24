@@ -563,11 +563,101 @@ impl<R: Read> Read for Tee<'_, R> {
     }
 }
 
+/// Whether a value in quotes has a line break in it, by the rules arrow-csv reads by: a quote opens a value
+/// only as its first character, and two in a row inside it are one.
+#[cfg_attr(not(feature = "sql"), allow(dead_code))]
+pub(crate) fn breaks_in_quotes(mut text: impl BufRead, delimiter: u8) -> std::io::Result<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        /// Where a value begins.
+        Start,
+        /// In one with no quotes, or after its quotes.
+        Plain,
+        Quoted,
+        /// After a quote inside quotes: the last one, or the first of two.
+        Quote,
+    }
+    // The file's first value can have a byte-order mark before it, and no other one can.
+    let mut head = Vec::new();
+    text.by_ref().take(3).read_to_end(&mut head)?;
+    if head == *b"\xef\xbb\xbf" {
+        head.clear();
+    }
+    let mut text = Cursor::new(head).chain(text);
+    let ends = |byte: u8| byte == delimiter || byte == b'\n' || byte == b'\r';
+    let mut at = At::Start;
+    loop {
+        let part = text.fill_buf()?;
+        let Some(last) = part.last() else {
+            return Ok(false);
+        };
+        if at != At::Quoted && !part.contains(&b'"') {
+            // As a rule: a large file is gone through at the speed of a search.
+            at = if ends(*last) { At::Start } else { At::Plain };
+        } else {
+            for &byte in part {
+                at = match (at, byte) {
+                    (At::Quoted, b'\n') => return Ok(true),
+                    (At::Quoted, b'"') => At::Quote,
+                    (At::Quoted, _) | (At::Quote | At::Start, b'"') => At::Quoted,
+                    _ if ends(byte) => At::Start,
+                    _ => At::Plain,
+                };
+            }
+        }
+        let read = part.len();
+        text.consume(read);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::format::testing::MemObject;
     use crate::format::RemoteObject;
+
+    /// Also where the text comes in parts, of which one ends anywhere.
+    #[test]
+    fn a_line_break_inside_quotes_is_found() {
+        let found = |text: &str| {
+            let each = [1, 2, 3, 5, 64].map(|size| {
+                breaks_in_quotes(BufReader::with_capacity(size, text.as_bytes()), b',').unwrap()
+            });
+            assert!(each.iter().all(|one| *one == each[0]), "{text:?} {each:?}");
+            each[0]
+        };
+        for with in [
+            "a,b\n1,\"x\ny\"\n",
+            "\"a\nb\"\n1\n",
+            "\u{feff}\"a\nb\"\n1\n",
+            "a\r\n\"x\r\ny\"\r\n",
+            // One that a quote written twice does not end.
+            "a\n\"x \"\"y\"\" \nz\"\n",
+            "a\n\"\"\"\n\"\n",
+            // Beside quotes that open nothing.
+            "a,b,c\n5\" pipe,\"x\ny\",6\" pipe\n",
+            // One that nothing ends.
+            "a\n\"x\n",
+            // Beside a mark that is not at the beginning, and so is a value's.
+            "a,b\n\u{feff}\"5 ft,\"x\ny\"\n",
+        ] {
+            assert!(found(with), "{with:?}");
+        }
+        for without in [
+            "",
+            "a,b\n1,2\n",
+            "a,b\n\"1\",\"2\"\n\"3\",\"\"\n",
+            "a,b\n5\" pipe,6\"\n7,8\n",
+            "a\n\"x \"\"y\"\"\"\nz\n",
+            "a\n\"x\"y\nz\n",
+            "a,b\n\"x, y\",\"\"\"\"\n",
+            "a\r\n\"x\"\r\ny\r\n",
+        ] {
+            assert!(!found(without), "{without:?}");
+        }
+        let tabs = "a\tb\n1,\"x\ty\n2\tz\n".as_bytes();
+        assert!(!breaks_in_quotes(tabs, b'\t').unwrap() && breaks_in_quotes(tabs, b',').unwrap());
+    }
 
     /// A file, the same bytes fetched from a store, and the object read as it arrives all read
     /// identically — the first two used to be two copies of this code, one in each of the local

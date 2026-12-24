@@ -110,6 +110,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **A CSV file with line breaks inside quotes is no longer refused by a query.** The columns' types are inferred
+  from its first 1,000 rows, and these were cut in parts of some KB at any line break, so that a query of all but
+  the smallest of such files failed with "unequal lengths between records". Where it did, the types are now those
+  that the grid gives such a file, also for one in a store and for a folder. A file that has a row of another
+  length is still refused, by its line in the file.
+- **A large CSV file with line breaks inside quotes has the rows that it has.** Such a file of 10 MB or more,
+  or a folder of files that come to that, was cut in parts to be read by several cores, and a break inside
+  quotes could be taken for the end of a row. `query`, `checksum` and every other read by the SQL engine
+  then had a few rows too many, with parts of a value in the wrong columns, or were refused with
+  "incorrect number of fields". Such a table is now gone through for one first, once by a server and by each
+  command, which takes a second or two a GB where there are many quotes. If it has none it is read by all
+  cores, as before, and else by one, which takes longer. A CSV in a store is always read by one.
 - **The Files panel is no longer empty when a workspace reopens on a file at the top of
   `--root`.** The web app listed the folder of the first open tab, and for a file named
   without a folder (as one at the top of the root is, since protocol `1.13`) asked for a

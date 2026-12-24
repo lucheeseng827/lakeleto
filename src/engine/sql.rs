@@ -16,6 +16,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::file_format::options::ArrowReadOptions;
+use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
 use datafusion::datasource::listing::{ListingTable, ListingTableUrl};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -25,7 +26,7 @@ use datafusion::prelude::{
 };
 // `StreamExt::next` on the DataFusion batch stream — the streaming query path pulls one batch at a
 // time rather than collecting.
-use datafusion::object_store::{GetResultPayload, ObjectStoreExt};
+use datafusion::object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::sql::parser::{DFParser, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
 use futures::{StreamExt, TryStreamExt};
@@ -41,8 +42,8 @@ use super::{
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
 use crate::format::codec::{Decompressed, Stored};
-use crate::format::csv::CSV;
-use crate::format::{until_cancelled, FormatReader, Input, RemoteObject, SqlSupport};
+use crate::format::csv::{breaks_in_quotes, CSV};
+use crate::format::{until_cancelled, Cache, FormatReader, Input, RemoteObject, SqlSupport};
 use crate::row_digest::folded;
 use crate::source::{Flatten, Format, Source};
 
@@ -405,7 +406,7 @@ impl DataFusionEngine {
     }
 
     /// The types of every row of a delimited file, or object, as its reader has them. `None` of
-    /// several files, which are for [`whole_files_schema`].
+    /// several files, which are for [`files_schema`].
     fn whole_schema(
         &self,
         ctx: &RequestContext,
@@ -591,66 +592,90 @@ impl DataFusionEngine {
             Some(ext) if !one => format!(".{}", ext.to_string_lossy()),
             _ => String::new(),
         };
+        let delimited = matches!(table.source.format, Format::Csv | Format::Tsv);
+        let delimiter = table.source.format.delimiter();
         let whole = match reader {
-            Some(reader)
-                if streams.is_whole()
-                    && matches!(table.source.format, Format::Csv | Format::Tsv) =>
-            {
+            Some(reader) if streams.is_whole() && delimited => {
                 match self.whole_schema(ctx, &table.source, reader)? {
-                    None => {
-                        let delimiter = table.source.format.delimiter();
-                        whole_files_schema(ctx, session, &path, &ext, delimiter)?
-                    }
+                    None => files_schema(ctx, session, &path, &ext, delimiter, usize::MAX)?,
                     found => found,
                 }
             }
             _ => None,
         };
+        // What a store has would be read in full twice to know.
+        let uncut = delimited
+            && (table.source.is_remote() || quoted_break(ctx, session, &path, &ext, delimiter)?);
         // Registration lists the table's files, which for a wide prefix is itself real I/O —
         // so it is guarded too, not just the query that follows.
-        runtime().block_on(guarded(ctx, async {
-            match table.source.format {
-                Format::Parquet => session
-                    .register_parquet(
-                        &table.name,
-                        &path,
-                        if one {
-                            ParquetReadOptions::default().file_extension(&ext)
-                        } else {
-                            ParquetReadOptions::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| EngineError::Query(e.to_string())),
-                // Never compressed here: a compressed file is read in passes, above.
-                Format::Csv | Format::Tsv => session
-                    .register_csv(
-                        &table.name,
-                        &path,
-                        CsvReadOptions {
-                            schema: whole.as_deref(),
-                            ..CsvReadOptions::default()
-                        }
-                        .delimiter(table.source.format.delimiter())
-                        .file_extension(&ext),
-                    )
-                    .await
-                    .map_err(|e| EngineError::Query(e.to_string())),
-                // DataFusion's own reader, which reads the file framing and the stream framing.
-                Format::Arrow => session
-                    .register_arrow(
-                        &table.name,
-                        &path,
-                        ArrowReadOptions {
-                            file_extension: &ext,
-                            ..ArrowReadOptions::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| EngineError::Query(e.to_string())),
-                other => Err(EngineError::unsupported_format(other, "sql")),
+        let register = |schema: Option<&Schema>| {
+            runtime().block_on(guarded(ctx, async {
+                match table.source.format {
+                    Format::Parquet => session
+                        .register_parquet(
+                            &table.name,
+                            &path,
+                            if one {
+                                ParquetReadOptions::default().file_extension(&ext)
+                            } else {
+                                ParquetReadOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| EngineError::Query(e.to_string())),
+                    // Never compressed here: a compressed file is read in passes, above.
+                    Format::Csv | Format::Tsv => session
+                        .register_csv(
+                            &table.name,
+                            &path,
+                            CsvReadOptions {
+                                schema,
+                                newlines_in_values: uncut,
+                                ..CsvReadOptions::default()
+                            }
+                            .delimiter(delimiter)
+                            .file_extension(&ext),
+                        )
+                        .await
+                        .map_err(|e| EngineError::Query(e.to_string())),
+                    // DataFusion's own reader, which reads the file framing and the stream framing.
+                    Format::Arrow => session
+                        .register_arrow(
+                            &table.name,
+                            &path,
+                            ArrowReadOptions {
+                                file_extension: &ext,
+                                ..ArrowReadOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| EngineError::Query(e.to_string())),
+                    other => Err(EngineError::unsupported_format(other, "sql")),
+                }
+            }))
+        };
+        if let Err(refused) = register(whole.as_deref()) {
+            // DataFusion infers a delimited file's types in parts, and the store it has them from can cut a
+            // row in two at a line break inside quotes (object_store 0.13). The grid's reader does not, and
+            // says at which line of the file a row is of another length.
+            let cut =
+                matches!(&refused, EngineError::Query(why) if why.contains("unequal lengths"));
+            if !(cut && delimited && whole.is_none()) {
+                return Err(refused);
             }
-        }))?;
+            let rows = DEFAULT_SCHEMA_INFER_MAX_RECORD;
+            let found = if table.source.is_remote() {
+                let object = self.remote_object(ctx, &table.source)?;
+                let text = until_cancelled(ctx, object.open(None)?);
+                CSV.infer_from(text, rows, delimiter).map(Some)
+            } else {
+                files_schema(ctx, session, &path, &ext, delimiter, rows)
+            };
+            ctx.check()?;
+            let found =
+                found.map_err(|e| EngineError::Query(format!("table `{}`: {e}", table.name)))?;
+            register(found.as_deref())?;
+        }
         match table.source.flatten {
             Some(flatten) => self.flatten_view(ctx, session, &table.name, flatten),
             None => Ok(()),
@@ -1715,41 +1740,104 @@ fn unused_name(taken: &[String], what: &str) -> String {
     name
 }
 
-/// The types of every row of the delimited files that DataFusion lists at `path`: `None` of no file.
-///
-/// The files must have the same columns in the same order. DataFusion takes the names of all of them
-/// together and then a value by its place, so of `a,b` and `b,a` it gives one file's values the
-/// other's names.
-fn whole_files_schema(
+/// The files that DataFusion lists at `path`, and where they are.
+fn listed(
+    ctx: &RequestContext,
+    session: &SessionContext,
+    path: &str,
+    ext: &str,
+) -> Result<(Arc<dyn ObjectStore>, Vec<ObjectMeta>)> {
+    let query = |e: datafusion::error::DataFusionError| EngineError::Query(e.to_string());
+    let state = session.state();
+    let url = ListingTableUrl::parse(path).map_err(query)?;
+    let store = state.runtime_env().object_store(&url).map_err(query)?;
+    let files = runtime().block_on(guarded(ctx, async {
+        let files = url.list_all_files(&state, store.as_ref(), ext).await;
+        files.map_err(query)?.try_collect().await.map_err(query)
+    }))?;
+    Ok((store, files))
+}
+
+/// One of them, to be read through.
+fn opened(
+    ctx: &RequestContext,
+    store: &dyn ObjectStore,
+    file: &ObjectMeta,
+) -> Result<std::fs::File> {
+    let query = |e: datafusion::error::DataFusionError| EngineError::Query(e.to_string());
+    let got = async { store.get(&file.location).await.map_err(|e| query(e.into())) };
+    match runtime().block_on(guarded(ctx, got))?.payload {
+        GetResultPayload::File(text, _) => Ok(text),
+        // A prefix in a store is not read as one table of CSV files.
+        _ => Err(EngineError::Query(format!(
+            "{} is no file of this machine",
+            file.location
+        ))),
+    }
+}
+
+/// Whether a value in the delimited files that DataFusion lists at `path` has a line break in its quotes, or
+/// they are too small for it to matter. DataFusion shares files of 10 MB and more among the cores by
+/// cutting them at line breaks, and would take that one for the end of a row.
+fn quoted_break(
     ctx: &RequestContext,
     session: &SessionContext,
     path: &str,
     ext: &str,
     delimiter: u8,
-) -> Result<Option<SchemaRef>> {
-    let query = |e: datafusion::error::DataFusionError| EngineError::Query(e.to_string());
+) -> Result<bool> {
+    /// A file as it was when it was looked through, which takes as long as reading it.
+    type Seen = (String, u64, Option<i64>);
+    static FOUND: Cache<(Vec<Seen>, u8), bool> = Cache::new();
+    let (store, files) = listed(ctx, session, path, ext)?;
     let state = session.state();
-    let url = ListingTableUrl::parse(path).map_err(query)?;
-    let store = state.runtime_env().object_store(&url).map_err(query)?;
-    let files: Vec<_> = runtime().block_on(guarded(ctx, async {
-        let files = url.list_all_files(&state, store.as_ref(), ext).await;
-        files.map_err(query)?.try_collect().await.map_err(query)
-    }))?;
+    let cut_from = state.config_options().optimizer.repartition_file_min_size;
+    if files.iter().map(|file| file.size).sum::<u64>() < cut_from as u64 {
+        return Ok(true);
+    }
+    let version = |file: &ObjectMeta| {
+        let modified = file.last_modified.timestamp_nanos_opt();
+        (file.location.to_string(), file.size, modified)
+    };
+    let key = (files.iter().map(version).collect(), delimiter);
+    if let Some(known) = FOUND.get(&key) {
+        return Ok(known);
+    }
+    let mut found = false;
+    for file in &files {
+        let text = until_cancelled(ctx, opened(ctx, store.as_ref(), file)?);
+        let one = breaks_in_quotes(text, delimiter);
+        found = one.map_err(|e| ctx.check().err().unwrap_or(e.into()))?;
+        if found {
+            break;
+        }
+    }
+    FOUND.put(key, found);
+    Ok(found)
+}
+
+/// The types of the first `rows` rows of each of the delimited files that DataFusion lists at `path`: `None`
+/// of no file.
+///
+/// The files must have the same columns in the same order. DataFusion takes the names of all of them
+/// together and then a value by its place, so of `a,b` and `b,a` it gives one file's values the
+/// other's names.
+fn files_schema(
+    ctx: &RequestContext,
+    session: &SessionContext,
+    path: &str,
+    ext: &str,
+    delimiter: u8,
+    rows: usize,
+) -> Result<Option<SchemaRef>> {
+    let (store, files) = listed(ctx, session, path, ext)?;
     let mut whole: Option<(String, Vec<Field>)> = None;
     for file in files.into_iter().filter(|file| file.size > 0) {
         let name = file.location.filename().unwrap_or_default().to_string();
-        let got = async { store.get(&file.location).await.map_err(|e| query(e.into())) };
-        let got = runtime().block_on(guarded(ctx, got))?;
         // As a file by itself is read. DataFusion's own way takes a file in parts, and one whose parts have
         // times of other precisions for text.
-        let GetResultPayload::File(text, _) = got.payload else {
-            // A prefix in a store is not read as one table of CSV files.
-            return Err(EngineError::Query(format!(
-                "{name} is no file of this machine"
-            )));
-        };
-        let text = until_cancelled(ctx, text);
-        let schema = CSV.infer_from(text, usize::MAX, delimiter);
+        let text = until_cancelled(ctx, opened(ctx, store.as_ref(), &file)?);
+        let schema = CSV.infer_from(text, rows, delimiter);
         let schema = schema.map_err(|e| ctx.check().err().unwrap_or(e))?;
         let Some((first, columns)) = &mut whole else {
             let columns = schema.fields().iter().map(|f| f.as_ref().clone());
@@ -2508,6 +2596,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rb.num_rows(), 1);
+    }
+
+    /// Of any size: for its types a file is cut in parts of a few KB, and for the cores in larger ones from
+    /// 10 MB on. One that has no such break still is.
+    #[test]
+    fn a_line_break_inside_quotes_ends_no_row() {
+        use crate::engine::NamedSource;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.csv");
+        let table = [NamedSource {
+            name: "t".into(),
+            source: Source::with_format(&path, Format::Csv),
+        }];
+        let eng = DataFusionEngine::new();
+        let ask = |sql: &str| {
+            let rows = eng.query(&RequestContext::detached(), sql, &table).unwrap();
+            arrow_cast::pretty::pretty_format_batches(&rows.batches)
+                .unwrap()
+                .to_string()
+        };
+        for (rows, value) in [
+            (3_000u64, "\"12 Long Street\nBerlin\""),
+            (600_000, "\"5\"\" x\ny\""),
+            (600_000, "\"5\"\" x y\""),
+        ] {
+            let mut text = String::from("id,of,at\n");
+            for row in 0..rows {
+                text += &format!("{row},some,{value}\n");
+            }
+            std::fs::write(&path, &text).unwrap();
+            let told = ask("SELECT count(*) || ' ' || sum(id) || ' ' || count(DISTINCT at) FROM t");
+            let sum = rows * (rows - 1) / 2;
+            assert!(told.contains(&format!(" {rows} {sum} 1 ")), "{told}");
+            let shared = !ask("EXPLAIN SELECT * FROM t").contains("file_groups={1 group");
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let apart = text.len() > 10 << 20 && !value.contains('\n');
+            assert_eq!(shared, apart && cores > 1, "{rows} of {value:?}");
+        }
+    }
+
+    /// What is refused for another reason still is, and by a message that says where.
+    #[test]
+    fn a_csv_of_rows_of_other_lengths_is_refused_by_the_line() {
+        use crate::engine::NamedSource;
+        let dir = tempfile::tempdir().unwrap();
+        let eng = DataFusionEngine::new();
+        let ask = |files: &[(&str, &str)]| {
+            let folder = tempfile::tempdir_in(dir.path()).unwrap();
+            for (name, text) in files {
+                std::fs::write(folder.path().join(name), text).unwrap();
+            }
+            let table = [NamedSource {
+                name: "t".into(),
+                source: Source::with_format(folder.path(), Format::Csv),
+            }];
+            let sql = "SELECT count(DISTINCT id) || ' of ' || count(*) AS c FROM t";
+            match eng.query(&RequestContext::detached(), sql, &table) {
+                Ok(rows) => arrow_cast::pretty::pretty_format_batches(&rows.batches)
+                    .unwrap()
+                    .to_string(),
+                Err(e) => e.to_string(),
+            }
+        };
+        let row = |i: usize| format!("{i},\"12 Long Street\nBerlin\"\n");
+        let good =
+            |of: std::ops::Range<usize>| "id,at\n".to_string() + &of.map(row).collect::<String>();
+        let (one, two) = (good(0..900), good(900..1_800));
+        let told = ask(&[("a.csv", &one), ("b.csv", &two)]);
+        assert!(told.contains(" 1800 of 1800 "), "{told}");
+        let told = ask(&[("a.csv", &format!("{one}900,x,y\n"))]);
+        assert!(
+            told.contains("table `t`: ") && told.contains("line 1802"),
+            "{told}"
+        );
+        let told = ask(&[("a.csv", &one), ("b.csv", &two.replace("id,at", "at,id"))]);
+        assert!(told.contains("the files are not of one table"), "{told}");
+        // A file that ends within a value, and one column of two types.
+        let told = ask(&[("a.csv", "id,at\n1,x\n2,\"some te")]);
+        assert!(told.contains("unterminated string"), "{told}");
+        let told = ask(&[("a.csv", "id\n2024-01-02\n"), ("b.csv", "id\n7\n")]);
+        assert!(told.contains("merge schema"), "{told}");
     }
 
     /// A capped query of an EXPLAIN describes its plan, as an uncapped one does: the cap goes on

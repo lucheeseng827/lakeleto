@@ -112,6 +112,53 @@ fn a_file_gives_the_numbers_a_database_does() {
     assert!(twice.0 == 4 && twice.1 != want.1, "{twice:?}");
 }
 
+/// A file that is large enough to be shared among cores, where a line break inside quotes could be
+/// taken for the end of a row, as an address has one. A folder is by what its files come to.
+#[test]
+fn a_line_break_inside_quotes_ends_no_row_of_a_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = 200_000;
+    let address = |row: usize| format!("{row} Long Street, second floor\n{row} Berlin, Germany");
+    parquet(
+        &dir.path().join("t.parquet"),
+        vec![
+            (
+                "name",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("P{row}")),
+                )) as ArrayRef,
+            ),
+            (
+                "address",
+                Arc::new(StringArray::from_iter_values((0..rows).map(address))) as ArrayRef,
+            ),
+        ],
+    );
+    let told = checksum(&dir.path().join("t.parquet"), &[]);
+    assert_eq!(told.0, rows as u64);
+    let write = |path: &Path, of: std::ops::Range<usize>| {
+        let mut text = String::from("name,address\n");
+        for row in of {
+            text += &format!("P{row},\"{}\"\n", address(row));
+        }
+        std::fs::write(path, &text).unwrap();
+        text.len()
+    };
+    let one = dir.path().join("one.csv");
+    assert!(write(&one, 0..rows) > 11_000_000);
+    assert_eq!(checksum(&one, &[]), told);
+    let many = dir.path().join("many");
+    std::fs::create_dir(&many).unwrap();
+    for part in 0..5 {
+        let each = rows / 5;
+        write(
+            &many.join(format!("{part}.csv")),
+            part * each..(part + 1) * each,
+        );
+    }
+    assert_eq!(checksum(&many, &["--format", "csv"]), told);
+}
+
 /// The flags that say how a source is read say it here too: which of a document's lists holds
 /// the rows, and a struct's fields as columns.
 #[test]
