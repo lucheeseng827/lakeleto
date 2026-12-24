@@ -26,7 +26,8 @@ use serde::de::DeserializeOwned;
 use crate::engine::RowBatch;
 use crate::error::{EngineError, Result};
 use crate::workspace::{
-    parquet_window_from_bytes, RunRecord, Workspace, WorkspaceBundle, WorkspaceMeta, WorkspaceStore,
+    parquet_window_from_bytes, RunRecord, Tab, TabSet, Workspace, WorkspaceBundle, WorkspaceMeta,
+    WorkspaceStore,
 };
 
 /// A client for a remote `/v1/workspaces/*` endpoint (another `lakeleto serve` or Lakeleto Cloud).
@@ -34,6 +35,8 @@ pub struct RemoteStore {
     endpoint: String,
     token: Option<String>,
     client: reqwest::blocking::Client,
+    /// Whether the far server has said it keeps notes (protocol `1.17`).
+    notes_kept: std::sync::atomic::AtomicBool,
 }
 
 impl RemoteStore {
@@ -42,6 +45,7 @@ impl RemoteStore {
             endpoint: endpoint.into(),
             token,
             client: reqwest::blocking::Client::new(),
+            notes_kept: false.into(),
         }
     }
 
@@ -71,6 +75,16 @@ impl RemoteStore {
         Err(match status.as_u16() {
             404 => EngineError::Io(io::Error::new(io::ErrorKind::NotFound, msg)),
             401..=403 => EngineError::Forbidden(format!("workspace sync: {msg}")),
+            // The far server's own words: this server's client is told the same thing a
+            // client of that one would be.
+            409 => EngineError::Conflict(msg),
+            // "Not kept here", from a far server whose store has none of what was asked for: a
+            // `501` to this server's client too, not a gateway failure.
+            501 => EngineError::UnsupportedOperation {
+                engine: "the far workspace server".into(),
+                op: "do this".into(),
+                hint: msg,
+            },
             _ => EngineError::Remote(format!("workspace sync: {msg}")),
         })
     }
@@ -130,8 +144,39 @@ impl WorkspaceStore for RemoteStore {
         self.get_json(&format!("/v1/workspaces/{id}"))
     }
 
-    fn save(&self, id: &str, ws: &Workspace) -> Result<Workspace> {
-        self.send_json(reqwest::Method::PUT, &format!("/v1/workspaces/{id}"), ws)
+    /// The precondition goes to the far server as `If-Match`, and its refusal comes back as
+    /// the same conflict a local store gives. A far server before protocol `1.15` does not
+    /// read the header and takes the save, and nothing here can tell: the guard is as good as
+    /// the far server.
+    fn save_if(&self, id: &str, ws: &Workspace, expected: Option<u64>) -> Result<Workspace> {
+        let sent = ws.notes.as_ref().is_some_and(|n| !n.is_empty());
+        if sent {
+            self.far_keeps_notes()?;
+        }
+        let mut req = self
+            .client
+            .put(self.url(&format!("/v1/workspaces/{id}")))
+            .json(ws);
+        if let Some(version) = expected {
+            req = req.header(reqwest::header::IF_MATCH, format!("\"{version}\""));
+        }
+        let saved: Workspace = self
+            .send(req)?
+            .json()
+            .map_err(|e| EngineError::Remote(format!("workspace sync: bad response: {e}")))?;
+        // A far server that did not say which protocol it speaks can still be from before notes:
+        // it drops the field and answers 200 with the rest. That is not a save of what was
+        // sent: say so, where the next reload would have said it by showing no notes.
+        if sent && saved.notes.is_none() {
+            return Err(EngineError::UnsupportedOperation {
+                engine: "the far workspace server".into(),
+                op: "keep notes".into(),
+                hint: "it is from before protocol 1.17 and dropped them; the rest of the \
+                       workspace was saved, the notes were not"
+                    .into(),
+            });
+        }
+        Ok(saved)
     }
 
     fn delete(&self, id: &str) -> Result<()> {
@@ -198,5 +243,88 @@ impl WorkspaceStore for RemoteStore {
 
     fn import(&self, bundle: &WorkspaceBundle) -> Result<Workspace> {
         self.send_json(reqwest::Method::POST, "/v1/workspaces/import", bundle)
+    }
+
+    /// The far server's tabs for whoever this store's token is there: `who` is not sent, as
+    /// that server knows its own callers.
+    fn tabs(&self, id: &str, _who: &str) -> Result<TabSet> {
+        let got = self.get_json(&format!("/v1/workspaces/{id}/tabs"));
+        self.or_no_tabs_route(id, got)
+    }
+
+    fn save_tabs(
+        &self,
+        id: &str,
+        _who: &str,
+        tabs: &[Tab],
+        expected: Option<u64>,
+    ) -> Result<TabSet> {
+        let mut req = self
+            .client
+            .put(self.url(&format!("/v1/workspaces/{id}/tabs")))
+            .json(&serde_json::json!({ "tabs": tabs }));
+        if let Some(version) = expected {
+            req = req.header(reqwest::header::IF_MATCH, format!("\"{version}\""));
+        }
+        let saved = self.send(req).and_then(|resp| {
+            resp.json()
+                .map_err(|e| EngineError::Remote(format!("workspace sync: bad response: {e}")))
+        });
+        self.or_no_tabs_route(id, saved)
+    }
+}
+
+impl RemoteStore {
+    /// Refuse a save with notes before it is sent, when the far server says it is from before
+    /// them: sent, the rest of the document would be saved and seen by everyone while the notes
+    /// were dropped. One request, until the far server has once said it keeps them. A far
+    /// server that states no protocol, or cannot be asked, is left to the check after the save.
+    fn far_keeps_notes(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.notes_kept.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let said = self
+            .get_json::<serde_json::Value>("/v1/engines")
+            .ok()
+            .and_then(|v| crate::protocol::parse(v.get("protocol")?.as_str()?));
+        match said {
+            Some(p) if p < (1, 17) => Err(EngineError::UnsupportedOperation {
+                engine: "the far workspace server".into(),
+                op: "keep notes".into(),
+                hint: format!(
+                    "it speaks protocol {}.{} and notes need 1.17, so nothing was saved: upgrade \
+                     it, or remove the notes",
+                    p.0, p.1
+                ),
+            }),
+            Some(_) => {
+                self.notes_kept.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// A `404` for a workspace's tabs is one of two things: no such workspace, or a far server
+    /// from before protocol `1.16`, which has no such route. The second is "not kept here"
+    /// (a `501` to this server's client, which then keeps its tabs in the document), and one
+    /// more request, for the workspace itself, tells them apart. So does a `405`, which is
+    /// what a server answers that routes the path for another method.
+    fn or_no_tabs_route<T>(&self, id: &str, got: Result<T>) -> Result<T> {
+        let unsupported = || EngineError::UnsupportedOperation {
+            engine: "the far workspace server".into(),
+            op: "keep open tabs for each caller".into(),
+            hint: "it is from before protocol 1.16; keep them in the workspace document's `tabs`"
+                .into(),
+        };
+        match got {
+            Err(EngineError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                self.get_json::<Workspace>(&format!("/v1/workspaces/{id}"))?;
+                Err(unsupported())
+            }
+            Err(EngineError::Remote(msg)) if msg.contains("HTTP 405") => Err(unsupported()),
+            other => other,
+        }
     }
 }

@@ -43,6 +43,8 @@ use crate::format::codec::{Decompressed, Stored};
 use crate::format::{FormatReader, Input, RemoteObject, SqlSupport};
 use crate::source::{Flatten, Format, Source};
 
+#[cfg(any(feature = "iceberg", feature = "delta"))]
+pub(crate) mod by_file;
 mod deep;
 mod memory;
 pub(crate) mod planned;
@@ -80,11 +82,43 @@ fn datafusion_path(path: &str) -> String {
 /// Under a root that is the path the check resolved, and not the one asked for: DataFusion takes `..`
 /// out of a path as text, where the system follows links first. A name with `*`, `?` or `[` in it is
 /// told as a URL where a file has it, or DataFusion would read whatever that matches as a pattern.
+///
+/// What DataFusion makes of that text can be another path, which nothing has checked: a name that is not
+/// UTF-8 is told with U+FFFD in it, Windows takes a dot off the end of one, `/c|/` is read as a drive. So
+/// under a root it is refused unless what DataFusion opens is what was checked.
 fn datafusion_local(ctx: &RequestContext, path: &std::path::Path) -> Result<String> {
-    let real = match ctx.root() {
-        Some(root) => crate::confine::resolved(root, path)?,
-        None => path.to_path_buf(),
+    let Some(root) = ctx.root() else {
+        return datafusion_text(path);
     };
+    let real = crate::confine::resolved(root, path)?;
+    let told = datafusion_text(&real)?;
+    let opened = datafusion_opens(&told).and_then(|path| std::fs::canonicalize(path).ok());
+    if opened.as_ref() != Some(&real) {
+        // Without the path: who asked for a link was not told where it leads.
+        return Err(EngineError::Query(
+            "the SQL engine can't read this: it can't be told this path exactly, as where a name in it is \
+             not UTF-8 or has a control character"
+                .to_string(),
+        ));
+    }
+    Ok(told)
+}
+
+/// The path on this machine that DataFusion opens where it is told `told`, by its own steps: the URL it
+/// makes of the text, and the path its store of local files makes of that.
+fn datafusion_opens(told: &str) -> Option<std::path::PathBuf> {
+    let url = datafusion::datasource::listing::ListingTableUrl::parse(told).ok()?;
+    // Asked for something in it, since for a file whose name ends as `#1` the store gives no path, and a
+    // folder of that name is read.
+    let inside = url.prefix().clone().join("-");
+    let mut path = datafusion::object_store::local::LocalFileSystem::new()
+        .path_to_filesystem(&inside)
+        .ok()?;
+    (url.scheme() == "file" && path.pop()).then_some(path)
+}
+
+/// `real` as text for DataFusion: itself, or a URL where it would be taken for a pattern.
+fn datafusion_text(real: &std::path::Path) -> Result<String> {
     let told = datafusion_path(&real.to_string_lossy());
     if !told.contains(['*', '?', '[']) || !real.exists() {
         return Ok(told);
@@ -522,14 +556,16 @@ impl DataFusionEngine {
         // Must precede the register_* call below: DataFusion resolves the store while *listing*
         // the URL, so a registry that does not yet know the bucket fails the registration itself.
         self.register_remote_store(ctx, session, &path)?;
-        // A Parquet file under a root is named by what a link to it resolved to, which can have any
-        // name. A pattern, or a prefix in a store, is of files of which only `.parquet` is read.
+        // One file is read whatever it is called: under a root it has the name that a link to it
+        // resolved to, and DataFusion looks for its extension in that name and in the URL of it,
+        // which write a space each in its own way. A folder, a pattern or a prefix in a store is of
+        // files of which those with the extension it is asked for by are read, and of Parquet only
+        // `.parquet`.
         let one = !table.source.is_remote() && table.source.path.is_file();
-        let ext = std::path::Path::new(&path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
+        let ext = match table.source.path.extension() {
+            Some(ext) if !one => format!(".{}", ext.to_string_lossy()),
+            _ => String::new(),
+        };
         // Registration lists the table's files, which for a wide prefix is itself real I/O —
         // so it is guarded too, not just the query that follows.
         runtime().block_on(guarded(ctx, async {
@@ -909,6 +945,42 @@ impl Default for DataFusionEngine {
 impl Engine for DataFusionEngine {
     fn name(&self) -> &str {
         "sql"
+    }
+
+    /// An Iceberg, a DuckLake or a Delta table's, planned and read as [`Self::register`] has it
+    /// planned and read. A flattened one is a view, which has no files.
+    #[cfg(any(feature = "iceberg", feature = "delta"))]
+    fn file_sums(
+        &self,
+        ctx: &RequestContext,
+        source: &Source,
+        only: &[String],
+        known: &super::KnownSums,
+    ) -> Result<super::FileSums> {
+        match source.format {
+            #[cfg(feature = "iceberg")]
+            Format::Iceberg if source.flatten.is_none() => by_file::sums(
+                ctx,
+                &self.local_reader().plan_iceberg(ctx, source)?,
+                only,
+                known,
+            ),
+            #[cfg(feature = "delta")]
+            Format::Delta if source.flatten.is_none() => by_file::sums(
+                ctx,
+                &self.local_reader().plan_delta(ctx, source)?,
+                only,
+                known,
+            ),
+            _ => Err(EngineError::UnsupportedOperation {
+                engine: self.name().to_string(),
+                op: format!("take the checksum of {} by its files", source.display()),
+                hint: "an Iceberg, Delta or DuckLake table, not flattened, has metadata that says \
+                       what each of its files adds; of anything else every row is read, without \
+                       `--state`"
+                    .to_string(),
+            }),
+        }
     }
 
     /// A table format's metadata is the local reader's to describe: the same one this engine
@@ -1724,6 +1796,8 @@ fn statement_is_read_only(stmt: &DfStatement) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::{datafusion_local, datafusion_opens};
     use super::{datafusion_path, ensure_read_only, DataFusionEngine};
     use crate::context::RequestContext;
     use crate::engine::Engine;
@@ -2064,6 +2138,55 @@ mod tests {
         // Plain paths (the non-Windows case, and already-clean Windows paths) pass through.
         assert_eq!(datafusion_path("/home/u/t.parquet"), "/home/u/t.parquet");
         assert_eq!(datafusion_path(r"C:\data\t.csv"), r"C:\data\t.csv");
+    }
+
+    /// Under a root a file and a folder of any name that the engine can be told are read as themselves,
+    /// and `datafusion_opens` says which path it would open instead where it can't be.
+    #[cfg(unix)]
+    #[test]
+    fn under_a_root_the_engine_is_told_only_what_it_opens() {
+        let base = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(base.path()).unwrap();
+        let ctx = RequestContext::detached().with_root(Some(&root));
+        for name in [
+            "a.csv",
+            "a b",
+            "a%20b",
+            "%2e%2e",
+            "a#b",
+            "a?b",
+            "a[1]",
+            "*",
+            "a:b",
+            "c|",
+            "c:",
+            "a\\b",
+            "a.",
+            "a ",
+            "caf\u{e9}",
+            "caf\u{fffd}",
+            "{a,b}",
+            "a=1",
+            "~",
+            "file:",
+            "x#1",
+        ] {
+            for path in [root.join("dir").join(name), root.join(name)] {
+                std::fs::create_dir_all(&path).unwrap();
+                let told =
+                    datafusion_local(&ctx, &path).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+                assert_eq!(datafusion_opens(&told).as_ref(), Some(&path), "{told}");
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, "v\n1\n").unwrap();
+                let told =
+                    datafusion_local(&ctx, &path).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+                assert_eq!(datafusion_opens(&told).as_ref(), Some(&path), "{told}");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        // A letter and `|` first in a path is a drive to the URL it is made: no path under the root.
+        let drive = datafusion_opens("/c|/data/t.csv").unwrap();
+        assert_ne!(drive, std::path::Path::new("/c|/data/t.csv"));
     }
 
     #[test]

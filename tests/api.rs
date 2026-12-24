@@ -1071,7 +1071,17 @@ async fn under_root_sql_reads_a_parquet_file_through_a_link_to_any_name() {
     write_tiny_parquet(&root.join("blobs/3f1c9ab2"));
     std::os::unix::fs::symlink("blobs/3f1c9ab2", root.join("train.parquet")).unwrap();
     std::fs::copy(root.join("blobs/3f1c9ab2"), root.join("p[1].PARQUET")).unwrap();
+    // Told as a URL for its `[`, in which the space of its extension is written another way.
+    std::fs::create_dir(root.join("blobs[1]")).unwrap();
+    std::fs::copy(
+        root.join("blobs/3f1c9ab2"),
+        root.join("blobs[1]/data.part 1"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("blobs[1]/data.part 1", root.join("part.parquet")).unwrap();
     for (path, confined) in [
+        ("part.parquet", true),
+        ("part.parquet", false),
         ("train.parquet", true),
         ("p%5B1%5D.PARQUET", true),
         ("train.parquet", false),
@@ -1229,6 +1239,106 @@ async fn under_root_the_sql_engine_reads_only_what_was_checked() {
                 // Nor does the refusal say where the root is.
                 assert!(!body.contains("/root"), "{what}: {body}");
             }
+        }
+    }
+}
+
+/// A link to a folder of CSVs reads the files that its own name says, as with no root, and not those that
+/// the name of the folder it leads to does.
+#[cfg(all(feature = "sql", unix))]
+#[tokio::test]
+async fn under_root_a_link_to_a_folder_reads_the_files_of_its_own_extension() {
+    let base = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(base.path()).unwrap();
+    for folder in ["v1.2", "blobs"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("a.csv"), "id\n2\n").unwrap();
+    }
+    std::fs::write(root.join("blobs/README.txt"), "one, two\nthree\n").unwrap();
+    std::os::unix::fs::symlink("v1.2", root.join("current")).unwrap();
+    std::os::unix::fs::symlink("blobs", root.join("set.csv")).unwrap();
+    for path in ["current", "set.csv"] {
+        for confined in [true, false] {
+            let app = router(
+                EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+                    .with_sql(Arc::new(lakeleto::engine::sql::DataFusionEngine::new())),
+                10_000,
+                None,
+                confined.then(|| root.clone()),
+                true,
+                generic_store(),
+            );
+            let uri = format!("/v1/rows?path={}/{path}&format=csv&sort=id", root.display());
+            let r = app
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                status.is_success() && body.contains(r#""rows":[{"id":2}]"#),
+                "{uri} {confined}: {status} {body}"
+            );
+        }
+    }
+}
+
+/// A path that is not UTF-8 is another path as text, which nothing has checked: a link can have that
+/// name, and lead out. Such a file is not read by SQL, and is refused without its path.
+#[cfg(all(feature = "sql", target_os = "linux"))]
+#[tokio::test]
+async fn under_root_the_sql_engine_reads_no_other_file_for_a_name_that_is_not_utf8() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let base = tempfile::tempdir().unwrap();
+    let (root, outside) = (base.path().join("root"), base.path().join("out"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("t.csv"), "id,v\n1,outside\n").unwrap();
+    let latin1 = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    std::fs::create_dir_all(root.join(latin1)).unwrap();
+    std::fs::write(root.join(latin1).join("t.csv"), "id,v\n1,inside\n").unwrap();
+    symlink(&outside, root.join("caf\u{fffd}")).unwrap();
+    symlink(root.join(latin1).join("t.csv"), root.join("file.csv")).unwrap();
+    symlink(root.join(latin1), root.join("folder")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    for (path, format) in [
+        ("file.csv", "csv"),
+        ("folder/t.csv", "csv"),
+        ("folder", "csv"),
+    ] {
+        let table = serde_json::json!({ "name": "t", "path": path, "format": format });
+        let query = serde_json::json!({ "sql": "SELECT * FROM t", "tables": [table] });
+        let get = |uri: String| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        for request in [
+            get(format!("/v1/rows?path={path}&format={format}&sort=id")),
+            get(format!(
+                "/v1/export?path={path}&format={format}&fmt=csv&sort=id"
+            )),
+            Request::builder()
+                .method("POST")
+                .uri("/v1/query")
+                .header("content-type", "application/json")
+                .body(Body::from(query.to_string()))
+                .unwrap(),
+        ] {
+            let what = format!("{} {path}", request.uri().path());
+            let app = router(
+                EngineRegistry::new(Arc::new(LocalReaderEngine::default()))
+                    .with_sql(Arc::new(lakeleto::engine::sql::DataFusionEngine::new())),
+                10_000,
+                None,
+                Some(root.clone()),
+                true,
+                generic_store(),
+            );
+            let r = app.oneshot(request).await.unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+            assert!(body.contains("not UTF-8"), "{what}: {body}");
+            assert!(!body.contains("/root"), "{what}: {body}");
         }
     }
 }
@@ -2907,7 +3017,7 @@ fn advertised(engines: &serde_json::Value) -> Vec<String> {
 async fn engines_names_the_protocol_and_every_engine() {
     let engines = engines_of(app()).await;
     assert_eq!(engines["protocol"], lakeleto::protocol::PROTOCOL_VERSION);
-    assert_eq!(engines["protocol"], "1.14");
+    assert_eq!(engines["protocol"], "1.17");
     // A server that only reads has one engine, and it is the one `engine` names.
     assert_eq!(engines["engines"].as_array().unwrap().len(), 1);
     assert_eq!(engines["engines"][0], engines["engine"]);
@@ -3267,12 +3377,13 @@ impl WorkspaceStore for RecordingStore {
     fn get(&self, id: &str) -> lakeleto::error::Result<lakeleto::workspace::Workspace> {
         self.inner.get(id)
     }
-    fn save(
+    fn save_if(
         &self,
         id: &str,
         ws: &lakeleto::workspace::Workspace,
+        expected: Option<u64>,
     ) -> lakeleto::error::Result<lakeleto::workspace::Workspace> {
-        self.inner.save(id, ws)
+        self.inner.save_if(id, ws, expected)
     }
     fn delete(&self, id: &str) -> lakeleto::error::Result<()> {
         self.inner.delete(id)
@@ -5639,4 +5750,368 @@ async fn a_server_with_a_token_answers_any_name() {
     assert_eq!(r.status(), StatusCode::OK);
     let (status, _) = addressed(app_auth("s3cret"), "/", Some("lakeleto.internal")).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ---- a workspace save that cannot silently lose work (N0, protocol 1.15) ----
+
+/// One request to a workspace route, with headers: the status, the `ETag` and the body.
+async fn ws_call(
+    store: &Arc<dyn WorkspaceStore>,
+    method: &str,
+    id: &str,
+    if_match: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(format!("/v1/workspaces/{id}"));
+    if let Some(v) = if_match {
+        builder = builder.header("if-match", v);
+    }
+    let req = match body {
+        Some(v) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app_store(store.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, etag, json)
+}
+
+#[tokio::test]
+async fn two_clients_on_one_version_the_second_save_is_a_409_with_the_document_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let id = store.create("shared").unwrap().id;
+
+    // Both load it. The ETag is the document's version, quoted.
+    let (st, etag, doc) = ws_call(&store, "GET", &id, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = etag.expect("GET names the version");
+    assert_eq!(etag, format!("\"{}\"", doc["updated_at_ms"]));
+
+    // The first saves two tabs, holding that version.
+    let mut first = doc.clone();
+    first["tabs"] = serde_json::json!([
+        { "id": "a1", "kind": "data", "ref_id": "c1" },
+        { "id": "a2", "kind": "data", "ref_id": "c2" },
+    ]);
+    let (st, etag1, saved) = ws_call(&store, "PUT", &id, Some(&etag), Some(&first)).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let etag1 = etag1.expect("a save names the new version");
+    assert_ne!(etag1, etag);
+
+    // The second, still holding the old one, is refused and handed the document as it is now.
+    let mut second = doc.clone();
+    second["tabs"] = serde_json::json!([{ "id": "b1", "kind": "data", "ref_id": "c3" }]);
+    let (st, etag_now, body) = ws_call(&store, "PUT", &id, Some(&etag), Some(&second)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(etag_now.as_deref(), Some(etag1.as_str()));
+    assert!(
+        body["error"].as_str().unwrap().contains("changed since"),
+        "{body}"
+    );
+    let tabs: Vec<&str> = body["current"]["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tabs,
+        ["a1", "a2"],
+        "the first writer's tabs are still there"
+    );
+    assert_eq!(store.get(&id).unwrap().tabs.len(), 2, "nothing was written");
+
+    // With the version it was handed, the second saves.
+    let (st, _, saved) = ws_call(&store, "PUT", &id, Some(&etag1), Some(&second)).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["tabs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_save_with_no_if_match_is_taken_as_before_and_one_that_cannot_be_read_is_a_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let id = store.create("solo").unwrap().id;
+    let (_, etag, mut doc) = ws_call(&store, "GET", &id, None, None).await;
+    let etag = etag.unwrap();
+
+    // An older client sends no precondition, and its body still says the version it loaded: the
+    // save is taken, twice over.
+    doc["name"] = "first".into();
+    let (st, ..) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
+    assert_eq!(st, StatusCode::OK);
+    doc["name"] = "second".into();
+    let (st, _, saved) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["name"], "second");
+
+    // `*` asks only that the workspace exists.
+    let (st, ..) = ws_call(&store, "PUT", &id, Some("*"), Some(&doc)).await;
+    assert_eq!(st, StatusCode::OK);
+    // A weak tag, and a list of tags, are read for their versions.
+    let now = format!("\"{}\"", store.get(&id).unwrap().updated_at_ms);
+    let (st, ..) = ws_call(&store, "PUT", &id, Some(&format!("W/{now}")), Some(&doc)).await;
+    assert_eq!(st, StatusCode::OK);
+    let now = format!("\"{}\"", store.get(&id).unwrap().updated_at_ms);
+    let (st, ..) = ws_call(
+        &store,
+        "PUT",
+        &id,
+        Some(&format!("{etag}, {now}")),
+        Some(&doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A precondition that cannot be read is refused: taking it for none would overwrite.
+    for bad in ["\"yesterday\"", "12", "\"12", "", "\"-3\""] {
+        let before = store.get(&id).unwrap().updated_at_ms;
+        let (st, _, body) = ws_call(&store, "PUT", &id, Some(bad), Some(&doc)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("If-Match"),
+            "{body}"
+        );
+        assert_eq!(
+            store.get(&id).unwrap().updated_at_ms,
+            before,
+            "{bad:?} wrote"
+        );
+    }
+    // A workspace that is not there is a 404, with or without one.
+    let (st, ..) = ws_call(&store, "PUT", "ws-nope", Some(&etag), Some(&doc)).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+// ---- open tabs are each caller's own (protocol 1.16) ----
+
+/// One request to a route under a workspace: the status, the `ETag` and the body.
+async fn ws_sub_call(
+    store: &Arc<dyn WorkspaceStore>,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(v) = if_match {
+        builder = builder.header("if-match", v);
+    }
+    let req = match body {
+        Some(v) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app_store(store.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, etag, json)
+}
+
+#[tokio::test]
+async fn tabs_are_kept_beside_the_workspace_and_saved_under_their_own_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let id = store.create("shared").unwrap().id;
+    let tabs = format!("/v1/workspaces/{id}/tabs");
+    let (_, ws_etag, _) = ws_call(&store, "GET", &id, None, None).await;
+
+    // Never saved: `tabs` is null at version 0, which is what a first save names.
+    let (st, etag, body) = ws_sub_call(&store, "GET", &tabs, None, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "tabs": null, "updated_at_ms": 0 })
+    );
+    assert_eq!(etag.as_deref(), Some("\"0\""));
+
+    let two = serde_json::json!({ "tabs": [
+        { "id": "a1", "kind": "connection", "ref_id": "", "view": { "sql": "SELECT 1" } },
+        { "id": "a2", "kind": "connection", "ref_id": "", "view": { "sql": "SELECT 2" } },
+    ]});
+    let (st, etag1, saved) =
+        ws_sub_call(&store, "PUT", &tabs, Some("\"0\""), Some(two.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["tabs"], two["tabs"],
+        "a tab's view comes back as it went in"
+    );
+    let etag1 = etag1.expect("a save names the new version");
+    assert_eq!(etag1, format!("\"{}\"", saved["updated_at_ms"]));
+
+    // A second window, still at "never saved", is refused and handed the tabs as they are.
+    let one = serde_json::json!({ "tabs": [{ "id": "b1", "kind": "connection", "ref_id": "", "view": {} }] });
+    let (st, etag_now, body) =
+        ws_sub_call(&store, "PUT", &tabs, Some("\"0\""), Some(one.clone())).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(etag_now.as_deref(), Some(etag1.as_str()));
+    assert_eq!(body["current"]["tabs"], two["tabs"]);
+    assert!(
+        body["error"].as_str().unwrap().contains("changed since"),
+        "{body}"
+    );
+    let (st, ..) = ws_sub_call(&store, "PUT", &tabs, Some("yesterday"), Some(one.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Closing every tab is saved as that, not as "never saved".
+    let (st, _, closed) = ws_sub_call(
+        &store,
+        "PUT",
+        &tabs,
+        Some(&etag1),
+        Some(serde_json::json!({ "tabs": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(closed["tabs"], serde_json::json!([]));
+    let (_, _, again) = ws_sub_call(&store, "GET", &tabs, None, None).await;
+    assert_eq!(again["tabs"], serde_json::json!([]));
+
+    // None of it touched the workspace document or its version.
+    let (_, ws_etag_now, doc) = ws_call(&store, "GET", &id, None, None).await;
+    assert_eq!(ws_etag_now, ws_etag);
+    assert_eq!(doc["tabs"], serde_json::json!([]));
+
+    // An export carries the caller's tabs, so an import reopens on them.
+    ws_sub_call(&store, "PUT", &tabs, None, Some(two.clone())).await;
+    let (st, _, bundle) = ws_sub_call(
+        &store,
+        "GET",
+        &format!("/v1/workspaces/{id}/export"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bundle["workspace"]["tabs"], two["tabs"]);
+
+    // Imported, the bundle's tabs are the importer's own again, and the new document has none.
+    let (st, _, imported) =
+        ws_sub_call(&store, "POST", "/v1/workspaces/import", None, Some(bundle)).await;
+    assert_eq!(st, StatusCode::OK, "{imported}");
+    assert_eq!(imported["tabs"], serde_json::json!([]));
+    let new_id = imported["id"].as_str().unwrap();
+    let (_, _, theirs) = ws_sub_call(
+        &store,
+        "GET",
+        &format!("/v1/workspaces/{new_id}/tabs"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(theirs["tabs"], two["tabs"]);
+
+    // No workspace, no tabs.
+    let (st, ..) = ws_sub_call(&store, "GET", "/v1/workspaces/ws-nope/tabs", None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, ..) = ws_sub_call(
+        &store,
+        "PUT",
+        "/v1/workspaces/ws-nope/tabs",
+        None,
+        Some(one),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// A store that keeps no tabs of its own answers `501`, which is what tells a client to keep
+/// them in the workspace document as before.
+#[tokio::test]
+async fn a_store_that_keeps_no_tabs_says_so_with_a_501() {
+    let store: Arc<dyn WorkspaceStore> = Arc::new(RecordingStore::new());
+    let id = store.create("old store").unwrap().id;
+    let tabs = format!("/v1/workspaces/{id}/tabs");
+    let (st, _, body) = ws_sub_call(&store, "GET", &tabs, None, None).await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{body}");
+    let (st, ..) = ws_sub_call(
+        &store,
+        "PUT",
+        &tabs,
+        None,
+        Some(serde_json::json!({ "tabs": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    // Its export is the document as it is, and an import keeps a bundle's tabs in the new
+    // document, the only place such a store has for them.
+    let mut doc = store.get(&id).unwrap();
+    doc.tabs = vec![lakeleto::workspace::Tab {
+        id: "t1".into(),
+        kind: "connection".into(),
+        ref_id: String::new(),
+        view: serde_json::json!({ "sql": "SELECT 1" }),
+    }];
+    store.save(&id, &doc).unwrap();
+    let (st, _, bundle) = ws_sub_call(
+        &store,
+        "GET",
+        &format!("/v1/workspaces/{id}/export"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bundle["workspace"]["tabs"][0]["id"], "t1");
+    let (st, _, imported) =
+        ws_sub_call(&store, "POST", "/v1/workspaces/import", None, Some(bundle)).await;
+    assert_eq!(st, StatusCode::OK, "{imported}");
+    assert_eq!(imported["tabs"][0]["id"], "t1");
+}
+
+// ---- notes (protocol 1.17) ----
+
+/// A note is part of the workspace document. A `PUT` from a client that does not know notes
+/// (its JSON has no `notes` key) keeps them; one with `"notes": []` removes them.
+#[tokio::test]
+async fn a_put_without_a_notes_key_keeps_the_notes_and_an_empty_list_removes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn WorkspaceStore> = Arc::new(LocalStore::at(dir.path()).unwrap());
+    let id = store.create("with notes").unwrap().id;
+    let (_, _, mut doc) = ws_call(&store, "GET", &id, None, None).await;
+    assert!(
+        doc.get("notes").is_none(),
+        "no notes key until there are notes: {doc}"
+    );
+
+    doc["notes"] = serde_json::json!([{
+        "id": "n1", "title": "runbook/first", "body_md": "# Hello\n\n<script>alert(1)</script>",
+        "created_at_ms": 1, "updated_at_ms": 2, "anchors": [{ "conn": "c1" }],
+    }]);
+    let (st, _, saved) = ws_call(&store, "PUT", &id, None, Some(&doc)).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    // The body is kept as it was written: the server never reads or renders it.
+    assert_eq!(saved["notes"][0]["body_md"], doc["notes"][0]["body_md"]);
+    assert_eq!(saved["notes"][0]["anchors"][0]["conn"], "c1");
+
+    let mut older = saved.clone();
+    older.as_object_mut().unwrap().remove("notes");
+    older["name"] = "from an older client".into();
+    let (st, _, kept) = ws_call(&store, "PUT", &id, None, Some(&older)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kept["name"], "from an older client");
+    assert_eq!(kept["notes"][0]["id"], "n1");
+
+    let mut cleared = kept.clone();
+    cleared["notes"] = serde_json::json!([]);
+    let (st, _, gone) = ws_call(&store, "PUT", &id, None, Some(&cleared)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gone["notes"], serde_json::json!([]));
 }

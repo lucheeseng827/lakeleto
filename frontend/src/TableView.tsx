@@ -3,6 +3,7 @@
 // (grid/schema/profile) keyed on the tab's path + sort + filters, while sort/filters/sql live in
 // the tab object so they round-trip through the workspace store. SQL "Run" goes up to the shell
 // (onRunSql) so the run is recorded in the workspace history and its result is cached.
+import { ColumnNotes, DatasetNotesLine, type DatasetNotesProps } from "./notes";
 import { useEffect, useState, type CSSProperties } from "react";
 import { displayPath, isJsonSource, normalizeJsonPath, readsAsJson, type Backend, type Conn, type Profile, type Row, type SchemaResp } from "./api";
 import { Banner, Button, cellText, Chip, DataGrid, filterRows, InlineEdit, Select, StatTable, Tabs, TextInput, Textarea } from "./components";
@@ -27,7 +28,7 @@ const cleanPath = displayPath;
  *  Diff is offered when `canDiff`: the server answers `GET /v1/diff`; Lineage when `canLineage`: it
  *  has a lineage server to ask (`GET /v1/lineage`). A directory whose files give a column more than
  *  one type offers its schema drift, when `onDrift` is given. */
-export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, canLineage = false, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift, layers }: {
+export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable, canDiff, canLineage = false, resolve, onOpenRow, onSaveAsTable, tableName, tableHint, onDrift, layers, notes }: {
   backend: Backend; conn: Conn; tab: OpenTab;
   onPatch: (p: Partial<OpenTab>) => void;
   onRunSql: (sql: string) => void; sqlAvailable: boolean; canDiff: boolean; canLineage?: boolean;
@@ -40,6 +41,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   onDrift?: (path: string) => void;
   /** Saved queries laid over the SQL result's chart (ADR-0004, step 2). */
   layers?: LayerProps;
+  /** The workspace's notes about this dataset and its columns, shown in Schema and Profile. */
+  notes?: DatasetNotesProps;
 }) {
   const [namingTable, setNamingTable] = useState(false);
   // A name is typed for the result on screen: running the query again closes the field.
@@ -52,6 +55,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
   // it (that errors "names a whole database"); show a table picker instead. Guarded HERE so a tab
   // that lands on a whole-DB path by ANY route (restore, launcher, add) browses rather than errors.
   const wholeDb = /^(sqlite|postgres|postgresql|mysql):\/\//i.test(rpath) && !/[?&]table=/.test(rpath);
+  // The notes about each column, right beside its name.
+  const noteCol = notes ? [{ key: "notes", label: "notes", render: (r: Row) => <ColumnNotes {...notes} column={r.name as string} /> }] : [];
   // A tab left on Diff or Lineage, on a server that has none or at a whole database, shows its grid.
   const sub = (tab.sub === "Diff" && (!canDiff || wholeDb)) || (tab.sub === "Lineage" && (!canLineage || wholeDb)) ? "Grid" : tab.sub;
   const [schema, setSchema] = useState<SchemaResp | null>(null);
@@ -267,7 +272,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
             source: {cleanPath(schema.source)} · format: {schema.format} · engine: {schema.engine} · rows: {fmtInt(schema.row_count)}
             {schema.read_as ? <> · read as: {schema.read_as}</> : null}
           </div>
-          <StatTable columns={[{ key: "name", label: "column" }, { key: "data_type", label: "type", type: true }, { key: "nullable", label: "null?" }]}
+          {notes && <DatasetNotesLine {...notes} />}
+          <StatTable columns={[{ key: "name", label: "column" }, ...noteCol, { key: "data_type", label: "type", type: true }, { key: "nullable", label: "null?" }]}
             rows={schema.columns.map((c) => ({ name: c.name, data_type: c.data_type, nullable: c.nullable ? "yes" : "no" }))} />
         </div>
       )}
@@ -282,7 +288,8 @@ export function TableView({ backend, conn, tab, onPatch, onRunSql, sqlAvailable,
               {drawn && <> · distributions are over the scanned rows; open a column to draw it large</>}
               {nFilters > 0 && <Chip>filtered: {nFilters} filter(s)</Chip>}
             </div>
-            <StatTable columns={[{ key: "name", label: "column" }, { key: "data_type", label: "type", type: true },
+            {notes && <DatasetNotesLine {...notes} />}
+            <StatTable columns={[{ key: "name", label: "column" }, ...noteCol, { key: "data_type", label: "type", type: true },
               // Beside the column's name and type, so it is in view however wide its min and max.
               ...(drawn ? [{ key: "distribution", label: "distribution", render: (r: Row) => <MiniDistribution column={profile.columns[r.at as number]} scanned={profile.scanned_rows} /> }] : []),
               { key: "null_count", label: "nulls" }, { key: "null_pct", label: "null%" }, { key: "distinct", label: "distinct" }, { key: "min", label: "min" }, { key: "max", label: "max" }]}

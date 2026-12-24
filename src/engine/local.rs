@@ -15,6 +15,8 @@ use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, SortOptions};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+#[cfg(any(feature = "iceberg", feature = "delta"))]
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::ProjectionMask;
 
 use super::flatten::{flatten_rows, flatten_schema};
@@ -738,7 +740,10 @@ impl LocalReaderEngine {
             #[cfg(feature = "iceberg")]
             Format::Iceberg => {
                 let (plan, files) = self.iceberg_plan(ctx, source)?;
-                self.read_iceberg(ctx, source, &plan, &files, offset, limit, None)
+                let schema = self.iceberg_schema(source, &plan, &files)?;
+                let batches =
+                    self.read_iceberg(ctx, &plan, &files, &schema, offset, limit, None)?;
+                Ok((schema, batches))
             }
             #[cfg(feature = "delta")]
             Format::Delta => {
@@ -960,43 +965,28 @@ impl LocalReaderEngine {
     }
 
     /// Read a `offset..offset+limit` window from a (possibly pruned) Iceberg [`TablePlan`]:
-    /// raw physical batches (delete-free fast path or the deletes filter path) unified to the
-    /// current schema by evolution-aware projection. When `filters` is set (a filtered scan over a
-    /// delete-free table), non-matching Parquet row groups are skipped *within* each file.
+    /// raw physical batches (delete-free fast path or the deletes filter path) unified to `schema`,
+    /// all or some of [`Self::iceberg_schema`]'s columns, by evolution-aware projection. When
+    /// `filters` is set (a filtered scan over a delete-free table), non-matching Parquet row groups
+    /// are skipped *within* each file.
     #[cfg(feature = "iceberg")]
     #[allow(clippy::too_many_arguments)]
     fn read_iceberg(
         &self,
         ctx: &RequestContext,
-        source: &Source,
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
+        schema: &SchemaRef,
         offset: usize,
         limit: usize,
         filters: Option<&[FilterSpec]>,
-    ) -> Result<(SchemaRef, Vec<arrow_array::RecordBatch>)> {
-        if let Some(schema) = plan.empty_schema()? {
-            return Ok((schema, Vec::new()));
-        }
+    ) -> Result<Vec<arrow_array::RecordBatch>> {
         // Deletes shift positions so they take the slower read-from-start path; delete-free
         // tables keep the footer-skip fast path (with row-group skipping when filtered).
-        let (base_schema, batches) = if plan.has_deletes() {
-            self.read_iceberg_with_deletes(ctx, source, plan, files, offset, limit)?
+        if plan.has_deletes() {
+            self.read_iceberg_with_deletes(ctx, plan, files, schema, offset, limit)
         } else {
-            self.read_iceberg_plain(ctx, source, plan, files, offset, limit, filters)?
-        };
-        // Schema evolution: when the metadata declares a current schema, unify every file to it
-        // (match by field-id, cast promoted types, null-fill added columns).
-        match &plan.schema {
-            Some(is) => {
-                let target = crate::iceberg::target_schema(is, &base_schema)?;
-                let projected = batches
-                    .iter()
-                    .map(|b| crate::iceberg::project_batch(b, &target))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok((target, projected))
-            }
-            None => Ok((base_schema, batches)),
+            self.read_iceberg_plain(ctx, plan, files, schema, offset, limit, filters)
         }
     }
 
@@ -1120,14 +1110,11 @@ impl LocalReaderEngine {
         #[cfg(feature = "iceberg")]
         if source.format == Format::Iceberg && !filters.is_empty() {
             let (plan, files) = self.iceberg_plan(ctx, source)?;
-            let (pruned, skipped) = crate::iceberg::prune(&plan, filters);
-            if skipped > 0 && pruned.files.is_empty() {
-                // Every file pruned out → an empty result under the table's schema (not an error).
-                let schema = self.iceberg_schema_only(&plan, &files)?;
-                return Ok((schema, Vec::new(), 0));
-            }
-            let (schema, batches) =
-                self.read_iceberg(ctx, source, &pruned, &files, 0, cap, Some(filters))?;
+            // The whole table's, whichever files the filters leave.
+            let schema = self.iceberg_schema(source, &plan, &files)?;
+            let (pruned, _) = crate::iceberg::prune(&plan, filters);
+            let batches =
+                self.read_iceberg(ctx, &pruned, &files, &schema, 0, cap, Some(filters))?;
             let scanned = batches.iter().map(|b| b.num_rows()).sum();
             return Ok((schema, batches, scanned));
         }
@@ -1137,8 +1124,7 @@ impl LocalReaderEngine {
         Ok((schema, batches, scanned))
     }
 
-    /// An Iceberg plan's schema and live row count. A table with no data files has no footer to
-    /// read a schema from, and says so.
+    /// An Iceberg plan's schema and live row count.
     #[cfg(feature = "iceberg")]
     fn iceberg_schema_and_count(
         &self,
@@ -1147,38 +1133,36 @@ impl LocalReaderEngine {
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
     ) -> Result<(SchemaRef, Option<u64>)> {
-        if let Some(schema) = plan.empty_schema()? {
-            return Ok((schema, Some(0)));
-        }
-        if plan.files.is_empty() {
-            return Err(EngineError::UnsupportedFormat {
-                detail: format!("iceberg table {} has no data files", source.display()),
-            });
-        }
-        let schema = self.iceberg_schema_only(plan, files)?;
+        let schema = self.iceberg_schema(source, plan, files)?;
         Ok((schema, self.iceberg_count(ctx, plan, files)?))
     }
 
-    /// The current (evolved) Arrow schema of an Iceberg plan, read from the first file's footer.
+    /// The schema an Iceberg plan's rows are read in: the current one its metadata gives. Where the
+    /// metadata declares none, or leaves a column's type to a data file, the first data file's
+    /// footer is read for it ([`crate::iceberg::target_schema`]).
     #[cfg(feature = "iceberg")]
-    fn iceberg_schema_only(
+    fn iceberg_schema(
         &self,
+        source: &Source,
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
     ) -> Result<SchemaRef> {
-        if let Some(schema) = plan.empty_schema()? {
+        if let Some(schema) = plan.empty_schema() {
             return Ok(schema);
         }
         let first = plan
             .files
             .first()
             .ok_or_else(|| EngineError::UnsupportedFormat {
-                detail: "iceberg table has no data files".to_string(),
+                detail: format!("iceberg table {} has no data files", source.display()),
             })?;
-        let base = files.open(first)?.schema().clone();
+        if let Some(schema) = plan.metadata_schema() {
+            return Ok(schema);
+        }
+        let file = files.open(plan, first)?;
         match &plan.schema {
-            Some(is) => crate::iceberg::target_schema(is, &base),
-            None => Ok(base),
+            Some(schema) => crate::iceberg::target_schema(plan, schema, file.schema()),
+            None => Ok(file.schema().clone()),
         }
     }
 
@@ -1205,7 +1189,7 @@ impl LocalReaderEngine {
                 None => {
                     // One check per file opened — an Iceberg snapshot can name thousands.
                     ctx.check()?;
-                    files.open(f)?.metadata().file_metadata().num_rows()
+                    files.open(plan, f)?.metadata().file_metadata().num_rows()
                 }
             };
             total += (rows - f.deletes.len() as i64).max(0);
@@ -1229,8 +1213,13 @@ impl LocalReaderEngine {
         #[cfg(feature = "iceberg")]
         if source.format == Format::Iceberg {
             let (plan, files) = self.iceberg_plan(ctx, source)?;
-            let (schema, batches) =
-                self.read_iceberg(ctx, source, &plan, &files, spec.offset, spec.limit, None)?;
+            let mut schema = self.iceberg_schema(source, &plan, &files)?;
+            // Without a schema of the table's own, a file is read as it is.
+            if let (Some(_), Some(names)) = (&plan.schema, proj) {
+                schema = asked_for(&schema, names, source.flatten.is_some());
+            }
+            let (offset, limit) = (spec.offset, spec.limit);
+            let batches = self.read_iceberg(ctx, &plan, &files, &schema, offset, limit, None)?;
             return Ok((schema, batches, self.iceberg_count(ctx, &plan, &files)?));
         }
         // A Delta table likewise: in a store, planning is requests for its log and checkpoint.
@@ -1246,47 +1235,39 @@ impl LocalReaderEngine {
 
     /// Read a delete-free Iceberg table: walk the current snapshot's data files, skipping whole
     /// files by their footer row counts and pushing the residual offset/limit into the Parquet
-    /// reader (row-group skipping). Returns raw (physical, pre-projection) batches.
+    /// reader (row-group skipping). Returns batches of `schema`.
     #[cfg(feature = "iceberg")]
     #[allow(clippy::too_many_arguments)]
     fn read_iceberg_plain(
         &self,
         ctx: &RequestContext,
-        source: &Source,
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
+        schema: &SchemaRef,
         offset: usize,
         limit: usize,
         filters: Option<&[FilterSpec]>,
-    ) -> Result<(SchemaRef, Vec<arrow_array::RecordBatch>)> {
-        let mut schema: Option<SchemaRef> = None;
+    ) -> Result<Vec<arrow_array::RecordBatch>> {
         let mut batches = Vec::new();
         let mut to_skip = offset;
         let mut remaining = limit;
         for f in &plan.files {
             // One check per data file — an Iceberg snapshot can name thousands.
             ctx.check()?;
-            // The window is full and the schema known, so the files after it are not opened: in
-            // an object store, opening one is a request for its footer.
-            if remaining == 0 && schema.is_some() {
+            // The window is full, so the files after it are not opened: in an object store, opening
+            // one is a request for its footer.
+            if remaining == 0 {
                 break;
             }
-            // Nor is a file wholly before the window whose manifest records its rows. The first
-            // file is opened whatever, for the schema.
-            if let (Some(_), Some(rows)) = (&schema, f.manifest_rows()) {
+            // Nor is a file wholly before the window whose manifest records its rows.
+            if let Some(rows) = f.manifest_rows() {
                 let rows = usize::try_from(rows).unwrap_or(usize::MAX);
                 if to_skip >= rows {
                     to_skip -= rows;
                     continue;
                 }
             }
-            let file = files.open(f)?;
-            if schema.is_none() {
-                schema = Some(file.schema().clone());
-            }
-            if remaining == 0 {
-                break;
-            }
+            let file = files.open(plan, f)?;
             let frows = file.metadata().file_metadata().num_rows().max(0) as usize;
             if to_skip >= frows {
                 to_skip -= frows; // whole file is before the window — skip it
@@ -1302,6 +1283,7 @@ impl LocalReaderEngine {
                     f,
                 )
             });
+            let columns = columns_to_read(plan, f, file.schema(), schema, &[])?;
             let want = remaining;
             let mut got = 0usize;
             file.read(
@@ -1311,21 +1293,18 @@ impl LocalReaderEngine {
                     offset: to_skip,
                     limit: Some(remaining),
                     row_groups: selected,
-                    columns: None,
+                    columns,
                 },
                 |b| {
                     got += b.num_rows();
-                    batches.push(b);
+                    batches.push(unify(plan, f, b, schema)?);
                     Ok(got < want)
                 },
             )?;
             remaining = remaining.saturating_sub(got);
             to_skip = 0;
         }
-        let schema = schema.ok_or_else(|| EngineError::UnsupportedFormat {
-            detail: format!("iceberg table {} has no data files", source.display()),
-        })?;
-        Ok((schema, batches))
+        Ok(batches)
     }
 
     /// Read an Iceberg table that carries merge-on-read deletes. Each data file is read from the
@@ -1337,31 +1316,25 @@ impl LocalReaderEngine {
     fn read_iceberg_with_deletes(
         &self,
         ctx: &RequestContext,
-        source: &Source,
         plan: &crate::iceberg::TablePlan,
         files: &DataFiles,
+        schema: &SchemaRef,
         offset: usize,
         limit: usize,
-    ) -> Result<(SchemaRef, Vec<arrow_array::RecordBatch>)> {
+    ) -> Result<Vec<arrow_array::RecordBatch>> {
         let want = offset.saturating_add(limit);
-        let mut schema: Option<SchemaRef> = None;
         let mut logical: Vec<arrow_array::RecordBatch> = Vec::new();
         let mut got = 0usize;
         for entry in &plan.files {
             // One check per data file — an Iceberg snapshot can name thousands.
             ctx.check()?;
-            // The window is covered and the schema known, so the files after it are not opened.
-            if got >= want && schema.is_some() {
+            // The window is covered, so the files after it are not opened.
+            if got >= want {
                 break;
             }
-            let file = files.open(entry)?;
-            if schema.is_none() {
-                schema = Some(file.schema().clone());
-            }
-            if got >= want {
-                break; // schema captured from the first file; window already covered
-            }
+            let file = files.open(plan, entry)?;
             let eq = applicable_equality_deletes(plan, entry);
+            let columns = columns_to_read(plan, entry, file.schema(), schema, &eq)?;
             let mut phys = 0i64;
             file.read(
                 ctx,
@@ -1370,25 +1343,22 @@ impl LocalReaderEngine {
                     offset: 0,
                     limit: None,
                     row_groups: None,
-                    columns: None,
+                    columns,
                 },
                 |b| {
                     let rows = b.num_rows();
                     let live = drop_positions(b, phys, &entry.deletes)?;
                     phys += rows as i64;
-                    let live = apply_equality_deletes(live, &eq)?;
+                    let live = apply_equality_deletes(plan, entry, live, &eq)?;
                     got += live.num_rows();
                     if live.num_rows() > 0 {
-                        logical.push(live);
+                        logical.push(unify(plan, entry, live, schema)?);
                     }
                     Ok(got < want)
                 },
             )?;
         }
-        let schema = schema.ok_or_else(|| EngineError::UnsupportedFormat {
-            detail: format!("iceberg table {} has no data files", source.display()),
-        })?;
-        Ok((schema, super::window_batches(logical, offset, limit)))
+        Ok(super::window_batches(logical, offset, limit))
     }
 
     // --- object-store (s3://, gs://, az://) reads ------------------------------------------
@@ -1898,30 +1868,55 @@ impl DataFiles {
     /// Open one of an Iceberg plan's data files: its footer is read, its rows are not yet. A file
     /// the plan holds the bytes of (rows a catalog keeps itself) is read from them.
     #[cfg(feature = "iceberg")]
-    fn open(&self, file: &crate::iceberg::DataFileEntry) -> Result<ParquetFile> {
+    fn open(
+        &self,
+        plan: &crate::iceberg::TablePlan,
+        file: &crate::iceberg::DataFileEntry,
+    ) -> Result<ParquetFile> {
+        let options = crate::iceberg::reader_options();
         if let Some(bytes) = &file.contents {
-            return Ok(ParquetFile::Memory(
-                ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
-                    .map_err(EngineError::parquet)?,
-            ));
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), options);
+            return Ok(ParquetFile::Memory(builder.map_err(EngineError::parquet)?));
         }
-        self.open_at(&file.path, file.size)
+        self.open_with(&file.path, file.size, options, |footer| {
+            plan.settled(footer)
+        })
     }
 
     /// Open the data file at `path` (a URI, in a store), whose size the plan may record: its
     /// footer is read, its rows are not yet.
+    #[cfg(feature = "delta")]
     fn open_at(&self, path: &std::path::Path, size: Option<u64>) -> Result<ParquetFile> {
+        self.open_with(path, size, ArrowReaderOptions::new(), Ok)
+    }
+
+    /// Open the file at `path` with `options`, to be read as `settle` says once its footer is known.
+    fn open_with(
+        &self,
+        path: &std::path::Path,
+        size: Option<u64>,
+        options: ArrowReaderOptions,
+        settle: impl FnOnce(ArrowReaderMetadata) -> Result<ArrowReaderMetadata>,
+    ) -> Result<ParquetFile> {
         #[cfg(not(feature = "object-store"))]
         let _ = size;
         match self {
-            DataFiles::Local => Ok(ParquetFile::Local(
-                ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
-                    .map_err(EngineError::parquet)?,
-            )),
+            DataFiles::Local => {
+                let file = File::open(path)?;
+                let footer = ArrowReaderMetadata::load(&file, options);
+                let footer = settle(footer.map_err(EngineError::parquet)?)?;
+                Ok(ParquetFile::Local(
+                    ParquetRecordBatchReaderBuilder::new_with_metadata(file, footer),
+                ))
+            }
             #[cfg(feature = "object-store")]
-            DataFiles::Store(stores) => Ok(ParquetFile::Remote(
-                stores.parquet(&path.to_string_lossy(), size)?,
-            )),
+            DataFiles::Store(stores) => Ok(ParquetFile::Remote(stores.parquet(
+                &path.to_string_lossy(),
+                size,
+                options,
+                settle,
+            )?)),
         }
     }
 }
@@ -2066,22 +2061,15 @@ pub(crate) struct PlannedIceberg {
 #[cfg(all(feature = "iceberg", feature = "sql"))]
 impl LocalReaderEngine {
     /// Plan the Iceberg table `source` names for [`PlannedTable::read_file`], and settle its
-    /// schema as the grid's read does: a plan with no data files whose metadata gives the whole
-    /// schema reads as no rows of it, and any other takes its first data file's footer, unified to
-    /// the metadata's current schema when it declares one. A plan with no data files and no whole
-    /// schema is refused, as the grid refuses it.
+    /// schema as the grid's read does ([`Self::iceberg_schema`]), which refuses a plan with no data
+    /// files unless its metadata gives the whole schema.
     pub(crate) fn plan_iceberg(
         &self,
         ctx: &RequestContext,
         source: &Source,
     ) -> Result<PlannedIceberg> {
         let (plan, files) = self.iceberg_plan(ctx, source)?;
-        if plan.files.is_empty() && plan.empty_schema()?.is_none() {
-            return Err(EngineError::UnsupportedFormat {
-                detail: format!("iceberg table {} has no data files", source.display()),
-            });
-        }
-        let schema = self.iceberg_schema_only(&plan, &files)?;
+        let schema = self.iceberg_schema(source, &plan, &files)?;
         Ok(PlannedIceberg {
             plan,
             files,
@@ -2128,10 +2116,10 @@ impl PlannedTable for PlannedIceberg {
     /// Read data file `i`'s live rows of `columns`, `batch_size` to a batch, and hand them to
     /// `each` until it returns `false`. Returns whether it never did.
     ///
-    /// Only the file's columns that `columns` and the deletes need are read: each column found by
-    /// field id, else by name, as the batch is unified below, and the key columns of each equality
-    /// delete that applies to the file ([`applicable_equality_deletes`]), found by field id as the
-    /// delete matches them. A query of no columns reads only the row counts. A table whose
+    /// Only the file's columns that `columns` and the deletes need are read: each of `columns`, and
+    /// the key columns of each equality delete that applies to the file
+    /// ([`applicable_equality_deletes`]), found by the table's rules
+    /// ([`crate::iceberg::ColumnRules`]). A query of no columns reads only the row counts. A table whose
     /// metadata declares no schema reads each file as it reads its first: by position.
     ///
     /// The file is read from its first row, as the grid's read of a table with deletes reads it: the
@@ -2150,13 +2138,19 @@ impl PlannedTable for PlannedIceberg {
         ctx.check()?;
         let entry = &self.plan.files[i];
         let eq = applicable_equality_deletes(&self.plan, entry);
-        let file = self.files.open(entry)?;
+        let file = self.files.open(&self.plan, entry)?;
         let keys = eq.iter().flat_map(|d| d.field_ids.iter().copied());
         // The file's columns to read, and — by position, for a table with no schema — where each
         // of `columns` is among them.
         let (read, at) = match &self.plan.schema {
             Some(_) => (
-                crate::iceberg::file_columns(file.schema(), &columns.schema, keys),
+                crate::iceberg::file_columns(
+                    &self.plan,
+                    entry,
+                    file.schema(),
+                    &columns.schema,
+                    keys,
+                )?,
                 None,
             ),
             None => {
@@ -2173,10 +2167,12 @@ impl PlannedTable for PlannedIceberg {
                     None => (0..width).collect(),
                 };
                 let mut read = crate::iceberg::file_columns(
+                    &self.plan,
+                    entry,
                     file.schema(),
                     &arrow_schema::Schema::empty(),
                     keys,
-                );
+                )?;
                 read.extend(&wanted);
                 read.sort_unstable();
                 read.dedup();
@@ -2202,13 +2198,15 @@ impl PlannedTable for PlannedIceberg {
                 let rows = batch.num_rows();
                 let live = drop_positions(batch, phys, &entry.deletes)?;
                 phys += rows as i64;
-                let live = apply_equality_deletes(live, &eq)?;
+                let live = apply_equality_deletes(&self.plan, entry, live, &eq)?;
                 if live.num_rows() == 0 {
                     more = each(RecordBatch::new_empty(columns.schema.clone()))?;
                     return Ok(more);
                 }
                 let live = match &at {
-                    None => crate::iceberg::project_batch(&live, &columns.schema)?,
+                    None => {
+                        crate::iceberg::project_batch(&self.plan, entry, &live, &columns.schema)?
+                    }
                     Some(at) => RecordBatch::try_new_with_options(
                         columns.schema.clone(),
                         at.iter().map(|&c| live.column(c).clone()).collect(),
@@ -2222,6 +2220,26 @@ impl PlannedTable for PlannedIceberg {
             },
         )?;
         Ok(more)
+    }
+}
+
+#[cfg(all(feature = "iceberg", feature = "sql"))]
+impl crate::engine::sql::by_file::KnownFiles for PlannedIceberg {
+    fn id(&self) -> Option<&str> {
+        self.plan.table_uuid.as_deref()
+    }
+
+    fn unread(&self) -> Option<String> {
+        let n = self.plan.skipped_non_parquet;
+        (n > 0).then(|| format!("{n} of the table's data files are not Parquet, and are not read"))
+    }
+
+    fn keys(&self, all: crate::engine::sql::by_file::Key) -> Vec<crate::engine::sql::by_file::Key> {
+        // A table whose metadata has no schema is read by position, by its first file's.
+        self.plan.file_keys(match &self.plan.schema {
+            Some(_) => all,
+            None => all.with(format!("{:?}", self.schema)),
+        })
     }
 }
 
@@ -2385,6 +2403,39 @@ impl PlannedTable for PlannedDelta {
             },
         )?;
         Ok(more)
+    }
+}
+
+#[cfg(all(feature = "delta", feature = "sql"))]
+impl crate::engine::sql::by_file::KnownFiles for PlannedDelta {
+    fn id(&self) -> Option<&str> {
+        self.plan.table_id.as_deref()
+    }
+
+    /// Nothing: a table with a file this reader does not read is refused as it is planned.
+    fn unread(&self) -> Option<String> {
+        None
+    }
+
+    fn keys(&self, all: crate::engine::sql::by_file::Key) -> Vec<crate::engine::sql::by_file::Key> {
+        let all = all.with(format!("{:?}", self.plan.schema));
+        let key = |file: &crate::engine::delta::AddFile| {
+            let crate::engine::delta::AddFile {
+                path,
+                partition_values,
+                size,
+                modified_ms,
+                // Said of the rows, and not gone by in reading them. A checkpoint may drop them.
+                num_records: _,
+                stats: _,
+            } = file;
+            let values: std::collections::BTreeMap<_, _> = partition_values.iter().collect();
+            all.clone()
+                .with(path.as_os_str().as_encoded_bytes())
+                .with(format!("{size:?} {modified_ms:?}"))
+                .with(format!("{values:?}"))
+        };
+        self.plan.files.iter().map(key).collect()
     }
 }
 
@@ -2558,9 +2609,9 @@ impl PlannedTable for PlannedDataset {
 /// The equality deletes of `plan` that apply to data file `entry`: those with a strictly higher
 /// sequence number (so rows re-inserted after a delete survive), written under an unpartitioned
 /// spec or under the file's own spec and partition (so a delete written for one partition, or
-/// under another spec, does not reach into this file). The second half is
-/// [`crate::iceberg::EqualityDelete::applies_to`], which only skips a delete when it provably does
-/// not apply.
+/// under another spec, does not reach into this file): see
+/// [`crate::iceberg::EqualityDelete::reaches`], which only skips a delete when it provably does not
+/// apply.
 #[cfg(feature = "iceberg")]
 fn applicable_equality_deletes<'a>(
     plan: &'a crate::iceberg::TablePlan,
@@ -2568,7 +2619,7 @@ fn applicable_equality_deletes<'a>(
 ) -> Vec<&'a crate::iceberg::EqualityDelete> {
     plan.equality_deletes
         .iter()
-        .filter(|d| d.seq > entry.seq && d.applies_to(entry, plan.single_partition_spec))
+        .filter(|d| d.reaches(entry, plan.single_partition_spec))
         .collect()
 }
 
@@ -2599,11 +2650,63 @@ fn drop_positions(
     arrow_select::filter::filter_record_batch(&batch, &mask).map_err(EngineError::arrow)
 }
 
-/// Drop the rows of `batch` matched by any applicable merge-on-read **equality** delete — a row
-/// is deleted when, on a delete's equality field-ids, its encoded key is in that delete's key
-/// set. Identity when no delete matches this batch.
+/// `schema`'s columns that `names` asks for, or all of them when it names none: a name is a
+/// column's, or, of a `flattened` one, of a field inside it (`user.geo.lat`).
+#[cfg(feature = "iceberg")]
+fn asked_for(schema: &SchemaRef, names: &[String], flattened: bool) -> SchemaRef {
+    let within = |name: &str, column: &str| {
+        let rest = name.strip_prefix(column);
+        rest.is_some_and(|rest| {
+            rest.is_empty() || (flattened && rest.starts_with(super::flatten::SEPARATOR))
+        })
+    };
+    let asked = |f: &&arrow_schema::FieldRef| names.iter().any(|name| within(name, f.name()));
+    let fields: Vec<_> = schema.fields().iter().filter(asked).cloned().collect();
+    if fields.is_empty() {
+        return schema.clone();
+    }
+    Arc::new(arrow_schema::Schema::new(fields))
+}
+
+/// The columns of data file `entry` that a read of its live rows into `schema` needs, those
+/// `deletes` compare among them: every one when the metadata declares no schema to find them by.
+#[cfg(feature = "iceberg")]
+fn columns_to_read(
+    plan: &crate::iceberg::TablePlan,
+    entry: &crate::iceberg::DataFileEntry,
+    file: &SchemaRef,
+    schema: &SchemaRef,
+    deletes: &[&crate::iceberg::EqualityDelete],
+) -> Result<Option<Vec<usize>>> {
+    if plan.schema.is_none() {
+        return Ok(None);
+    }
+    let keys = deletes.iter().flat_map(|d| d.field_ids.iter().copied());
+    crate::iceberg::file_columns(plan, entry, file, schema, keys).map(Some)
+}
+
+/// A batch of data file `entry` as `schema` has it: its columns matched by field id, promoted types
+/// cast, and those the file leaves out filled. As it is when the metadata declares no schema.
+#[cfg(feature = "iceberg")]
+fn unify(
+    plan: &crate::iceberg::TablePlan,
+    entry: &crate::iceberg::DataFileEntry,
+    batch: arrow_array::RecordBatch,
+    schema: &SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
+    match &plan.schema {
+        Some(_) => crate::iceberg::project_batch(plan, entry, &batch, schema),
+        None => Ok(batch),
+    }
+}
+
+/// Drop the rows of `batch`, data file `entry`'s, matched by any applicable merge-on-read
+/// **equality** delete — a row is deleted when, on a delete's equality field-ids, its encoded key
+/// is in that delete's key set. Identity when no delete matches this batch.
 #[cfg(feature = "iceberg")]
 fn apply_equality_deletes(
+    plan: &crate::iceberg::TablePlan,
+    entry: &crate::iceberg::DataFileEntry,
     batch: arrow_array::RecordBatch,
     deletes: &[&crate::iceberg::EqualityDelete],
 ) -> Result<arrow_array::RecordBatch> {
@@ -2614,7 +2717,7 @@ fn apply_equality_deletes(
     let mut keep = vec![true; n];
     let mut any = false;
     for d in deletes {
-        let keys = crate::iceberg::row_keys(&batch, &d.field_ids)?;
+        let keys = crate::iceberg::equality_keys(plan, entry, &batch, d)?;
         for (r, k) in keys.iter().enumerate() {
             if keep[r] && d.keys.contains(k) {
                 keep[r] = false;

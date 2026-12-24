@@ -6,6 +6,213 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **`lakeleto checksum --state FILE` reads only the data files that are new or have other rows
+  deleted,** for an Iceberg, Delta or DuckLake table that is digested again and again. The file keeps
+  each data file's sum under a digest of all that it follows from, and no value, name or path of the table's
+  ([guide](docs/GUIDE.md#do-two-stores-hold-the-same-rows-checksum)). `-o json` has `files`, with how
+  many there are and how many were read.
+
+- **Notes.** A workspace holds notes: Markdown written beside the queries, about what a result
+  shows and why (protocol `1.17`).
+  - **In the web app:** a Notes section in the sidebar, grouped by folder as saved queries
+    are (title a note `folder/title`), and a tab to write a note in beside how it reads.
+    "Insert link…" writes a link to a saved query, a source or another note, and a click on
+    one opens it. A link to something deleted is drawn as broken.
+  - **A note is drawn as text.** Markup, a `<script>` and an image in a note are shown as
+    typed: nothing in a note runs, and nothing is fetched for one. A link is followed only to
+    `http:`, `https:`, `mailto:` or into the workspace.
+  - **On the server** a note is part of the workspace document, kept as given. A save from a
+    client that knows no notes keeps them, an export of a workspace with notes is a version 2
+    bundle that an older Lakeleto refuses, and an import keeps what a note's links name.
+  - **Two people in one note:** when both changed it, each keeps their own text in the note
+    and gets the other's as "(other version)" beside it, one for each note.
+  - **Before going back to an older Lakeleto** on the same workspace folder, export the
+    workspaces that have notes: an older server's next save writes the file without them.
+  - **A note about a column shows beside that column**, in Schema and Profile, however the
+    table was opened. "＋" beside a column, or above them for the whole dataset, starts a note
+    attached to it. A link to a column in any note's text (`lakeleto:conn/<id>#<column>`) counts
+    the same.
+  - **What a note is about says so.** A source and a saved query in the sidebar show how many
+    notes are about them and open them, and a note lists the notes that link to it. Notes are in
+    the command palette too.
+  - **Notes' tabs reopen with the workspace**, titled as the note is now.
+  - **A note can show results.** "Insert result…" puts a saved query's table or chart in a note,
+    with the queries laid over the chart, or the kept result of a past run as it was that day.
+    "Run note" runs the queries it shows, one after another; a query edited since its answer
+    says so. Opening a note runs nothing, and running one adds nothing to the run history.
+  - A note is attached to a saved source, or to a plain path. A table opened by a database or
+    bucket address is saved as a source first: a note is read by everyone in the workspace, and
+    such an address can hold a password.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 35 KB; no dependency was added.
+
+- **A teammate's change shows up without saving first.** The web app looks at the workspace
+  when its window comes back into view, and once a minute while it is in view (never more
+  than once in ten seconds). What someone else changed is merged in and said in a line at the
+  top; what is on screen and not yet saved stays there and is saved after. Before, an app
+  learned of another's change only when its own next save was refused. It is one `GET` of the
+  workspace, and one of the person's tabs where the server keeps them.
+
+### Changed
+- **Open tabs are kept beside the workspace, not in it** (protocol `1.16`). A workspace
+  document held the open tabs, so every tab opened, closed or typed in was a save of the whole
+  workspace, and two people in one workspace shared one tab list.
+  - **The server:** `GET` and `PUT /v1/workspaces/{id}/tabs` hold the caller's open tabs under
+    their own version, with `If-Match` as a workspace save has. `null` is "never saved", told
+    apart from `[]`. The workspace document, its `tabs` field and its version are not touched,
+    and an export carries the caller's tabs, which an import makes the importer's own.
+    `lakeleto serve` tells no caller from another, so it keeps one set per workspace.
+  - **The web app** saves its tabs there, and the workspace only when a source, a saved query,
+    a variable or its name changes. Two windows of one person merge their tabs when they
+    collide. A workspace from before opens on the tabs its document held, once. Against a
+    server without the route the app keeps tabs in the document as before, and where a server
+    lets a person read but not write, it keeps their tabs in the browser, with no error, stored
+    for that person alone. Tabs that were a person's own are never moved into the document.
+  - **The save loop is one module** (`frontend/src/saver.ts`), used for the workspace and for
+    the tabs, with its own tests.
+  - **For code that implements `WorkspaceStore`:** `tabs` and `save_tabs` are new and
+    provided: a store that leaves them out keeps no tabs, a server over it answers `501`, and
+    the web app falls back to the document.
+  See [CONFIG](docs/CONFIG.md#open-tabs-are-each-callers-own).
+- **`lakeleto checksum` follows version 1.0 of the row-digest spec**, and says `spec  1.0` where it
+  said `0.1-draft`. None of its numbers changes in any 1.x. They are the ones 0.7 gave, except for a
+  table with one of these:
+  - Some doubles from 8.5 billion up. Where two shortest decimals are equally close, as `.2` and `.3`
+    are to 1125899906842624.25, the even one is now taken. Postgres and DuckDB print that one, so a
+    file with such a value no longer differs from the table it was copied from.
+  - A capital letter past Z in a column's name. Only A to Z are lower-cased now, so `É` and `é` are
+    two columns, as they are to Postgres and DuckDB.
+- **`lakeleto checksum` refuses an infinite date or timestamp.** Arrow and Parquet have none, and
+  DuckDB writes one as the largest number of the type. It was summed as that number, a day in the
+  year 5881580, where a database refuses it. In a column of nanoseconds that number is also
+  2262-04-11 23:47:16.854775807, pandas' `Timestamp.max`, so a table that marks an open end with it
+  has no checksum either.
+- **`lakeleto checksum` takes a decimal of more than 38 digits' precision**, as BigQuery's
+  `BIGNUMERIC` is exported. It is compared at 18 places at most, and a value of more than 38 digits
+  once scaled is refused.
+
+### Fixed
+- **The Files panel is no longer empty when a workspace reopens on a file at the top of
+  `--root`.** The web app listed the folder of the first open tab, and for a file named
+  without a folder (as one at the top of the root is, since protocol `1.13`) asked for a
+  folder of its sample data. The server refused it and the panel showed its "start the server
+  with a folder" hint. It now lists the server's own folder.
+- **A workspace save can no longer silently replace someone else's.** Two clients that loaded
+  one workspace and both saved it left only the second one's document, without a word to
+  either: an API client that added eight tabs lost them to the web app's next autosave.
+  - **The server** (protocol `1.15`): `GET /v1/workspaces/{id}` and every save answer with an
+    `ETag`, the document's `updated_at_ms` in quotes. A `PUT` that sends it in `If-Match` is
+    taken only while the workspace is still at that version. Otherwise it is a `409` that
+    writes nothing and carries the document as it now is. A `PUT` with no `If-Match` is taken
+    as before, and one whose `If-Match` cannot be read is a `400`. A save now moves
+    `updated_at_ms` strictly forward, also within one millisecond.
+  - **The web app** names its version on every save. Refused, it carries its own changes onto
+    the document it was handed, shows the result and saves that: each side's sources, saved
+    queries, tabs and variables are kept, an item only one side removed stays removed unless
+    the other edited it, and for an item both changed it keeps its own and names it. It also
+    sends one save at a time, and no longer replaces what was typed while a save was in
+    flight with the server's echo of it.
+  - **Through `--workspace-remote`** the precondition is passed on, and the far server's
+    refusal is the same `409`, where any far `409` used to come back as a `502`.
+  - **For code that implements `WorkspaceStore`:** the required method is now `save_if(id,
+    workspace, expected_version)`, a compare-and-set; `save` is provided from it. A store that
+    implemented `save` implements `save_if` in its place.
+  See [CONFIG](docs/CONFIG.md#a-save-that-names-the-version-it-replaces).
+- **An Iceberg data file without one of the table's columns is read as Iceberg reads it.** Such a
+  column read as null, and an equality delete that compares it missed its rows, which came back as
+  live ones. Now, in Iceberg's order:
+  - **The file's partition gives the value** of a column the table is partitioned by as it is: a
+    table migrated from Hive leaves it out of its files. Where Lakeleto cannot tell the value, the
+    column is refused by its name, and a query, a checksum or an unfiltered page of the grid that
+    asks for other columns is not.
+  - **The table's name mapping** (`schema.name-mapping.default`) says what the columns of a file
+    with no field ids are, so one renamed since the migration is found. A mapping that is not one is
+    refused where a file needs it.
+  - **The column's initial default** (format version 3) fills the files older than it. One of a list
+    or a map is not read: a file that needs it is refused by the column's name.
+  - A file's column that has a field id is read by that alone, never by its name. One added under
+    the name of one dropped before no longer shows the dropped one's values; and a file whose ids
+    are none of the table's, which was read by name, has nulls in every column, as in Iceberg.
+- **The fields inside an Iceberg struct, list or map are found as its columns are.** One added,
+  dropped, renamed, moved or given a wider type since a file was written could read as null, show
+  another field's values, or refuse the table, and which of them could depend on a filter. Now each
+  is found by its field id, or by the name mapping, and one a file is older than is its initial
+  default or null.
+  - The type shown for such a column is now the table's own, and not the one its first data file
+    has: a `LargeUtf8` or `LargeList` inside it is a `Utf8` or a `List`, and `"UTC"` is `"+00:00"`.
+    `lakeleto check` takes the two for one type in a baseline from an earlier version. Where the
+    fields themselves are others than in the first file (one added, dropped, widened, or required
+    in one of the two), it says that the column changed until that baseline is taken again. So it does
+    with a baseline taken by this version through a `--remote-url` server of an earlier one, once
+    that server is upgraded.
+  - The field ids inside such a column are in its type, so `lakeleto check` finds one that was
+    dropped and added again under its name, given a baseline that has them.
+- **An Iceberg file is read by its Parquet schema alone,** not by the Arrow schema some writers
+  leave beside it. Where that lacked the field ids the file has, its columns were read by name; and
+  a file of deleted positions whose paths a writer had as Arrow's large text was refused.
+- **The old 96-bit timestamps in an Iceberg table's files are the dates they are.** Spark and Hive
+  write them. One before 1677 or after 2262, such as `9999-12-31` for no end date, read as another
+  date where the file had no Arrow schema beside its own. In a Delta table and in a Parquet file by
+  itself it still does. A `timestamp_ns` column, which has no such dates, keeps all its digits.
+- **An Iceberg file's column that is not of the table's type is refused, by its name,** unless
+  Iceberg widens the one to the other: an `int` to a `long`, a `float` to a `double`, a decimal to
+  one of more digits, or a date to a timestamp. A value that did not convert, such as text in a
+  column that is now a number, read as null.
+- **An Iceberg table partitioned by a `uuid`, or by two columns of one `fixed` or `decimal` type,
+  opens.** Its manifests, as some writers write them, were not read.
+- **Columns of Iceberg's `timestamp_ns`, `timestamptz_ns` and `unknown` types** (format version 3)
+  read in a table whose files do not have them yet, which was refused.
+- **An Iceberg equality delete reaches the rows it names, and no others.** A `float` column widened
+  to `double` is compared as the number it is; a delete of the null partition stays in it; and two
+  text keys no longer match by a separator inside one. A delete file that does not say which columns
+  it compares, or that has not one it says, is refused: the first was passed over, giving deleted
+  rows back, and the second read that column as null and deleted rows by it. So is a delete of a
+  field that no schema of the table has as a column, which deleted nothing. A delete file that
+  reaches none of the table's files, being older than they are or of another partition, is not read.
+- **A filter on an Iceberg table with a nested column no longer loses rows.** In a file of several
+  row groups with a struct, list or map before the filtered column, the row groups to skip were
+  chosen by another column's bounds.
+- **A partition field over several columns** (format version 3) keeps its place, so the fields
+  after it prune by their own values.
+- **`lakeleto check --update` keeps the baseline's permissions,** and two that write one baseline at
+  the same time in containers of their own no longer fail: each was process 1, and so gave its
+  temporary file the other's name.
+- **`--out` no longer replaces a device.** `--out /dev/null` or `--out /dev/stdout`, run as root (as
+  in most containers), renamed the finished file over the device, which was then gone for everything
+  else on the machine; run by anyone else it failed. A device or a named pipe is now written to as
+  it is, and `/dev/stdout` is the program's own stdout wherever that goes: with `>> log`, what is in
+  the log stays. A symbolic link is followed, where it was replaced by a file, but for another
+  user's in a folder like `/tmp`, which is refused as Linux refuses it. `check --update` follows a
+  link to its baseline by the same rule, and refuses one that is a device or an open file.
+- **Text a DuckLake catalog keeps in its database keeps its spaces.** Rows not yet written to Parquet,
+  and column defaults, were read with the spaces around a text value cut off.
+
+## [0.7.3] - 2026-12-24
+
+Closes a gap that 0.7.2 left in `--root`, and fixes two things beside it.
+
+### Security
+- **The SQL engine could still read a file outside a server's `--root`, in two cases.** The engine is told a
+  file's path as text, after the path is checked, and could make another path of that text. By `/v1/query`, by
+  a sort or a filter, and by the `query` tool of `lakeleto mcp`, a file outside was read:
+  - where a link in the root led to a file whose path has a name that is not UTF-8, which Linux allows, and a
+    link named as that text, with U+FFFD in it, led outside. It took someone who can create files in the root,
+    and is new in 0.7.2;
+  - where the root's own path begins with a single letter and `|`, as `/c|/data` does: the file of the same
+    name under `/c:/data` was read in its place. This one took only a request.
+
+  From reading the code, a name on Windows that ends in a dot or a space, or has a `:`, was open to the same.
+  Lakeleto now asks the engine which file it would open, and refuses with a `400` unless it is the one that
+  was checked. A file refused so is still read without a sort, a filter or SQL. **Upgrade a server that relies
+  on `--root` from any earlier version.**
+
+### Fixed
+- **SQL finds a file whatever its extension is.** A file with `*`, `?` or `[` in its path and a space in its
+  extension, such as `run[1]/data.part 1`, was answered with "No files found".
+- **Under `--root`, a link to a folder of CSV, TSV or Arrow files reads the files that the link's own name
+  says,** as it does without `--root`. 0.7.2 went by the name of the folder that it leads to, so `current`, a
+  link to `v1.2/`, was answered with "No files found".
+
 ## [0.7.2] - 2026-12-24
 
 A security fix for servers that rely on `--root`, and nothing else.
@@ -2202,8 +2409,7 @@ one pluggable trait.
 - Release scaffolding: `LICENSE` (Apache-2.0), `NOTICE`, `CONTRIBUTING.md` (DCO),
   `SECURITY.md`, `CODE_OF_CONDUCT.md`, and this changelog.
 
-[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.2...HEAD
-[0.7.2]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.1...v0.7.2
+[Unreleased]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.1...HEAD
 [0.7.1]: https://github.com/lucheeseng827/lakeleto/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/lakeleto/compare/v0.5.1...v0.6.0

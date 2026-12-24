@@ -14,6 +14,9 @@ use crate::engine::local::LocalReaderEngine;
 use crate::engine::registry::{EngineRegistry, Need};
 use crate::engine::{Engine, NamedSource, RowStream};
 use crate::error::{EngineError, Result};
+#[cfg(unix)]
+use crate::place::descriptor;
+use crate::place::{NewFile, Place};
 use crate::render::{self, Output};
 use crate::source::{Flatten, Source};
 
@@ -351,6 +354,11 @@ pub enum Cmd {
         /// repeated.
         #[arg(long, value_delimiter = ',', value_name = "NAMES")]
         columns: Vec<String>,
+        /// Keep each data file's sum in this file, and read only the files whose sum is not in it:
+        /// for an Iceberg, Delta or DuckLake table that is digested again and again. It is written when it
+        /// is not there, and after every run.
+        #[arg(long, value_name = "FILE")]
+        state: Option<PathBuf>,
     },
 
     /// The schema variants across the files of a directory of Parquet files, from their footers:
@@ -1157,7 +1165,11 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
             }
         }
         #[cfg(feature = "sql")]
-        Cmd::Checksum { path, columns } => {
+        Cmd::Checksum {
+            path,
+            columns,
+            state,
+        } => {
             // A server caps what a query returns, and the sum of some rows is no checksum.
             if uses_remote(cli) {
                 return Err(EngineError::UnsupportedOperation {
@@ -1169,7 +1181,26 @@ fn run_command(cli: &Cli, record: &mut Record) -> Result<i32> {
                 });
             }
             let source = source_for(cli, path)?;
-            let report = crate::checksum::checksum(&ctx, &engines_for(cli)?, &source, columns)?;
+            let engines = engines_for(cli)?;
+            let report = match state {
+                None => crate::checksum::checksum(&ctx, &engines, &source, columns)?,
+                Some(file) => {
+                    let was = crate::checksum::read_state(file)?;
+                    let (report, now) = crate::checksum::checksum_since(
+                        &ctx,
+                        &engines,
+                        &source,
+                        columns,
+                        was.as_ref(),
+                    )?;
+                    // The numbers are right without it, so they are still printed.
+                    if let Err(e) = crate::checksum::write_state(file, &now) {
+                        eprintln!("lakeleto: {e}");
+                        code = 1;
+                    }
+                    report
+                }
+            };
             let text = match output {
                 Output::Json => {
                     serde_json::to_string_pretty(&report)
@@ -1948,15 +1979,6 @@ fn parse_bytes(s: &str) -> std::result::Result<u64, String> {
         .ok_or_else(|| format!("`{s}` is more bytes than can be counted"))
 }
 
-/// A different 64-bit value on every call, from the random keys std seeds a `HashMap` with: no
-/// crate needed for a name that only has to differ from its neighbours.
-fn random_suffix() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish()
-}
-
 /// `--unpromoted` reads a mart's unpromoted versions on the machine that holds them. A server
 /// never serves one, so a command that serves refuses it, and `--remote-url` reads another
 /// machine's, which its server would refuse.
@@ -2046,26 +2068,49 @@ fn command_name(cmd: &Cmd) -> &'static str {
     }
 }
 
-/// Where a command's output goes: stdout, or `--out`'s file.
+/// Where a command's output goes: stdout, or what `--out` names.
 enum Sink {
     Stdout(std::io::BufWriter<std::io::Stdout>),
-    File(OutFile),
+    File(NewFile),
+    /// A device, a named pipe, or whatever else is there and is no regular file, such as
+    /// `/dev/null`; or a file some process has open, by its descriptor, such as `/dev/stdout`. It
+    /// is written to, as a shell redirect would. Renaming a file over it would take it away from
+    /// everything else that uses it, which root may do.
+    Device(PathBuf, std::io::BufWriter<std::fs::File>),
 }
 
 impl Sink {
-    /// Stdout when `file` is `None`, else a temporary file beside it.
+    /// Stdout when `file` is `None`, else a temporary file beside where it leads, or a device or
+    /// an open file as it is.
     fn open(file: Option<&Path>) -> Result<Sink> {
-        Ok(match file {
-            None => Sink::Stdout(std::io::BufWriter::new(std::io::stdout())),
-            Some(dest) => Sink::File(OutFile::create(dest)?),
-        })
+        let Some(dest) = file else {
+            return Ok(Sink::Stdout(std::io::BufWriter::new(std::io::stdout())));
+        };
+        let mut open = std::fs::OpenOptions::new();
+        let device = match Place::of(dest).map_err(|e| out_error(dest, e))? {
+            #[cfg(unix)]
+            Place::Open(number) => descriptor(number),
+            // What it has written stays, and what is written now comes after it.
+            #[cfg(unix)]
+            Place::OpenElsewhere(at) => open.append(true).open(at),
+            Place::Path(at) => match std::fs::metadata(&at) {
+                Ok(m) if !m.is_file() && !m.is_dir() => open.write(true).open(at),
+                _ => return Ok(Sink::File(NewFile::create("--out", &at)?)),
+            },
+        };
+        let device = device.map_err(|e| out_error(dest, e))?;
+        Ok(Sink::Device(
+            dest.to_path_buf(),
+            std::io::BufWriter::new(device),
+        ))
     }
 
-    /// The command succeeded: flush stdout, or put the file in place.
+    /// The command succeeded: flush stdout or the device, or put the file in place.
     fn finish(self) -> Result<()> {
         match self {
             Sink::Stdout(mut w) => Ok(w.flush()?),
             Sink::File(f) => f.commit(),
+            Sink::Device(dest, mut w) => w.flush().map_err(|e| out_error(&dest, e)),
         }
     }
 }
@@ -2075,6 +2120,7 @@ impl Write for Sink {
         match self {
             Sink::Stdout(w) => w.write(buf),
             Sink::File(f) => f.writer().write(buf),
+            Sink::Device(_, w) => w.write(buf),
         }
     }
 
@@ -2082,149 +2128,14 @@ impl Write for Sink {
         match self {
             Sink::Stdout(w) => w.flush(),
             Sink::File(f) => f.writer().flush(),
+            Sink::Device(_, w) => w.flush(),
         }
     }
 }
 
-/// `--out`'s file, written under a temporary name beside its destination and renamed over it only
-/// when the command succeeds.
-///
-/// A failed run removes the temporary file and leaves the destination as it was, which matters
-/// most for the binary formats: a Parquet file cut off before its footer is not a shorter file but
-/// an unreadable one. Beside the destination because a rename is only atomic within one file
-/// system. A run killed outright (Ctrl-C included, as the CLI has no signal handler) still leaves
-/// the destination as it was, but the hidden temporary file stays behind.
-///
-/// On Unix the temporary file is private (0600) from the moment it exists, and at the rename it
-/// takes the destination's permission bits, as a destination a shell redirect truncates keeps
-/// them: a report made private stays private. A new destination gets what a plain create gives
-/// it. Ownership, ACLs and the setuid, setgid and sticky bits are not carried over.
-struct OutFile {
-    dest: PathBuf,
-    tmp: PathBuf,
-    file: Option<std::io::BufWriter<std::fs::File>>,
-    committed: bool,
-    /// The permission bits a file created plainly here gets, the umask applied: what a
-    /// destination that does not exist yet is given at the rename.
-    #[cfg(unix)]
-    created_mode: u32,
-}
-
-impl OutFile {
-    /// Refuse a directory or a path that names no file, then create the temporary file beside
-    /// `dest`.
-    fn create(dest: &Path) -> Result<OutFile> {
-        OutFile::create_with(dest, random_suffix)
-    }
-
-    /// [`OutFile::create`], drawing each temporary name's suffix from `suffix`, which a test
-    /// chooses.
-    fn create_with(dest: &Path, mut suffix: impl FnMut() -> u64) -> Result<OutFile> {
-        let named = |what: String| EngineError::Other(format!("--out {}: {what}", dest.display()));
-        if dest.is_dir() {
-            return Err(named("is a directory".to_string()));
-        }
-        if dest.file_name().is_none() {
-            return Err(named("names no file".to_string()));
-        }
-        // The process ID alone is not a unique name: a run killed before its rename leaves its file
-        // behind, and in a container lakeleto is PID 1 on every run, so the next run would find
-        // that file and stop. Two containers writing to one volume can both be PID 1 at the same
-        // time, too. So the name carries a random suffix, the file is created exclusively, and a
-        // name already taken is a reason to draw another, never to delete a file that may be in
-        // use. Any other failure, such as a directory that does not exist, is final. The name is
-        // the same length whatever the destination is called, so a destination named as long as
-        // the file system allows still has a temporary name beside it.
-        let mut created = None;
-        for _ in 0..8 {
-            let tmp = dest.with_file_name(format!(
-                ".lakeleto.{}-{:016x}.tmp",
-                std::process::id(),
-                suffix()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-            {
-                Ok(file) => {
-                    created = Some((tmp, file));
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(named(e.to_string())),
-            }
-        }
-        let (tmp, file) = created
-            .ok_or_else(|| named("eight temporary names beside it were all taken".to_string()))?;
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut out = OutFile {
-            dest: dest.to_path_buf(),
-            tmp,
-            file: Some(std::io::BufWriter::new(file)),
-            committed: false,
-            #[cfg(unix)]
-            created_mode: 0,
-        };
-        // Built first, so that if this fails the file is removed as the value drops.
-        #[cfg(unix)]
-        out.make_private().map_err(|e| named(e.to_string()))?;
-        Ok(out)
-    }
-
-    /// Note what a plain create gave the file, then make it private: no one else reads the output
-    /// while it is written, or after a killed run leaves it behind.
-    #[cfg(unix)]
-    fn make_private(&mut self) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let file = self.file.as_ref().expect("made private once").get_ref();
-        let created = file.metadata()?.permissions().mode() & 0o777;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        self.created_mode = created;
-        Ok(())
-    }
-
-    /// Where the output is written until [`OutFile::commit`].
-    fn writer(&mut self) -> &mut std::io::BufWriter<std::fs::File> {
-        self.file
-            .as_mut()
-            .expect("written only before it is committed")
-    }
-
-    /// Flush the file to disk and rename it over the destination.
-    fn commit(mut self) -> Result<()> {
-        let named =
-            |what: String| EngineError::Other(format!("--out {}: {what}", self.dest.display()));
-        let file = self.file.take().expect("committed once");
-        let file = file
-            .into_inner()
-            .map_err(|e| named(e.error().to_string()))?;
-        file.sync_all().map_err(|e| named(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = match std::fs::metadata(&self.dest) {
-                Ok(existing) => existing.permissions().mode() & 0o777,
-                Err(_) => self.created_mode,
-            };
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-                .map_err(|e| named(e.to_string()))?;
-        }
-        // Closed before the rename, which Windows refuses on a file that is still open.
-        drop(file);
-        std::fs::rename(&self.tmp, &self.dest).map_err(|e| named(e.to_string()))?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for OutFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.file.take();
-            let _ = std::fs::remove_file(&self.tmp);
-        }
-    }
+/// What went wrong with `--out`, which it names.
+fn out_error(dest: &Path, what: impl std::fmt::Display) -> EngineError {
+    crate::place::error("--out", dest, what)
 }
 
 /// Canonicalize the optional `--root` confinement dir — it must exist and be a directory, so a
@@ -3430,8 +3341,8 @@ mod tests {
     fn a_temporary_file_already_there_does_not_block_out() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("report.arrow");
-        let first = OutFile::create(&dest).unwrap();
-        let mut second = OutFile::create(&dest).expect("a second temporary name");
+        let first = NewFile::create("--out", &dest).unwrap();
+        let mut second = NewFile::create("--out", &dest).expect("a second temporary name");
         assert_ne!(first.tmp, second.tmp);
         second.writer().write_all(b"rows").unwrap();
         second.commit().unwrap();
@@ -3571,8 +3482,10 @@ mod tests {
         let taken = temp_name(&dest, 7);
         std::fs::write(&taken, b"another run's").unwrap();
         let mut suffixes = [7, 7, 8].into_iter();
-        let mut out = OutFile::create_with(&dest, || suffixes.next().expect("three names at most"))
-            .expect("the third name is free");
+        let mut out = NewFile::create_with("--out", &dest, || {
+            suffixes.next().expect("three names at most")
+        })
+        .expect("the third name is free");
         assert_eq!(suffixes.next(), None, "a name was drawn after a free one");
         assert_eq!(out.tmp, temp_name(&dest, 8));
         out.writer().write_all(b"rows").unwrap();
@@ -3589,7 +3502,7 @@ mod tests {
         let dest = dir.path().join("report.arrow");
         std::fs::write(temp_name(&dest, 7), b"another run's").unwrap();
         let mut drawn = 0;
-        let err = OutFile::create_with(&dest, || {
+        let err = NewFile::create_with("--out", &dest, || {
             drawn += 1;
             7
         })
@@ -3607,7 +3520,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("missing").join("report.arrow");
         let mut drawn = 0;
-        let err = OutFile::create_with(&dest, || {
+        let err = NewFile::create_with("--out", &dest, || {
             drawn += 1;
             7
         })
@@ -3632,7 +3545,7 @@ mod tests {
         // 250 bytes: within the 255 a name may have on Linux, macOS and Windows, and too long for a
         // temporary name made by adding to it.
         let dest = dir.path().join(format!("{}.arrow", "r".repeat(244)));
-        let mut out = OutFile::create(&dest).unwrap();
+        let mut out = NewFile::create("--out", &dest).unwrap();
         assert_eq!(out.tmp.parent(), Some(dir.path()));
         let name = out.tmp.file_name().unwrap().to_str().unwrap();
         assert!(
@@ -3654,13 +3567,151 @@ mod tests {
         sink.write_all(b"a,b\n").unwrap();
         let tmp = match &sink {
             Sink::File(f) => f.tmp.clone(),
-            Sink::Stdout(_) => unreachable!("--out writes a file"),
+            _ => unreachable!("--out writes a file"),
         };
         assert_eq!(std::fs::read(&tmp).unwrap(), b"", "buffered until flushed");
         sink.flush().unwrap();
         assert_eq!(std::fs::read(&tmp).unwrap(), b"a,b\n");
         sink.finish().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"a,b\n");
+    }
+
+    /// What is no regular file is written to and stays what it was: a rename over `/dev/null`, which
+    /// root may make, takes it away from the whole machine. A pipe stands in for it here.
+    #[cfg(unix)]
+    #[test]
+    fn out_writes_to_a_device_and_does_not_replace_it() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        for dest in [&pipe, &link] {
+            let reader = std::thread::spawn({
+                let pipe = pipe.clone();
+                move || std::fs::read(pipe).unwrap()
+            });
+            let mut sink = Sink::open(Some(dest)).unwrap();
+            assert!(matches!(sink, Sink::Device(..)));
+            sink.write_all(b"a,b\n").unwrap();
+            sink.finish().unwrap();
+            assert_eq!(reader.join().unwrap(), b"a,b\n");
+            let kind = std::fs::symlink_metadata(&pipe).unwrap().file_type();
+            assert!(kind.is_fifo());
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let mut null = Sink::open(Some(Path::new("/dev/null"))).unwrap();
+        assert!(matches!(null, Sink::Device(..)));
+        null.write_all(b"rows").unwrap();
+        null.finish().unwrap();
+    }
+
+    /// A link stays a link, and the file it leads to is the one that is replaced, whole, or made.
+    #[cfg(unix)]
+    #[test]
+    fn out_follows_a_symbolic_link() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = elsewhere.path().join("rows.csv");
+        std::fs::write(&real, b"old").unwrap();
+        let link = dir.path().join("latest.csv");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // One that leads there by another, from its own folder.
+        let first = dir.path().join("first.csv");
+        std::os::unix::fs::symlink("latest.csv", &first).unwrap();
+        for (link, old) in [(&link, "old"), (&first, "old"), (&link, ""), (&first, "")] {
+            match old {
+                "" => std::fs::remove_file(&real).unwrap(),
+                old => std::fs::write(&real, old).unwrap(),
+            }
+            let mut sink = Sink::open(Some(link)).unwrap();
+            let Sink::File(out) = &sink else {
+                panic!("{link:?} leads to a file");
+            };
+            assert_eq!(
+                out.tmp.parent(),
+                Some(&*elsewhere.path().canonicalize().unwrap())
+            );
+            sink.write_all(b"new").unwrap();
+            assert_eq!(std::fs::read(&real).unwrap_or_default(), old.as_bytes());
+            sink.finish().unwrap();
+            assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        }
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).unwrap().is_symlink();
+        assert!(is_link(&link) && is_link(&first));
+
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        let why = Sink::open(Some(&a)).err().unwrap().to_string();
+        assert!(why.contains("too many symbolic links"), "{why}");
+        assert!(is_link(&a) && is_link(&b));
+    }
+
+    /// In a folder like `/tmp`, a link that anyone may have made is not followed: root would write
+    /// over whatever it leads to. Only root can make another user's link, so nothing is tried when
+    /// the tests are run by anyone else.
+    #[cfg(unix)]
+    #[test]
+    fn out_does_not_follow_another_users_link_where_anyone_can_make_one() {
+        use std::os::unix::fs::{lchown, symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, real) = (dir.path().join("shared"), dir.path().join("real.csv"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let link = shared.join("report.csv");
+        symlink(&real, &link).unwrap();
+        let nobody = Some(65_534);
+        if lchown(&link, nobody, None).is_err() {
+            return;
+        }
+        let mode =
+            |bits| std::fs::set_permissions(&shared, PermissionsExt::from_mode(bits)).unwrap();
+        mode(0o1777);
+        let why = Sink::open(Some(&link)).err().unwrap().to_string();
+        assert!(why.contains("another user's symbolic link"), "{why}");
+        assert_eq!(std::fs::read(&real).unwrap(), b"old");
+
+        let follows =
+            || matches!(Sink::open(Some(&link)), Ok(Sink::File(f)) if f.dest.ends_with("real.csv"));
+        for bits in [0o755, 0o777] {
+            mode(bits);
+            assert!(follows(), "{bits:o} is not that of a folder like `/tmp`");
+        }
+        mode(0o1777);
+        lchown(&shared, nobody, None).unwrap();
+        assert!(follows(), "the folder is its owner's");
+        lchown(&shared, Some(1), None).unwrap();
+        assert!(!follows());
+        lchown(&link, Some(0), None).unwrap();
+        assert!(follows(), "it is the runner's own");
+    }
+
+    /// A descriptor of this process is known by any of its names, and another process's for what it
+    /// is.
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_is_known_by_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("stdout");
+        std::os::unix::fs::symlink("/dev/fd/1", &link).unwrap();
+        let place = |p: &Path| Place::of(p).unwrap();
+        for own in [Path::new("/dev/stdout"), Path::new("/dev/fd/1"), &link] {
+            assert_eq!(place(own), Place::Open(1), "{own:?}");
+        }
+        let digits = dir.path().join("1");
+        assert_eq!(place(&digits), Place::Path(digits.clone()));
+        #[cfg(target_os = "linux")]
+        {
+            let parent = PathBuf::from(format!(
+                "/proc/{}/fd/1",
+                std::os::unix::process::parent_id()
+            ));
+            assert_eq!(place(&parent), Place::OpenElsewhere(parent.clone()));
+        }
+        assert!(descriptor(i32::MAX).is_err() && descriptor(-1).is_err());
     }
 
     /// `--out` keeps a destination's permission bits, so a report made private stays private and
@@ -3679,7 +3730,7 @@ mod tests {
         let report = dir.path().join("report.arrow");
         std::fs::write(&report, b"old").unwrap();
         set(&report, 0o600);
-        let mut out = OutFile::create(&report).unwrap();
+        let mut out = NewFile::create("--out", &report).unwrap();
         assert_eq!(mode(&out.tmp), 0o600, "private while it is written");
         out.writer().write_all(b"new").unwrap();
         out.commit().unwrap();
@@ -3687,13 +3738,13 @@ mod tests {
         assert_eq!(mode(&report), 0o600, "a private report stays private");
 
         set(&report, 0o640);
-        OutFile::create(&report).unwrap().commit().unwrap();
+        NewFile::create("--out", &report).unwrap().commit().unwrap();
         assert_eq!(mode(&report), 0o640, "kept, not tightened");
 
         let plain = dir.path().join("plain");
         std::fs::File::create(&plain).unwrap();
         let fresh = dir.path().join("fresh.arrow");
-        OutFile::create(&fresh).unwrap().commit().unwrap();
+        NewFile::create("--out", &fresh).unwrap().commit().unwrap();
         assert_eq!(
             mode(&fresh),
             mode(&plain),

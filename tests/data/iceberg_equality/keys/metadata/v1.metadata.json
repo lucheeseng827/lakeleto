@@ -1,0 +1,134 @@
+{
+ "format-version": 3,
+ "table-uuid": "9a95d195-092f-41c0-bae5-285d4ba0e9a4",
+ "location": ".",
+ "last-sequence-number": 4,
+ "last-updated-ms": 1796271301685,
+ "last-column-id": 4,
+ "current-schema-id": 1,
+ "schemas": [
+  {
+   "type": "struct",
+   "schema-id": 0,
+   "fields": [
+    {
+     "id": 1,
+     "name": "sku",
+     "required": true,
+     "type": "string"
+    },
+    {
+     "id": 2,
+     "name": "region",
+     "required": false,
+     "type": "string"
+    },
+    {
+     "id": 3,
+     "name": "qty",
+     "required": false,
+     "type": "int"
+    }
+   ]
+  },
+  {
+   "type": "struct",
+   "schema-id": 1,
+   "fields": [
+    {
+     "id": 1,
+     "name": "sku",
+     "required": true,
+     "type": "string"
+    },
+    {
+     "id": 2,
+     "name": "region",
+     "required": false,
+     "type": "string"
+    },
+    {
+     "id": 3,
+     "name": "qty",
+     "required": false,
+     "type": "int"
+    },
+    {
+     "id": 4,
+     "name": "tier",
+     "required": false,
+     "type": "string",
+     "initial-default": "std",
+     "write-default": "std"
+    }
+   ]
+  }
+ ],
+ "default-spec-id": 0,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": [
+    {
+     "name": "region",
+     "transform": "identity",
+     "source-id": 2,
+     "field-id": 1000
+    }
+   ]
+  }
+ ],
+ "last-partition-id": 1000,
+ "default-sort-order-id": 0,
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "properties": {
+  "write.parquet.compression-codec": "snappy"
+ },
+ "current-snapshot-id": 1038758894911048478,
+ "next-row-id": 6,
+ "refs": {
+  "main": {
+   "snapshot-id": 1038758894911048478,
+   "type": "branch"
+  }
+ },
+ "snapshots": [
+  {
+   "sequence-number": 4,
+   "snapshot-id": 1038758894911048478,
+   "parent-snapshot-id": 6223455448577134690,
+   "timestamp-ms": 1796271301685,
+   "summary": {
+    "operation": "delete",
+    "manifests-created": "1",
+    "manifests-kept": "3",
+    "manifests-replaced": "0",
+    "added-equality-delete-files": "1",
+    "added-delete-files": "1",
+    "added-files-size": "709",
+    "added-equality-deletes": "2",
+    "changed-partition-count": "1",
+    "total-records": "6",
+    "total-files-size": "3979",
+    "total-data-files": "3",
+    "total-delete-files": "2",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "3",
+    "iceberg-version": "Apache Iceberg 1.12.0 (commit 212aa894e919ff9fdf89160da4aadcbe6858ac01)"
+   },
+   "manifest-list": "./metadata/snap-1038758894911048478-1-c8de3a0e-c0dc-4dea-a418-a1e9fa8b1d12.avro",
+   "schema-id": 1,
+   "first-row-id": 6,
+   "added-rows": 0
+  }
+ ],
+ "statistics": [],
+ "partition-statistics": [],
+ "snapshot-log": [],
+ "metadata-log": []
+}

@@ -26,6 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
+use arrow_schema::{DataType, Field, TimeUnit};
 use serde::{Deserialize, Serialize};
 
 use crate::context::RequestContext;
@@ -93,6 +94,10 @@ pub struct Fingerprint {
     /// snapshot, a Delta table's latest commit, a file's modification time.
     #[serde(default)]
     pub updated_ms: Option<i64>,
+    /// Whether every type in `columns` is the table's own. Lakeleto 0.7.1 and older, which do not say,
+    /// gave a nested column of an Iceberg table the type its first data file has it in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub table_types: bool,
 }
 
 /// A gate, by the name the report gives it.
@@ -300,6 +305,7 @@ pub fn measure(
                 files: None,
                 bytes: None,
                 updated_ms: None,
+                table_types: true,
             },
             engine: reader.name().to_string(),
             notes: Vec::new(),
@@ -373,6 +379,7 @@ pub fn measure(
             files: seen.files,
             bytes: seen.bytes,
             updated_ms: seen.updated_ms,
+            table_types: true,
         },
         engine,
         notes,
@@ -481,38 +488,16 @@ pub fn read_baseline(path: &Path, missing_ok: bool) -> Result<Option<Fingerprint
         .map_err(|e| bad(e.to_string()))
 }
 
-/// Write `fingerprint` to `path` whole or not at all: into a file beside it, synced to disk, then
-/// renamed over it, so a reader never finds half a baseline and a failed write leaves the old one.
-/// The directories it is in are made when they are missing.
+/// Write `fingerprint` to `path` whole or not at all, with the directories it is in.
 ///
 /// # Errors
 ///
-/// Whatever writing or renaming fails with.
+/// Whatever writing fails with; a path that is there and is no file, such as `/dev/null`, and a link
+/// that is not followed ([`crate::place`]).
 pub fn write_baseline(path: &Path, fingerprint: &Fingerprint) -> Result<()> {
-    let mut text = serde_json::to_string_pretty(fingerprint)
+    let text = serde_json::to_string_pretty(fingerprint)
         .map_err(|e| EngineError::Other(format!("writing the baseline: {e}")))?;
-    text.push('\n');
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "baseline".to_string());
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let written = (|| {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        // On disk before it takes the baseline's name: a crash never leaves an empty baseline.
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(e.into());
-    }
-    Ok(())
+    crate::place::replace(path, &(text + "\n"), "the baseline")
 }
 
 // ---- the gates ------------------------------------------------------------------------------
@@ -529,7 +514,7 @@ pub fn judge(
     let mut gates = Vec::with_capacity(5);
     let schema = match baseline {
         Some(base) => {
-            let schema = compare_schemas(&base.columns, &measured.columns);
+            let schema = compare_schemas(&baseline_columns(base, measured), &measured.columns);
             gates.push(schema_gate(&schema));
             gates.push(row_gate(base.rows, measured.rows, limits.max_row_drop_pct));
             gates.push(null_gate(base, measured, limits.max_null_rise_points));
@@ -570,6 +555,106 @@ pub fn overall(gates: &[Gate]) -> Status {
         .filter(|s| *s != Status::Skipped)
         .max()
         .unwrap_or(Status::Pass)
+}
+
+/// The columns of `base`, to hold `measured`'s against. A baseline that has not the table's own types
+/// ([`Fingerprint::table_types`]) has a nested column of an Iceberg table's as its first data file
+/// does, and where a file of the one type is a file of the other that is no change to the table. A
+/// field of another id is another field, whatever it is called.
+fn baseline_columns(base: &Fingerprint, measured: &Fingerprint) -> Vec<ColumnSchema> {
+    let mut columns = base.columns.clone();
+    if base.format == "iceberg" && !base.table_types {
+        for column in &mut columns {
+            let now = measured.columns.iter().find(|c| c.name == column.name);
+            let same = |now: &&ColumnSchema| {
+                let (was, is) = (type_in(&column.data_type), type_in(&now.data_type));
+                was.zip(is).is_some_and(|((was, ids), (is, own))| {
+                    is.is_nested() && is_in(&was, &is) && (ids.is_empty() || ids == own)
+                })
+            };
+            if let Some(now) = now.filter(same) {
+                column.data_type = now.data_type.clone();
+            }
+        }
+    }
+    columns
+}
+
+/// The type that a fingerprint has as `text`, and by themselves the ids of the fields inside it that
+/// have one, in their order: Arrow writes a field's metadata there and does not read it back. Nor
+/// does it a name with a quote in it, so the names are in hex here, which are as equal or not. `None`
+/// when Arrow does not read the rest.
+fn type_in(text: &str) -> Option<(DataType, Vec<&str>)> {
+    /// What is quoted at the start of `text`, and what comes after it.
+    fn quoted(text: &str) -> Option<(&str, &str)> {
+        let text = text.strip_prefix('"')?;
+        let mut escaped = false;
+        let end = text.find(|c| {
+            let ends = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        })?;
+        Some((&text[..end], &text[end + 1..]))
+    }
+    let (mut plain, mut ids, mut rest) = (String::new(), Vec::new(), text);
+    while let Some(next) = rest.chars().next() {
+        if let Some((name, after)) = quoted(rest) {
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            plain.push_str(&format!("\"{hex}\""));
+            rest = after;
+        } else if let Some(mut metadata) = rest.strip_prefix(", metadata: {") {
+            let mut before = "";
+            while !metadata.starts_with('}') {
+                metadata = match quoted(metadata) {
+                    Some((text, after)) => {
+                        if before == parquet::arrow::PARQUET_FIELD_ID_META_KEY {
+                            ids.push(text);
+                        }
+                        before = text;
+                        after
+                    }
+                    None => &metadata[metadata.chars().next()?.len_utf8()..],
+                };
+            }
+            rest = &metadata[1..];
+        } else {
+            plain.push(next);
+            rest = &rest[next.len_utf8()..];
+        }
+    }
+    Some((plain.parse().ok()?, ids))
+}
+
+/// Whether a file has what a table has as the type `table` in the type `file`: with text, bytes and
+/// lists in another of Arrow's layouts of them, text not said to be text, a time or a timestamp in
+/// another unit, UTC by another name of it, and an old 96-bit timestamp, which says of neither; and
+/// what Parquet has to call a list's element and a map's entries by the writer's own names.
+fn is_in(file: &DataType, table: &DataType) -> bool {
+    use DataType::*;
+    let field = |file: &Field, table: &Field| {
+        file.is_nullable() == table.is_nullable() && is_in(file.data_type(), table.data_type())
+    };
+    match (file, table) {
+        (Dictionary(_, values), table) => is_in(values, table),
+        (LargeBinary | BinaryView | FixedSizeBinary(_), Binary) => true,
+        (LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView, Utf8) => true,
+        (Timestamp(TimeUnit::Nanosecond, None), Timestamp(..)) => true,
+        (Timestamp(_, was), Timestamp(_, is)) => was.is_some() == is.is_some(),
+        (Time32(_) | Time64(_), Time64(_)) => true,
+        (List(was) | LargeList(was) | FixedSizeList(was, _), List(is))
+        | (ListView(was) | LargeListView(was), List(is)) => field(was, is),
+        (Map(was, _), Map(is, _)) => match (was.data_type(), is.data_type()) {
+            (Struct(was), Struct(is)) => {
+                was.len() == is.len() && was.iter().zip(is).all(|(was, is)| field(was, is))
+            }
+            _ => false,
+        },
+        (Struct(was), Struct(is)) => {
+            was.len() == is.len()
+                && (was.iter().zip(is)).all(|(was, is)| was.name() == is.name() && field(was, is))
+        }
+        (file, table) => file == table,
+    }
 }
 
 fn schema_gate(schema: &SchemaDiff) -> Gate {
@@ -1518,6 +1603,8 @@ pub fn render_junit(report: &CheckReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -1632,6 +1719,227 @@ mod tests {
             files,
             bytes: None,
             updated_ms,
+            table_types: false,
+        }
+    }
+
+    /// A baseline that is no file is refused and stays what it is: a rename over it, which root may
+    /// make, would put a file in its place.
+    #[test]
+    fn a_baseline_is_not_written_over_what_is_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (place, print) = (dir.path().join("base.json"), fingerprint(None, None));
+        std::fs::create_dir(&place).unwrap();
+        let why = write_baseline(&place, &print).unwrap_err().to_string();
+        assert!(why.contains("is there, and is not a file"), "{why}");
+        assert!(place.is_dir());
+        #[cfg(unix)]
+        {
+            let null = dir.path().join("null");
+            std::os::unix::fs::symlink("/dev/null", &null).unwrap();
+            assert!(write_baseline(&null, &print).is_err());
+            assert!(std::fs::symlink_metadata(&null).unwrap().is_symlink());
+            // A link to a file stays one, as `/dev/stdin` has to.
+            let (real, link) = (dir.path().join("real.json"), dir.path().join("link"));
+            std::fs::write(&real, "old").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            write_baseline(&link, &print).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(std::fs::read(&real).unwrap().starts_with(b"{"));
+            // One to where nothing is yet is followed too, and an open file's is no place for one,
+            // be the file still in its folder or not.
+            let next = dir.path().join("next.json");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&next, &link).unwrap();
+            write_baseline(&link, &print).unwrap();
+            assert!(next.is_file());
+            std::fs::remove_file(&link).unwrap();
+            let gone = std::fs::File::open(&next).unwrap();
+            std::fs::remove_file(&next).unwrap();
+            let open = format!("/dev/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&gone));
+            std::os::unix::fs::symlink(open, &link).unwrap();
+            assert!(write_baseline(&link, &print).is_err());
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
+        std::fs::remove_dir(&place).unwrap();
+        write_baseline(&place, &print).unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            if cfg!(unix) { 4 } else { 1 }
+        );
+    }
+
+    /// A baseline from before an Iceberg table's nested types were its own is of the same table; one
+    /// of another table's types, or in another format, is held to the letter.
+    #[test]
+    fn a_nested_iceberg_type_is_the_same_as_in_an_older_baseline() {
+        let of = |format: &str, ty: &str| Fingerprint {
+            format: format.to_string(),
+            columns: vec![ColumnSchema {
+                name: "st".to_string(),
+                data_type: ty.to_string(),
+                nullable: true,
+            }],
+            ..fingerprint(None, None)
+        };
+        let status = |base: Fingerprint, now: Fingerprint| {
+            judge(&now, Some(&base), &Limits::default(), 0, "").0[0].status
+        };
+        let id = |of: Field, id: &str| {
+            of.with_metadata([("PARQUET:field_id".to_string(), id.to_string())].into())
+        };
+        let list = |of: DataType, name: &str| Field::new(name, of, true);
+        let time = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let (micro, nano) = (TimeUnit::Microsecond, TimeUnit::Nanosecond);
+        let map = |entries: &str, value: DataType| {
+            let pair = vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", value, true),
+            ];
+            let entries = Field::new(entries, DataType::Struct(pair.into()), false);
+            DataType::Map(Arc::new(entries), false)
+        };
+        // A name that reads like what is around it.
+        let odd = r#"a", metadata: {"b": "c"}, "\"#;
+        let of_struct = |b: DataType, c: DataType, ids: bool| {
+            let fields = [("b", b), (odd, c)].map(|(name, ty)| {
+                let field = Field::new(name, ty, true);
+                if ids {
+                    id(field, name)
+                } else {
+                    field
+                }
+            });
+            DataType::Struct(fields.to_vec().into())
+        };
+        let table = of_struct(
+            DataType::List(id(list(DataType::Utf8, "element"), "6").into()),
+            DataType::Binary,
+            true,
+        );
+        for (was, is) in [
+            (
+                of_struct(
+                    DataType::LargeList(list(DataType::LargeUtf8, "item").into()),
+                    DataType::LargeBinary,
+                    false,
+                ),
+                table.clone(),
+            ),
+            (table.clone(), table.clone()),
+            (
+                map("entries", time(nano, Some("UTC"))),
+                map("key_value", time(micro, Some("+00:00"))),
+            ),
+            // An old 96-bit timestamp is never said to be in UTC.
+            (
+                map("entries", time(nano, None)),
+                map("entries", time(micro, Some("+00:00"))),
+            ),
+            (
+                map("entries", time(nano, Some("UTC"))),
+                map("entries", time(nano, Some("+00:00"))),
+            ),
+            (
+                of_struct(
+                    DataType::Dictionary(DataType::Int32.into(), DataType::LargeUtf8.into()),
+                    DataType::Time32(TimeUnit::Millisecond),
+                    true,
+                ),
+                of_struct(DataType::Utf8, DataType::Time64(micro), true),
+            ),
+            (
+                of_struct(
+                    DataType::FixedSizeList(list(DataType::Utf8View, "item").into(), 2),
+                    DataType::BinaryView,
+                    true,
+                ),
+                of_struct(
+                    DataType::List(list(DataType::Utf8, "element").into()),
+                    DataType::Binary,
+                    true,
+                ),
+            ),
+            (
+                of_struct(DataType::FixedSizeBinary(3), DataType::Int64, true),
+                of_struct(DataType::Binary, DataType::Int64, true),
+            ),
+            (
+                of_struct(DataType::Binary, DataType::Int64, true),
+                of_struct(DataType::Utf8, DataType::Int64, true),
+            ),
+        ] {
+            let (was, is) = (was.to_string(), is.to_string());
+            assert_eq!(
+                status(of("iceberg", &was), of("iceberg", &is)),
+                Status::Pass,
+                "{was} {is}"
+            );
+            if was != is {
+                // Only a file of Iceberg's has a type besides the table's, and a baseline from now
+                // on has the table's.
+                assert_eq!(
+                    status(of("parquet", &was), of("parquet", &is)),
+                    Status::Fail
+                );
+                let now = Fingerprint {
+                    table_types: true,
+                    ..of("iceberg", &was)
+                };
+                assert_eq!(status(now, of("iceberg", &is)), Status::Fail, "{was} {is}");
+            }
+        }
+        let of_table = |b, c| of_struct(b, c, true);
+        let one_field = DataType::Struct(vec![Field::new("b", DataType::Utf8, true)].into());
+        let renamed = table.to_string().replacen("\"b\"", "\"d\"", 1);
+        // One dropped, and another added by its name: every value of it is gone.
+        let another = |of: &DataType| {
+            let of = of.to_string();
+            assert!(of.contains(r#""PARQUET:field_id": "6""#), "{of}");
+            of.replace(r#""PARQUET:field_id": "6""#, r#""PARQUET:field_id": "7""#)
+        };
+        let as_written = of_struct(
+            DataType::LargeList(id(list(DataType::LargeUtf8, "item"), "6").into()),
+            DataType::LargeBinary,
+            true,
+        );
+        assert_eq!(
+            status(
+                of("iceberg", &as_written.to_string()),
+                of("iceberg", &table.to_string())
+            ),
+            Status::Pass
+        );
+        for (was, is) in [
+            (
+                table.to_string(),
+                of_table(DataType::Utf8, DataType::Binary).to_string(),
+            ),
+            (table.to_string(), one_field.to_string()),
+            (table.to_string(), renamed),
+            (table.to_string(), another(&table)),
+            (another(&as_written), table.to_string()),
+            (
+                map("entries", DataType::Int32).to_string(),
+                map("entries", DataType::Int64).to_string(),
+            ),
+            // Another meaning, and not another unit.
+            (
+                map("entries", time(micro, None)).to_string(),
+                map("entries", time(micro, Some("+00:00"))).to_string(),
+            ),
+            (
+                map("entries", time(nano, Some("UTC"))).to_string(),
+                map("entries", time(micro, None)).to_string(),
+            ),
+            // What is not nested was the table's own all along.
+            ("LargeUtf8".to_string(), "Utf8".to_string()),
+        ] {
+            assert_eq!(
+                status(of("iceberg", &was), of("iceberg", &is)),
+                Status::Fail,
+                "{was} {is}"
+            );
         }
     }
 

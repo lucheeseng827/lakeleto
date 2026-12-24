@@ -87,9 +87,37 @@
 //!   first rows, and said nothing. This holds for the server's own tables: through
 //!   `--remote-url` the export is the far server's, whole or refused as that server's protocol
 //!   says.
+//! - `1.15` — a workspace save can name the version it replaces. `GET /v1/workspaces/{id}`
+//!   and a `PUT` of it answer with an `ETag`, the document's `updated_at_ms` in double quotes,
+//!   and a save now moves `updated_at_ms` strictly forward. A `PUT` carrying that tag in
+//!   `If-Match` is taken only while the workspace is still at it. Otherwise it is a `409` that
+//!   writes nothing, with `{ "error", "current" }`: the document as it now is, and its `ETag`.
+//!   An `If-Match` that is not an entity tag of that form (or `*`) is a `400`. A `PUT` with no
+//!   `If-Match` is taken as before, so the last writer wins; a server before `1.15` ignores
+//!   the header and does the same. A server that keeps its workspaces on another
+//!   (`--workspace-remote`) passes the precondition on, and it holds only if that one is at
+//!   `1.15` too.
+//! - `1.16` — open tabs are each caller's own. `GET /v1/workspaces/{id}/tabs` answers
+//!   `{ "tabs", "updated_at_ms" }` with an `ETag`: the caller's tabs for that workspace, or
+//!   `"tabs": null` at version `0` for a caller who has saved none. `PUT` of `{ "tabs": [...] }`
+//!   replaces them, under `If-Match` as a workspace save is (`409` with `{ "error", "current" }`).
+//!   Neither touches the workspace document or its version, and the document's own `tabs` is
+//!   kept as it is given, for clients from before. A server that tells no caller from another
+//!   keeps one set per workspace. A store that keeps none answers `501`, and a server before
+//!   `1.16` a `404`: either way a client keeps its tabs in the document. An export's
+//!   `workspace.tabs` is the caller's own, where they are kept, and an import makes a bundle's
+//!   the importer's own, leaving the new document's empty.
+//! - `1.17` — a workspace has notes: `notes`, a list of
+//!   `{ id, title, body_md, folder?, pinned?, created_at_ms, updated_at_ms }`, where `body_md`
+//!   is Markdown the server keeps as given and never reads. A `PUT` whose document has no
+//!   `notes` key keeps the notes there are (it is from a client that does not know them); one
+//!   with `"notes": []` removes them. A note's other fields are kept as they come. A bundle
+//!   of a workspace with notes is `bundle_version` 2, which an older Lakeleto refuses to
+//!   import; one without is still 1. A server that knows its callers states the one asking as
+//!   `caller` in `GET /v1/engines`, opaque and told to them alone.
 
 /// The `/v1` contract this build speaks.
-pub const PROTOCOL_VERSION: &str = "1.14";
+pub const PROTOCOL_VERSION: &str = "1.17";
 
 /// The response header `GET /v1/export` adds when the exported view is a version of a mart
 /// (`Lakeleto-Mart`): which version, and where it stands, as an
@@ -579,7 +607,7 @@ mod tests {
 
     #[test]
     fn versions_are_major_dot_minor_and_compatible_within_a_major() {
-        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 14)));
+        assert_eq!(parse(PROTOCOL_VERSION), Some((1, 17)));
         assert_eq!(parse(" 1.7 "), Some((1, 7)));
         for bad in ["1", "1.x", "v1.0", "", "1.0.0"] {
             assert_eq!(parse(bad), None, "{bad}");

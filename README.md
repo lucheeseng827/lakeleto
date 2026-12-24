@@ -14,7 +14,7 @@ locked-down CI runner. (`.tsv` is read tab-delimited; `--format tsv` forces it f
 [![Image size](https://img.shields.io/docker/image-size/mancube/lakeleto?sort=semver&label=image)](https://hub.docker.com/r/mancube/lakeleto)
 [![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-informational)](https://github.com/lucheeseng827/lakeleto/releases)
 
-**Status: released.** The current release is **0.7.2** (2026-12-24). Each tagged release
+**Status: released.** The current release is **0.7.3** (2026-12-24). Each tagged release
 publishes:
 - signed binaries for Linux (musl, `x86_64` and `aarch64`), macOS (`x86_64` and `aarch64`) and
   Windows (`x86_64`), a macOS `.dmg` and a Windows `.msi`, with `SHA256SUMS` and an SBOM, on the
@@ -366,7 +366,7 @@ These are the routes the grid and an agent use most. [CONFIG.md](docs/CONFIG.md#
 lists every one, among them `GET /v1/files`, `GET /v1/lineage`, `GET /v1/diff`, `GET /v1/drift` and
 the mart and workspace routes.
 
-Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.14` today), as
+Every response names the contract it speaks in an `X-Lakeleto-Protocol` header (`1.17` today), as
 `/v1/engines` does in its `protocol` field. A minor version only adds; a change that would break a
 client would be served under `/v2`. See [CONFIG.md](docs/CONFIG.md#the-protocol-version-and-v1engines).
 
@@ -532,7 +532,7 @@ read only through `dyn Engine`:
 | `DataFusionEngine` | `sql` | Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text streamed through the local reader; Iceberg, Delta and Parquet directories through it, a data file at a time | ✅ (read-only) | the SQL power engine |
 | `DatabaseEngine` | `sqlite` / `postgres` / `mysql` | a database's tables (`sqlite://`, `postgres://`, `mysql://`) | ✅ (read-only, the database's own SQL) | live databases; sort, filter and paging pushed into the database |
 | `RemoteEngine` | `remote` | the server's, from `GET /v1/engines` | the server's | the **Lakeleto Cloud** seam |
-| Iceberg reader | `iceberg` | Iceberg | — | self-contained (metadata + Avro manifests → Parquet); merge-on-read **positional + equality deletes** (scoped by sequence number, and by partition where the reader can prove two partitions differ; on a table with more than one partition spec, or with null or undecodable partition values, a delete applies anyway and can over-delete), compressed manifests, **schema evolution** (field-id match/cast/null-fill), **statistics/partition pruning** (skip files by manifest bounds) |
+| Iceberg reader | `iceberg` | Iceberg | — | self-contained (metadata + Avro manifests → Parquet); merge-on-read **positional + equality deletes** (scoped by sequence number and partition; where a manifest leaves a file's partition spec unsaid on a table that has had several, a delete applies anyway and can over-delete), compressed manifests, **schema evolution** (columns, and the fields inside a struct, a list or a map, matched by field id and read in the current schema's types; one a file leaves out taken from its identity partition, the table's name mapping, its v3 initial default (a list's or a map's is refused), or null), **statistics/partition pruning** (skip files by manifest bounds) |
 | Delta reader | `delta` | Delta Lake, on disk, or in an object store with `object-store` | — | self-contained: replays `_delta_log` from its newest checkpoint (single-file or multi-part; V2 checkpoints are refused) through the commits after it (add/remove, latest schema, partition values); in a store, the log and checkpoint are read through it and the data files by ranged requests, with nothing copied to disk |
 | Data contracts | `contracts` | — | — | `check --contract`: every row against an ODCS or Covenant contract, with Covenant's validator in process; brings `sql`, whose engine streams the rows |
 | Flight SQL server | `flight` | the declared tables | ✅ (read-only, the SQL engine) | `lakeleto flight`: ADBC (Python, R, Go, Java), JDBC tools and notebooks query the tables named on its command line ([details](docs/CONFIG.md#flight-sql-server)) |

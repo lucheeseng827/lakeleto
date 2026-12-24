@@ -1,0 +1,106 @@
+{
+ "format-version": 2,
+ "table-uuid": "7f3b9664-04b8-4eaa-88fe-5f63c40e35cb",
+ "location": ".",
+ "last-sequence-number": 3,
+ "last-updated-ms": 1796275657781,
+ "last-column-id": 2,
+ "current-schema-id": 1,
+ "schemas": [
+  {
+   "type": "struct",
+   "schema-id": 0,
+   "fields": [
+    {
+     "id": 1,
+     "name": "n",
+     "required": true,
+     "type": "int"
+    },
+    {
+     "id": 2,
+     "name": "v",
+     "required": false,
+     "type": "string"
+    }
+   ]
+  },
+  {
+   "type": "struct",
+   "schema-id": 1,
+   "fields": [
+    {
+     "id": 1,
+     "name": "n",
+     "required": true,
+     "type": "long"
+    },
+    {
+     "id": 2,
+     "name": "v",
+     "required": false,
+     "type": "string"
+    }
+   ]
+  }
+ ],
+ "default-spec-id": 0,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": []
+  }
+ ],
+ "last-partition-id": 999,
+ "default-sort-order-id": 0,
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "properties": {
+  "write.parquet.compression-codec": "snappy"
+ },
+ "current-snapshot-id": 3271593960898563763,
+ "refs": {
+  "main": {
+   "snapshot-id": 3271593960898563763,
+   "type": "branch"
+  }
+ },
+ "snapshots": [
+  {
+   "sequence-number": 3,
+   "snapshot-id": 3271593960898563763,
+   "parent-snapshot-id": 7666629042209318257,
+   "timestamp-ms": 1796275657780,
+   "summary": {
+    "operation": "overwrite",
+    "manifests-created": "2",
+    "manifests-kept": "3",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-equality-delete-files": "1",
+    "added-delete-files": "1",
+    "added-records": "1",
+    "added-files-size": "1019",
+    "added-equality-deletes": "2",
+    "changed-partition-count": "1",
+    "total-records": "7",
+    "total-files-size": "2711",
+    "total-data-files": "3",
+    "total-delete-files": "2",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "3",
+    "iceberg-version": "Apache Iceberg 1.12.0 (commit 212aa894e919ff9fdf89160da4aadcbe6858ac01)"
+   },
+   "manifest-list": "./metadata/snap-3271593960898563763-1-00c52545-1c92-4a09-a0b0-6981a1eadb3e.avro",
+   "schema-id": 1
+  }
+ ],
+ "statistics": [],
+ "partition-statistics": [],
+ "snapshot-log": [],
+ "metadata-log": []
+}
