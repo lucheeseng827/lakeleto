@@ -243,17 +243,6 @@ impl FormatReader for Transcoder {
         self.with(input, |input| super::json::JSON.schema(input, opts))
     }
 
-    fn whole_schema(
-        &self,
-        ctx: &RequestContext,
-        input: Input<'_>,
-        opts: &ReadOptions<'_>,
-    ) -> Result<SchemaRef> {
-        self.with(input, |input| {
-            super::json::JSON.whole_schema(ctx, input, opts)
-        })
-    }
-
     fn read(
         &self,
         ctx: &RequestContext,

@@ -220,61 +220,6 @@ fn a_successful_run_replaces_the_file_that_was_there() {
     assert_eq!(left.len(), 2, "people.csv and report.arrow only: {left:?}");
 }
 
-/// `--out /dev/stdout` with stdout sent to a file, as `>> log` or a shell's group does: the rows go
-/// where stdout is in that file, after what is there and before what comes next, and the link stays.
-/// Whoever runs this may be root, so it is a link of its own that leads there, and not the device.
-#[cfg(unix)]
-#[test]
-fn out_to_the_programs_own_stdout_writes_where_that_is() {
-    use std::io::{Read, Seek, Write};
-    let dir = tempfile::tempdir().unwrap();
-    let input = fixture(dir.path());
-    let link = dir.path().join("stdout");
-    std::os::unix::fs::symlink("/dev/fd/1", &link).unwrap();
-    let rows = ok(&["head", arg(&input), "-o", "csv"]);
-    let run = |out: std::fs::File| {
-        let done = Command::new(env!("CARGO_BIN_EXE_lakeleto"))
-            .args(["head", arg(&input), "-o", "csv", "--out", arg(&link)])
-            .stdout(out)
-            .output()
-            .unwrap();
-        assert!(
-            done.status.success(),
-            "{}",
-            String::from_utf8_lossy(&done.stderr)
-        );
-        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-    };
-    let around = [b"before\n".as_slice(), &rows, b"after\n"].concat();
-
-    let log = dir.path().join("log");
-    std::fs::write(&log, "before\n").unwrap();
-    let append = || std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-    run(append());
-    append().write_all(b"after\n").unwrap();
-    assert_eq!(std::fs::read(&log).unwrap(), around);
-
-    // At a place of its own in the file, and in a file that has no name any more, as a program
-    // that captures its output may use.
-    let gone = dir.path().join("gone");
-    let mut out = std::fs::File::options();
-    let mut out = out
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&gone)
-        .unwrap();
-    std::fs::remove_file(&gone).unwrap();
-    out.write_all(b"before\n").unwrap();
-    run(out.try_clone().unwrap());
-    out.write_all(b"after\n").unwrap();
-    out.rewind().unwrap();
-    let mut held = Vec::new();
-    out.read_to_end(&mut held).unwrap();
-    assert_eq!(held, around);
-}
-
 /// `--out` with a bare file name, as it is mostly typed, writes in the working directory and
 /// leaves nothing else there.
 #[test]

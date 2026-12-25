@@ -289,8 +289,6 @@ mod tests {
                 files: Some(1),
                 bytes: Some(100),
                 updated_ms: Some(taken_ms - 1000),
-                table_types: true,
-                int96_micros: true,
             },
             baseline_path: None,
             baseline: None,

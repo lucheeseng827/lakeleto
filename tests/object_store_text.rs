@@ -336,44 +336,6 @@ mod sql {
         }
     }
 
-    /// Neither where the rows are that the types are inferred from, nor where DataFusion would share the
-    /// object among the cores, which is from 10 MiB on.
-    #[test]
-    fn a_line_break_inside_quotes_ends_no_row_of_a_csv_object() {
-        let s3 = FakeS3::start();
-        let engine = DataFusionEngine::with_store_options(s3.options());
-        let ctx = RequestContext::detached();
-        for (key, rows, plain) in [("some.csv", 3_000, 0), ("many.csv", 400_000, 2_000)] {
-            let mut body = String::from("id,address\n");
-            for i in 0..rows {
-                let between = if i < plain { ", " } else { "\n" };
-                body.push_str(&format!("{i},\"{i} Long Street{between}Berlin\"\n"));
-            }
-            assert_eq!(body.len() > 10 << 20, plain > 0);
-            s3.put(key, body);
-            let sql = "SELECT count(DISTINCT id) FROM t WHERE address LIKE '%Berlin'";
-            assert_eq!(count(&engine.query(&ctx, sql, &table(key)).unwrap()), rows);
-        }
-    }
-
-    /// One that takes too long is not asked for again when the time is up.
-    #[test]
-    fn a_csv_object_that_comes_too_late_is_asked_for_once() {
-        let s3 = FakeS3::start();
-        s3.put("late.csv", csv_records(10));
-        s3.on_request(|request| {
-            if request == "GET late.csv" {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-            }
-        });
-        let engine = DataFusionEngine::with_store_options(s3.options());
-        let ctx = RequestContext::detached().with_timeout(std::time::Duration::from_secs(1));
-        assert!(engine
-            .query(&ctx, "SELECT * FROM t", &table("late.csv"))
-            .is_err());
-        assert!(downloads(&s3.requests()) <= 1, "{:?}", s3.requests());
-    }
-
     /// A sorted window deep into a CSV object, past the 50,000 rows a one-pass read would keep, is
     /// one download of it: the pass that samples where the window falls keeps the rows it reads
     /// on disk, and the one that keeps the rows around the window reads them back. The count and

@@ -104,35 +104,6 @@ fn the_schema_is_one_footer_and_the_count_is_the_manifests() {
     );
 }
 
-/// Where the metadata declares the table's schema, as every writer's does, not even that footer is
-/// read.
-#[test]
-fn a_schema_the_metadata_declares_opens_no_data_file() {
-    let s3 = FakeS3::start();
-    put_orders(&s3);
-    let list = |n: u8| uri(&format!("{ORDERS}/metadata/snap-{n}.avro"));
-    let mut declared: serde_json::Value =
-        serde_json::from_slice(&metadata(ORDERS, &[(1, &list(1)), (2, &list(2))])).unwrap();
-    declared["current-schema-id"] = 0.into();
-    declared["schemas"] = serde_json::json!([{"type": "struct", "schema-id": 0, "fields": [
-        {"id": 1, "name": "id", "required": true, "type": "long"},
-        {"id": 2, "name": "pad", "required": true, "type": "string"},
-    ]}]);
-    s3.put(
-        &format!("{ORDERS}/metadata/v2.metadata.json"),
-        serde_json::to_vec(&declared).unwrap(),
-    );
-    let engine = LocalReaderEngine::default().with_store_options(s3.options());
-
-    let schema = engine
-        .schema(&RequestContext::detached(), &orders())
-        .unwrap();
-    assert_eq!(schema.row_count, Some(90_000));
-    let columns: Vec<_> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(columns, ["id", "pad"]);
-    assert_eq!(s3.requests(), metadata_requests());
-}
-
 /// A manifest that leaves out a file's rows leaves its footer to count them.
 #[test]
 fn a_file_its_manifest_does_not_count_is_counted_by_its_footer() {

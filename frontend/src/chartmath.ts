@@ -53,13 +53,11 @@ export const LAYERS_MAX = 4;
 /** The rows of a layer's answer a chart draws: as many as the tab's preview. */
 export const LAYER_ROWS = 200;
 /** A layer's last answer, kept with its tab (never saved): its first [`LAYER_ROWS`] rows and whether
- *  it had more; why it failed; that the saved query it reads is gone; that it is running; or, in a
- *  note, that there is no answer to what it asks now, and why. */
+ *  it had more; why it failed; that the saved query it reads is gone; or that it is running. */
 export type LayerAnswer =
   | { columns: Column[]; rows: Row[]; longer: boolean }
   | { error: string }
   | { gone: true }
-  | { unrun: string }
   | { busy: true };
 /** The answer kept for the saved query `id`, or `undefined`. An own key only: an id comes from a
  *  workspace file and can be any text, `constructor` and `__proto__` among them. */
@@ -345,26 +343,6 @@ export function defaultChart(columns: Column[]): ChartSpec | null {
   const sx = scaleOf(x.data_type);
   if (!y) return sx === "number" || continuous(sx) ? { kind: "histogram", x: x.name } : null;
   return { kind: sx === "category" ? "bar" : sx === "number" ? "scatter" : "line", x: x.name, y: y.name };
-}
-
-/** What a chart is asked to be by name, over whatever answer it gets: any of a kind and columns. */
-export interface ChartAsk { kind?: ChartKind; x?: string; y?: string }
-/** The chart of `columns` that `ask` names, what it leaves out filled in to fit; and whether that
- *  could be drawn. When it can't, the first chart that fits is given with `asked: false`, for the
- *  reader to be told. `spec` is null when nothing can be drawn. */
-export function chartAsked(columns: Column[], ask: ChartAsk): { spec: ChartSpec | null; asked: boolean } {
-  const first = defaultChart(columns);
-  if (!first || (!ask.kind && ask.x === undefined && ask.y === undefined)) return { spec: first, asked: true };
-  if (ask.x === undefined && ask.y === undefined) {
-    const spec = nextChart(first, { kind: ask.kind }, columns, first);
-    return chartFits(spec, columns) ? { spec, asked: true } : { spec: first, asked: false };
-  }
-  const x = ask.x ?? (first.x !== ask.y ? first.x : columns.find((c) => c.name !== ask.y)?.name) ?? first.x;
-  const y = ask.y ?? columns.find((c) => c.name !== x && scaleOf(c.data_type) === "number")?.name;
-  const scale = scaleOf(columns.find((c) => c.name === x)?.data_type ?? "");
-  const kind = ask.kind ?? (y === undefined ? "histogram" : scale === "category" ? "bar" : scale === "number" ? "scatter" : "line");
-  const spec: ChartSpec = { kind, x, ...(y !== undefined && kind !== "histogram" ? { y } : {}) };
-  return chartFits(spec, columns) ? { spec, asked: true } : { spec: first, asked: false };
 }
 
 /** `values` binned as the server bins a numeric column: about √n bins of a round width (1, 2 or 5

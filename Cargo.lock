@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "lakeleto"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "apache-avro",
  "arrow-array",
@@ -3410,7 +3410,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "serde_urlencoded",
- "sha2 0.11.3",
  "snap",
  "sqlx",
  "stacker",

@@ -9,7 +9,7 @@ panic = "unwind"
 
 [package]
 name = "lakeleto"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 license = "Apache-2.0"
 description = "Lakeleto — instant local lakehouse-table explorer (\"the Postman of lakehouse tables\"): reads Parquet, CSV/TSV, JSON and Arrow IPC, and with features Iceberg and Delta tables, object stores and databases, all behind one pluggable Engine trait; a hosted Lakeleto Cloud is on the roadmap. Read-only: schema / head / profile / query / grid."
@@ -197,9 +197,6 @@ winit = { version = "0.30", optional = true }
 # `lakeleto checksum`'s row digests, in the `sql` build: MD5 is the hash every SQL store has built
 # in, and nothing here rests on its strength. DataFusion's `md5()` links this version already.
 md-5 = { version = "0.11", optional = true }
-# The keys `lakeleto checksum --state` knows a data file by. DataFusion's `sha256()` links this
-# version already.
-sha2 = { version = "0.11", optional = true }
 
 # The flags a directory's file is opened with (`O_NOFOLLOW`, `O_NONBLOCK`; src/confine.rs), whose
 # values differ by system, and `openat2` (`open_how`, `RESOLVE_*`, `SYS_openat2`: in 0.2.186, what
@@ -229,7 +226,6 @@ sql = [
   "dep:stacker",
   "dep:url",
   "dep:md-5",
-  "dep:sha2",
   "tokio/time",
   "tokio/macros",
 ]

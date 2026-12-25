@@ -25,21 +25,20 @@
 //! learned about it is kept per version of the object, as a file's is per version of the file.
 
 use std::borrow::{Borrow, Cow};
-use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
+use arrow_schema::{ArrowError, SchemaRef};
 use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::{
-    batch_size_for, collect, read_error, until_cancelled, Cache, FileSchema, FormatReader, Input,
-    Pass, ReadOptions, SqlSupport, Version,
+    batch_size_for, collect, read_error, Cache, FileSchema, FormatReader, Input, Pass, ReadOptions,
+    SqlSupport, Version,
 };
 use crate::context::RequestContext;
 use crate::error::{EngineError, Result};
@@ -91,31 +90,6 @@ impl FormatReader for Json {
 
     fn compressible(&self) -> bool {
         true
-    }
-
-    fn whole_schema(
-        &self,
-        ctx: &RequestContext,
-        input: Input<'_>,
-        opts: &ReadOptions<'_>,
-    ) -> Result<SchemaRef> {
-        let key = cache_key(input, opts.json_path);
-        let plan = plan(input, opts.json_path, key.as_ref())?;
-        if let Plan::Parsed { path, row } = &plan {
-            let schema = schema_of(std::iter::once(Ok(row)))?;
-            return match rounded(row, |_| true) {
-                true => with_long_as_text(&schema, record_text(input, path.as_deref())?.as_bytes()),
-                false => Ok(schema),
-            };
-        }
-        let long = Cell::new(false);
-        let bytes = until_cancelled(ctx, Wholes::new(stream(input, &plan)?, &long));
-        let mut schema = infer_stream(bytes, usize::MAX);
-        if let (Ok(floats), true) = (&schema, long.get()) {
-            // Read once more, for which column it is in: rare, and the text of each value is slower to have.
-            schema = with_long_as_text(floats, until_cancelled(ctx, stream(input, &plan)?));
-        }
-        schema.map_err(|e| ctx.check().err().unwrap_or(e))
     }
 
     fn schema(&self, input: Input<'_>, opts: &ReadOptions<'_>) -> Result<FileSchema> {
@@ -267,11 +241,6 @@ pub(crate) fn pass(
     let key = cache_key(input, opts.json_path);
     let plan = plan(input, opts.json_path, key.as_ref())?;
     let decoded = match &plan {
-        // As the file has them, where the numbers of the row that was parsed are not.
-        Plan::Parsed { path, row } if rounded(row, |name| is_text(schema, name)) => {
-            let text = record_text(input, path.as_deref())?;
-            decode_each(schema, opts.batch_size, text.as_bytes(), each)
-        }
         // One row, and its schema was inferred from it: the two disagree only if the file changed
         // since the query was planned.
         Plan::Parsed { row, .. } => serialize(
@@ -782,151 +751,17 @@ fn infer_stream(r: impl Read, n: usize) -> Result<SchemaRef> {
         serde_json::Deserializer::from_reader(r)
             .into_iter::<Value>()
             .take(n)
-            .map(|v| v.map_err(unparsed)),
+            .map(|v| {
+                v.map_err(|e| {
+                    if e.is_io() {
+                        // The bytes could not be read: not the JSON's fault (see `read_error`).
+                        ArrowError::IoError(e.to_string(), e.into())
+                    } else {
+                        ArrowError::JsonError(format!("invalid JSON: {e}"))
+                    }
+                })
+            }),
     )
-}
-
-fn unparsed(e: serde_json::Error) -> ArrowError {
-    if e.is_io() {
-        // The bytes could not be read: not the JSON's fault (see `read_error`).
-        ArrowError::IoError(e.to_string(), e.into())
-    } else {
-        ArrowError::JsonError(format!("invalid JSON: {e}"))
-    }
-}
-
-/// Whether the parser had to round a number of `row`, in a field that `of` takes: one past 64 bits is a
-/// float to it.
-fn rounded(row: &Value, of: impl Fn(&str) -> bool) -> bool {
-    let large = |n: &serde_json::Number| {
-        n.as_i64().is_none() && n.as_f64().is_some_and(|f| f.abs() >= 2f64.powi(63))
-    };
-    let mut fields = row.as_object().into_iter().flatten();
-    fields.any(|(name, value)| matches!(value, Value::Number(n) if large(n)) && of(name))
-}
-
-fn is_text(schema: &SchemaRef, name: &str) -> bool {
-    let field = schema.field_with_name(name);
-    field.is_ok_and(|f| *f.data_type() == DataType::Utf8)
-}
-
-/// The text of the one record that `input` is, or has at `path`.
-fn record_text(input: Input<'_>, path: Option<&str>) -> Result<String> {
-    let doc = Document::read(input)?;
-    let doc = doc.ok_or_else(|| EngineError::Query("the JSON document has grown".into()))?;
-    match path {
-        None => Ok(doc.body().to_string()),
-        Some(path) => match doc.locate(path)? {
-            Some(value) => Ok(value.get().to_string()),
-            None => Err(EngineError::Query(format!(
-                "nothing at `{path}` in this JSON document"
-            ))),
-        },
-    }
-}
-
-/// `schema` with each column of floats as text that has a whole number no `Int64` holds in one of these
-/// `records`, their text as the input has it.
-///
-/// Such a column is inferred as floats, which have 53 bits: two neighbours among large ids would be one.
-/// A CSV's column of them is text too, and a decoder writes a number to one as the input has it.
-fn with_long_as_text(schema: &SchemaRef, records: impl Read) -> Result<SchemaRef> {
-    let mut long = BTreeSet::new();
-    let records = serde_json::Deserializer::from_reader(records);
-    for record in records.into_iter::<HashMap<String, Box<RawValue>>>() {
-        let fields = record.map_err(|e| read_error(unparsed(e)))?;
-        long.extend(
-            fields
-                .into_iter()
-                .filter_map(|(name, v)| is_long(v.get()).then_some(name)),
-        );
-    }
-    let field = |f: &FieldRef| match f.data_type() {
-        DataType::Float64 if long.contains(f.name()) => {
-            Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8))
-        }
-        _ => f.clone(),
-    };
-    let fields: Vec<FieldRef> = schema.fields().iter().map(field).collect();
-    Ok(Arc::new(Schema::new(fields)))
-}
-
-/// Whether a JSON value is a whole number that no `i64` holds.
-fn is_long(value: &str) -> bool {
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    let whole = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-    whole && value.parse::<i64>().is_err()
-}
-
-/// Hands JSON on as it is read, and notes in `long` whether there is a whole number in it that no `i64`
-/// holds: a parser that gives numbers cannot say so of one past a `u64`, which it gives as a float.
-struct Wholes<'a, R> {
-    inner: R,
-    long: &'a Cell<bool>,
-    text: Text,
-    /// The number being read, as far as an `i64` is long, and whether it is a whole one so far.
-    number: Vec<u8>,
-    whole: bool,
-}
-
-/// Where a byte of JSON is.
-#[derive(PartialEq)]
-enum Text {
-    Outside,
-    Inside,
-    Escaped,
-}
-
-impl<'a, R> Wholes<'a, R> {
-    fn new(inner: R, long: &'a Cell<bool>) -> Self {
-        Wholes {
-            inner,
-            long,
-            text: Text::Outside,
-            number: Vec::new(),
-            whole: true,
-        }
-    }
-
-    fn step(&mut self, byte: u8) {
-        match (&self.text, byte) {
-            (Text::Inside, b'\\') => self.text = Text::Escaped,
-            (Text::Inside, b'"') => self.text = Text::Outside,
-            (Text::Inside, _) => {}
-            (Text::Escaped, _) => self.text = Text::Inside,
-            (Text::Outside, b'-' | b'0'..=b'9') => {
-                if self.number.len() <= I64_CHARS {
-                    self.number.push(byte);
-                }
-            }
-            (Text::Outside, b'.' | b'e' | b'E' | b'+') => self.whole = false,
-            (Text::Outside, _) => {
-                if self.whole && self.number.len() >= I64_CHARS - 1 {
-                    let fits =
-                        std::str::from_utf8(&self.number).is_ok_and(|n| n.parse::<i64>().is_ok());
-                    self.long.set(self.long.get() || !fits);
-                }
-                self.number.clear();
-                self.whole = true;
-                if byte == b'"' {
-                    self.text = Text::Inside;
-                }
-            }
-        }
-    }
-}
-
-/// The characters of the longest `i64`, its sign among them.
-const I64_CHARS: usize = 20;
-
-impl<R: Read> Read for Wholes<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if !self.long.get() {
-            buf[..n].iter().for_each(|b| self.step(*b));
-        }
-        Ok(n)
-    }
 }
 
 fn schema_of<V: Borrow<Value>>(

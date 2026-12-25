@@ -1286,7 +1286,7 @@ pub(crate) fn cell(column: &dyn Array) -> Option<String> {
 
 /// Value `row` of `column`, as Lakeleto prints values everywhere, or `None` for a null.
 pub(crate) fn cell_at(column: &dyn Array, row: usize) -> Option<String> {
-    if column.is_null(row) || *column.data_type() == DataType::Null {
+    if column.is_null(row) {
         return None;
     }
     let opts = FormatOptions::default();
