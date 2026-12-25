@@ -1778,7 +1778,8 @@ fn unused_name(taken: &[String], what: &str) -> String {
     name
 }
 
-/// The files that DataFusion lists at `path`, and where they are.
+/// The files that DataFusion lists at `path`, by name, and where they are. A folder gives them in any
+/// order, which would tell what differs between two of them now one way round and now the other.
 fn listed(
     ctx: &RequestContext,
     session: &SessionContext,
@@ -1789,10 +1790,11 @@ fn listed(
     let state = session.state();
     let url = ListingTableUrl::parse(path).map_err(query)?;
     let store = state.runtime_env().object_store(&url).map_err(query)?;
-    let files = runtime().block_on(guarded(ctx, async {
+    let mut files: Vec<ObjectMeta> = runtime().block_on(guarded(ctx, async {
         let files = url.list_all_files(&state, store.as_ref(), ext).await;
         files.map_err(query)?.try_collect().await.map_err(query)
     }))?;
+    files.sort_by(|a, b| a.location.cmp(&b.location));
     Ok((store, files))
 }
 
