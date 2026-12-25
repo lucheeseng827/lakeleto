@@ -27,6 +27,8 @@ export const zeroBased = (kind: ChartKind) => kind === "bar" || kind === "area";
 /** Whether `kind` draws saved queries laid over it: a chart along one x and up one y does. A
  *  histogram counts one column, and a donut's slices are shares of one answer. */
 export const layered = (kind: ChartKind) => kind !== "histogram" && kind !== "donut";
+/** Whether several series of `kind` can stand on each other: bars, and lines drawn filled. */
+export const stackable = (kind: ChartKind) => kind === "bar" || kind === "area";
 /** A colour of the chart palette: slot 1 to 8, `--series-1` to `--series-8` in styles.css, each
  *  defined for the light and the dark theme so a chart reads in both. Slot 1 is the accent. Only
  *  a slot is kept, never a colour the user typed: what is kept goes into the SVG. */
@@ -43,8 +45,10 @@ export const SLOTS: readonly { slot: Slot; name: string }[] = [
 export interface Layer { query: string; x: string; y: string; color?: Slot; label?: string; }
 /** A chart's settings, kept with its tab and its saved query: its kind, the columns it draws, the
  *  colour and legend name of its series, and the saved queries laid over it. With no colour it is
- *  drawn in the accent, as every chart was before there was a palette. */
-export interface ChartSpec { kind: ChartKind; x: string; y?: string; color?: Slot; label?: string; layers?: Layer[]; look?: Look; curve?: Curve; }
+ *  drawn in the accent, as every chart was before there was a palette. `series` names a column that
+ *  splits the answer into a series for each of its values ([`splitRows`]); `stack` stands the
+ *  series of bars and areas on each other. Either is kept, and not drawn, on a kind that has none. */
+export interface ChartSpec { kind: ChartKind; x: string; y?: string; series?: string; stack?: boolean; color?: Slot; label?: string; layers?: Layer[]; look?: Look; curve?: Curve; }
 /** The longest legend name kept. */
 export const LABEL_MAX = 80;
 /** The most saved queries one chart lays over its own answer: four, five series in all, which the
@@ -95,16 +99,25 @@ export const slotColor = (slot?: Slot) => (slot ? `var(--series-${slot.slice(1)}
 /** The slot each of `spec`'s layers draws in: its own colour if it has one, else the next slot that
  *  no series has, in palette order. The chart's own series has slot 1 (the accent) unless it has a
  *  colour. A layer the picker adds has its colour kept (`addLayer`); one with none, as an import
- *  may have, takes its slot by its place. */
+ *  may have, takes its slot by its place. Over a chart split by a column a layer takes the last
+ *  free slot, not the first, so that adding one leaves the split's colours, from the front, alone. */
 export function layerSlots(spec: ChartSpec): Slot[] {
   const layers = spec.layers ?? [];
-  const taken = new Set<Slot>([spec.color ?? "s1", ...layers.flatMap((l) => (l.color ? [l.color] : []))]);
+  const taken = new Set<Slot>([...(spec.series ? [] : [spec.color ?? "s1" as Slot]), ...layers.flatMap((l) => (l.color ? [l.color] : []))]);
+  const order = spec.series ? [...SLOTS].reverse() : SLOTS;
   return layers.map((l) => {
     if (l.color) return l.color;
-    const free = SLOTS.find((s) => !taken.has(s.slot))?.slot ?? "s8";
+    const free = order.find((s) => !taken.has(s.slot))?.slot ?? "s8";
     taken.add(free);
     return free;
   });
+}
+/** `spec` as an answer with `columns` draws it: with no split when the answer has not the column it
+ *  splits by. The chart is then its own one series, and its colour is taken. */
+export function asDrawn(spec: ChartSpec, columns: Column[]): ChartSpec {
+  if (!spec.series || columns.some((c) => c.name === spec.series)) return spec;
+  const { series: _, ...whole } = spec;
+  return whole;
 }
 /** The series `spec` draws: its own, then one for each layer, in the chart's kind. A layer is named
  *  by its legend name, else by its saved query's name (`nameOf`), else by its y column. */
@@ -163,13 +176,68 @@ export function layerRefusal(layer: Layer, chartX: Column, columns: Column[]): s
 }
 
 /** A mark of a series: where it lies along x (its value, or its band's index) and up y, and how its
- *  x and y read in its hover text. */
-export interface Mark { x: number; y: number; label: string; ylabel: string; }
-/** One series' marks, and the rows it left out: with no value along x or y (`empty`), and, in a
- *  band, with an x value an earlier row of the series already drew (`repeats`). */
-export interface Plotted { marks: Mark[]; empty: number; repeats: number; }
-/** A series' answer as a chart reads it: the columns along x and up y, and the rows. */
-export interface SeriesRows { x: Column; y: Column; rows: Row[]; }
+ *  x and y read in its hover text. In a stack, `base` is where it stands, `y` where it ends and
+ *  `total` the sum of the stack; a `filler` is a point an area passes through where its series has
+ *  no row, adding nothing, and is no row drawn. */
+export interface Mark { x: number; y: number; label: string; ylabel: string; base?: number; total?: number; filler?: boolean; }
+/** One series' marks, how many rows they draw (`drawn`), and the rows it left out: with no value
+ *  along x or y (`empty`), and, in a band or a stack but not as a point, with an x value an earlier row of the series
+ *  already drew (`repeats`). */
+export interface Plotted { marks: Mark[]; drawn: number; empty: number; repeats: number; }
+/** A series' answer as a chart reads it: the columns along x and up y, and the rows. `sumBy` is set
+ *  on a series that stands for several, the smallest of a split: in a stack their numbers at one x
+ *  are added, each value of the `sumBy` column being a series of its own as far as repeats go. */
+export interface SeriesRows { x: Column; y: Column; rows: Row[]; sumBy?: string; }
+
+/** The column that splits the chart's own answer into series, when it has one to draw by: `spec`
+ *  names it, the answer has it, and the chart's kind draws more than one series. */
+export function splitColumn(spec: ChartSpec, columns: Column[]): Column | undefined {
+  return spec.series && layered(spec.kind) ? columns.find((c) => c.name === spec.series) : undefined;
+}
+/** A chart's own answer split by a column: a series for each value, and what was left out. */
+export interface Split { parts: { series: Series; rows: SeriesRows }[]; left: { values: number; rows: number } | null; }
+/** `rows` split into a series for each value of `by` (ADR-0004, open question 2). The values are in
+ *  their own order, not the rows', and take the palette's colours in it, so an answer whose rows
+ *  come in another order next time is coloured the same; rows with no value are a series, last.
+ *  With more values than there are colours no layer has, the largest (by the sum of their sizes up
+ *  y) keep a colour, one fewer than there are, and the others are one grey series: of all their
+ *  points in a scatter, and of their sums in a stack. Bars, lines and areas that don't stack have no
+ *  mark to stand for several series, since the chart adds nothing up there, so those are left out. */
+export function splitRows(spec: ChartSpec, by: Column, x: Column, y: Column, rows: Row[]): Split {
+  const groups = new Map<string | null, { rows: Row[]; size: number }>();
+  for (const r of rows) {
+    const raw = r[by.name], key = raw === null || raw === undefined ? null : String(raw);
+    let g = groups.get(key);
+    if (!g) groups.set(key, g = { rows: [], size: 0 });
+    g.rows.push(r);
+    g.size += Math.abs(valueOf(r[y.name], "number") ?? 0);
+  }
+  const numeric = scaleOf(by.data_type) === "number";
+  const keys = [...groups.keys()].sort((a, b) => {
+    if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
+    return (numeric ? Number(a) - Number(b) : 0) || (a < b ? -1 : a > b ? 1 : 0);
+  });
+  const taken = new Set(layerSlots(spec));
+  const free = SLOTS.filter((s) => !taken.has(s.slot));
+  let kept = keys;
+  if (keys.length > free.length) {
+    const largest = keys.map((k, i) => ({ i, size: groups.get(k)!.size })).sort((a, b) => b.size - a.size || a.i - b.i);
+    const keep = new Set(largest.slice(0, free.length - 1).map((l) => l.i));
+    kept = keys.filter((_, i) => keep.has(i));
+  }
+  const named = (label: string, color: string): Series => ({ kind: spec.kind, x: x.name, y: y.name, color, label });
+  const parts: Split["parts"] = kept.map((k, i) => ({
+    series: named(k === null ? `no ${by.name}` : k.trim() ? k.slice(0, LABEL_MAX) : "(empty)", slotColor(free[i].slot)),
+    rows: { x, y, rows: groups.get(k)!.rows },
+  }));
+  if (kept.length === keys.length) return { parts, left: null };
+  const keep = new Set(kept), values = keys.length - kept.length;
+  const others = rows.filter((r) => { const raw = r[by.name]; return !keep.has(raw === null || raw === undefined ? null : String(raw)); });
+  const stacks = !!spec.stack && stackable(spec.kind);
+  if (spec.kind !== "scatter" && !stacks) return { parts, left: { values, rows: others.length } };
+  parts.push({ series: named(`${values} others`, "var(--muted)"), rows: { x, y, rows: others, ...(stacks ? { sumBy: by.name } : {}) } });
+  return { parts, left: null };
+}
 
 /** The marks of several series on one chart of `kind` (ADR-0004 decision 4), the first being the
  *  chart's own answer. Along a continuous x (a line or points over a number or a time) each mark is
@@ -177,57 +245,99 @@ export interface SeriesRows { x: Column; y: Column; rows: Row[]; }
  *  value: the first series' values in their order, then each later series' new values in its
  *  order, sorted when the axis is a number or a time. A series draws the first of its rows for a
  *  band and counts the rest as left out: the chart does not add them up. (A chart of one series
- *  keeps one band to each row; this is for more than one.) */
-export function plotSeries(kind: ChartKind, all: SeriesRows[]): { banded: boolean; bands: string[]; series: Plotted[] } {
+ *  keeps one band to each row; this is for more than one.)
+ *
+ *  Several series that are one answer split come with it as `whole`, for the bands to be in its
+ *  rows' order and not one series after another. With `stack`, the series stand on each other in
+ *  their order, lined up by x value, those above zero up from it and those below down; `gaps` is how
+ *  many x values some series has no row at, where it adds nothing. */
+export function plotSeries(kind: ChartKind, all: SeriesRows[], opts: { stack?: boolean; whole?: SeriesRows } = {}): { banded: boolean; bands: string[]; series: Plotted[]; gaps: number } {
   const scale = scaleOf(all[0].x.data_type);
   const banded = kind === "bar" || !continuous(scale);
   const label = (raw: unknown) => (raw === null || raw === undefined ? "·" : String(raw));
-  const read = all.map(({ x, y, rows }) => {
+  const stack = !!opts.stack && stackable(kind);
+  const readOne = ({ x, y, rows, sumBy }: SeriesRows) => {
     const sx = scaleOf(x.data_type);
-    const kept: { key: number | string; raw: unknown; y: number; ylabel: string }[] = [];
+    const kept: { key: number | string; raw: unknown; y: number; ylabel: string; of: string }[] = [];
     let empty = 0;
     for (const r of rows) {
       const yv = valueOf(r[y.name], "number");
       const raw = r[x.name];
       const key = continuous(sx) ? valueOf(raw, sx) : raw === null || raw === undefined ? null : String(raw);
       if (yv === null || key === null) { empty += 1; continue; }
-      kept.push({ key, raw, y: yv, ylabel: String(r[y.name]) });
+      kept.push({ key, raw, y: yv, ylabel: String(r[y.name]), of: sumBy === undefined ? "" : JSON.stringify(r[sumBy] ?? null) });
     }
     return { kept, empty };
-  });
+  };
+  const read = all.map(readOne);
   const byX = (a: Mark, b: Mark) => a.x - b.x;
-  if (!banded) {
+  if (!banded && !stack) {
     return {
-      banded, bands: [], series: read.map(({ kept, empty }) => {
+      banded, bands: [], gaps: 0, series: read.map(({ kept, empty }) => {
         const marks = kept.map((k) => ({ x: k.key as number, y: k.y, label: label(k.raw), ylabel: k.ylabel }));
         if (kind === "line" || kind === "area") marks.sort(byX);
-        return { marks, empty, repeats: 0 };
+        return { marks, drawn: marks.length, empty, repeats: 0 };
       }),
     };
   }
   const bands: { key: number | string; label: string }[] = [];
   const index = new Map<number | string, number>();
-  for (const { kept } of read) {
-    for (const k of kept) if (!index.has(k.key)) { index.set(k.key, bands.length); bands.push({ key: k.key, label: label(k.raw) }); }
+  // A value along x that only rows left out of the split have gets no band: empty, it reads as zero.
+  const has = new Set(read.flatMap(({ kept }) => kept.map((k) => k.key)));
+  for (const { kept } of [...(opts.whole ? [readOne(opts.whole)] : []), ...read]) {
+    for (const k of kept) if (has.has(k.key) && !index.has(k.key)) { index.set(k.key, bands.length); bands.push({ key: k.key, label: label(k.raw) }); }
   }
   if (continuous(scale)) {
     bands.sort((a, b) => (a.key as number) - (b.key as number));
     bands.forEach((b, i) => index.set(b.key, i));
   }
-  const series = read.map(({ kept, empty }) => {
-    const seen = new Set<number | string>();
-    const marks: Mark[] = [];
+  const series = read.map(({ kept, empty }): Plotted => {
+    // Points can share a band, so none is left out for being there second.
+    if (kind === "scatter") return { marks: kept.map((k) => ({ x: index.get(k.key)!, y: k.y, label: label(k.raw), ylabel: k.ylabel })), drawn: kept.length, empty, repeats: 0 };
+    const seen = new Set<string>();
+    const byKey = new Map<number | string, Mark>();
     let repeats = 0;
     for (const k of kept) {
-      if (seen.has(k.key)) { repeats += 1; continue; }
-      seen.add(k.key);
-      marks.push({ x: index.get(k.key)!, y: k.y, label: label(k.raw), ylabel: k.ylabel });
+      // Of a series that stands for several, each one's first row at an x is drawn: they are added.
+      const id = typeof k.key + k.key + "\n" + k.of;
+      if (seen.has(id)) { repeats += 1; continue; }
+      seen.add(id);
+      const m = byKey.get(k.key);
+      if (m) { m.y += k.y; m.ylabel = sumLabel(m.y); continue; }
+      byKey.set(k.key, { x: banded ? index.get(k.key)! : k.key as number, y: k.y, label: label(k.raw), ylabel: k.ylabel });
     }
-    if (kind === "line") marks.sort(byX);
-    return { marks, empty, repeats };
+    const marks = [...byKey.values()];
+    if (kind === "line" || kind === "area") marks.sort(byX);
+    return { marks, drawn: seen.size, empty, repeats };
   });
-  return { banded, bands: bands.map((b) => b.label), series };
+  const xs = bands.map((b, i) => (banded ? i : b.key as number));
+  const gaps = stack ? standUp(kind, series, xs, bands.map((b) => b.label)) : 0;
+  return { banded, bands: banded ? bands.map((b) => b.label) : [], series, gaps };
 }
+/** A sum as hover text gives it, without the last places a sum of fractions rounds to. */
+const sumLabel = (n: number) => String(+n.toPrecision(12));
+/** Stands each series' marks on those of the series before it, at each of `xs`: a value above zero
+ *  on the ones above, one below zero under the ones below, so neither hides the other. An area
+ *  passes through every x, at no height where its series has no row. Returns how many of `xs` some
+ *  series has no row at. */
+function standUp(kind: ChartKind, series: Plotted[], xs: number[], labels: string[]): number {
+  const up = new Map<number, number>(), down = new Map<number, number>(), total = new Map<number, number>();
+  const at = series.map((s) => new Map(s.marks.map((m) => [m.x, m] as const)));
+  for (const s of series) for (const m of s.marks) total.set(m.x, (total.get(m.x) ?? 0) + m.y);
+  series.forEach((s, j) => {
+    const under = s.marks.reduce((a, m) => a + m.y, 0) < 0;
+    const here = kind === "area" ? xs.map((x, i): Mark => at[j].get(x) ?? { x, y: 0, label: labels[i], ylabel: "", filler: true }) : s.marks;
+    s.marks = here.map((m) => {
+      const side = m.y < 0 || (m.y === 0 && under) ? down : up;
+      const base = side.get(m.x) ?? 0, y = base + m.y;
+      side.set(m.x, y);
+      return { ...m, base, y, total: total.get(m.x) ?? 0 };
+    });
+  });
+  return xs.filter((x) => at.some((m) => !m.has(x))).length;
+}
+/** The sum a stacked mark is part of, as hover text gives it. */
+export const stackTotal = (m: Mark) => sumLabel(m.total ?? m.y);
 
 /** A cell as a position on its axis: a number as itself, a date or timestamp as milliseconds since
  *  the epoch (one printed without a zone read as UTC, as Lakeleto prints it), a time of day as
@@ -348,22 +458,26 @@ export function defaultChart(columns: Column[]): ChartSpec | null {
 }
 
 /** What a chart is asked to be by name, over whatever answer it gets: any of a kind and columns. */
-export interface ChartAsk { kind?: ChartKind; x?: string; y?: string }
+export interface ChartAsk { kind?: ChartKind; x?: string; y?: string; series?: string; stack?: boolean }
 /** The chart of `columns` that `ask` names, what it leaves out filled in to fit; and whether that
  *  could be drawn. When it can't, the first chart that fits is given with `asked: false`, for the
  *  reader to be told. `spec` is null when nothing can be drawn. */
 export function chartAsked(columns: Column[], ask: ChartAsk): { spec: ChartSpec | null; asked: boolean } {
-  const first = defaultChart(columns);
+  // A column asked to split the chart is not also what it first draws along x, where another can be.
+  const plain = (ask.series ? defaultChart(columns.filter((c) => c.name !== ask.series)) : null) ?? defaultChart(columns);
+  const first: ChartSpec | null = plain && { ...plain, ...(ask.series ? { series: ask.series } : {}), ...(ask.stack ? { stack: true } : {}) };
   if (!first || (!ask.kind && ask.x === undefined && ask.y === undefined)) return { spec: first, asked: true };
   if (ask.x === undefined && ask.y === undefined) {
     const spec = nextChart(first, { kind: ask.kind }, columns, first);
     return chartFits(spec, columns) ? { spec, asked: true } : { spec: first, asked: false };
   }
   const x = ask.x ?? (first.x !== ask.y ? first.x : columns.find((c) => c.name !== ask.y)?.name) ?? first.x;
-  const y = ask.y ?? columns.find((c) => c.name !== x && scaleOf(c.data_type) === "number")?.name;
+  // Nor is it what is drawn up y, where another number can be.
+  const numbers = columns.filter((c) => c.name !== x && scaleOf(c.data_type) === "number");
+  const y = ask.y ?? (numbers.find((c) => c.name !== ask.series) ?? numbers[0])?.name;
   const scale = scaleOf(columns.find((c) => c.name === x)?.data_type ?? "");
   const kind = ask.kind ?? (y === undefined ? "histogram" : scale === "category" ? "bar" : scale === "number" ? "scatter" : "line");
-  const spec: ChartSpec = { kind, x, ...(y !== undefined && kind !== "histogram" ? { y } : {}) };
+  const spec: ChartSpec = { kind, x, ...(y !== undefined && kind !== "histogram" ? { y } : {}), ...(first.series ? { series: first.series } : {}), ...(first.stack ? { stack: true } : {}) };
   return chartFits(spec, columns) ? { spec, asked: true } : { spec: first, asked: false };
 }
 
@@ -424,6 +538,7 @@ export function asChart(c: unknown): ChartSpec | undefined {
   const curve = curvesFor(o.kind as ChartKind).find((c) => c === o.curve);
   return {
     kind: o.kind as ChartKind, x: o.x, ...(typeof o.y === "string" ? { y: o.y } : {}),
+    ...(typeof o.series === "string" && o.series ? { series: o.series } : {}), ...(o.stack === true ? { stack: true } : {}),
     ...(color ? { color } : {}), ...(label ? { label } : {}), ...(layers.length ? { layers } : {}),
     ...(look ? { look } : {}), ...(curve ? { curve } : {}),
   };
@@ -471,6 +586,9 @@ export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Colum
   // Layers stay through a change of kind or column: a histogram doesn't draw them, and a layer whose x
   // no longer fits the chart's is refused under the chart with the reason, until it is removed.
   if (next.layers && !next.layers.length) delete next.layers;
+  // The column that splits the chart and the stacking stay too, for a kind that draws them.
+  if (!next.series) delete next.series;
+  if (!next.stack) delete next.stack;
   // A look and a curve stay through a change of kind when the new kind has them; plain and
   // straight are stored as nothing.
   if (!next.look || !looksFor(next.kind).includes(next.look)) delete next.look;
@@ -479,10 +597,16 @@ export function nextChart(spec: ChartSpec, p: Partial<ChartSpec>, columns: Colum
     if (!spans.some((c) => c.name === next.x)) next.x = (spans.find((c) => c.name === spec.y) ?? spans[0] ?? { name: next.x }).name;
     delete next.y;
   } else if (spec.kind === "histogram" && !p.x && fallback?.y) {
-    next.x = fallback.x; next.y = fallback.y;
+    // What is filled in is not the column that splits the chart, where another can be.
+    const beside = next.series ? defaultChart(columns.filter((c) => c.name !== next.series)) : null;
+    const back = beside?.y ? beside : fallback;
+    next.x = back.x; next.y = back.y;
   } else if (!numbers.some((c) => c.name === next.y)) {
-    next.y = (numbers.find((c) => c.name !== next.x) ?? numbers[0])?.name;
+    const free = numbers.filter((c) => c.name !== next.x);
+    next.y = (free.find((c) => c.name !== next.series) ?? free[0] ?? numbers[0])?.name;
   }
+  // Split by its own number, each series would be the marks of one height.
+  if (next.series !== undefined && next.series === next.y) delete next.series;
   return next;
 }
 
@@ -541,6 +665,13 @@ export function areaPathOf(points: XY[], base: number, curve?: Curve): string {
   if (!points.length) return "";
   const first = points[0], last = points[points.length - 1];
   return `${pathOf(points, curve)} L${last.x.toFixed(1)},${base.toFixed(1)} L${first.x.toFixed(1)},${base.toFixed(1)} Z`;
+}
+
+/** The path between the line through `top` and the one through `bottom`, two edges over the same x:
+ *  the area of each down to `base`, to be filled by the even-odd rule, which leaves what only one
+ *  of the two covers. The edge of two areas in a stack is then one path in both, in any curve. */
+export function betweenPathOf(top: XY[], bottom: XY[], base: number, curve?: Curve): string {
+  return `${areaPathOf(top, base, curve)} ${areaPathOf(bottom, base, curve)}`.trim();
 }
 
 /** The most slices of a donut that keep their own name and colour. Past it, the smallest are one

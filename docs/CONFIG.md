@@ -1718,7 +1718,8 @@ Export the workspaces that have notes first: a newer Lakeleto imports them back.
   as it was, and runs nothing. A run whose result was not kept says so, as does every run in an
   imported workspace, since a bundle does not carry results.
 - `view=table` or `view=chart`, else as the query was saved. `kind=`, `x=` and `y=` pick another
-  chart, and any left out is filled in to fit; a chart the answer has no columns for says so and
+  chart, `series=<column>` draws a series for each value of a column, and `stack=true` (or
+  `false`) stacks its bars or areas; any left out is filled in to fit. A chart the answer has no columns for says so and
   shows one that fits. A value with a space in it is written in double quotes.
 - An answer to a query that changed since, by its SQL, source or a variable, says so. A changed
   query laid over a chart is not drawn until the block runs again.
@@ -1760,6 +1761,10 @@ by an app that does not know it:
 - `color`: the series' palette colour, `"s1"` to `"s8"` (blue, orange, aqua, yellow, pink,
   green, violet, red). Never a colour value; without one the chart is the accent blue.
 - `label`: the series' name in the legend.
+- `series`: a column that splits the answer into a series for each of its values, for a bar, line,
+  area or scatter. Each value takes a palette colour, so `color` and `label` are not used with it.
+  One the answer has no such column for is said under the chart, which is drawn as one series.
+- `stack`: `true` stands the series of a bar or area chart, and its layers, on each other.
 - `layers`: up to four saved queries drawn over the chart, each
   `{ "query": "<saved query id>", "x": "<column>", "y": "<column>", "color": "s2", "label": "…" }`.
   A layer names its query by id, so a rename keeps it, and reads only that query's SQL, over its

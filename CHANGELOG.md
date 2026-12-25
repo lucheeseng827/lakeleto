@@ -49,7 +49,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A note is attached to a saved source, or to a plain path. A table opened by a database or
     bucket address is saved as a source first: a note is read by everyone in the workspace, and
     such an address can hold a password.
-  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 35 KB; no dependency was added.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 41 KB, charts below included; no dependency was added.
+- **A chart can be coloured by a column, and stacked.** "colour by" draws a bar, line, area or
+  scatter for each value of a column, so an answer with a row for each month and region is one
+  series for each region, and bars and areas can stand on each other
+  ([guide](docs/GUIDE.md#chart-an-answer)).
+  - A stack is as tall as the sum of its rows, and hovering any part says that sum.
+  - Past eight values the seven largest keep a colour. The others are one grey series in a stack or
+    a scatter, and otherwise left out, with the caption saying how many.
+  - Both are kept with a saved query, and a result in a note takes `series=` and `stack=`.
+    "Open in dagpane" writes a chart split by a column as a table, and says so.
 
 - **A teammate's change shows up without saving first.** The web app looks at the workspace
   when its window comes back into view, and once a minute while it is in view (never more
@@ -110,6 +119,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **A scatter over a text column with queries laid over it draws every row,** not the first at each
+  value.
+- **The last date along a chart's x is no longer cut off** at the plot's right edge.
+- **Areas over a text column, laid over each other, no longer fold back on themselves** where a
+  layer's rows come in another order than the chart's.
 - **A far date in Parquet's old timestamp type is the date that was written.** Spark, Hive and Impala
   write timestamps in 96 bits (`INT96`). Lakeleto read them as nanoseconds since 1970, which reach from
   1677 to 2262, and showed any date outside of that as another one, with nothing said: the `9999-12-31`

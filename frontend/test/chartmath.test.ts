@@ -8,8 +8,8 @@ process.env.TZ = "Asia/Kolkata";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addLayer, answerOf, arcPath, areaPathOf, asChart, chartFits, curvesFor, layersToRun, DAY, defaultChart, DONUT_SLICES, donutSlices, evenBins, kindsFor, LABEL_MAX,
-  layered, layerRefusal, layerSlots, LAYERS_MAX, layerXRefusal, legendOf, looksFor, nextChart, pathOf, plotSeries, removeLayer, roundBins, seriesOf, SLOTS,
+  addLayer, answerOf, arcPath, areaPathOf, asChart, asDrawn, chartAsked, betweenPathOf, chartFits, curvesFor, layersToRun, DAY, defaultChart, DONUT_SLICES, donutSlices, evenBins, kindsFor, LABEL_MAX,
+  layered, layerRefusal, layerSlots, LAYERS_MAX, layerXRefusal, legendOf, looksFor, nextChart, pathOf, plotSeries, removeLayer, roundBins, seriesOf, SLOTS, splitColumn, splitRows, stackTotal,
   ticks, valueOf, zeroBased, type ChartSpec, type Layer,
 } from "../src/chartmath.ts";
 
@@ -515,4 +515,158 @@ test("an area's points lie in x's order, like a line's", () => {
     assert.ok(!banded);
     assert.deepEqual(series[0].marks.map((m) => m.x), [1, 2, 3], kind);
   }
+});
+
+const REGION = col("region", "Utf8"), DAY_COL = col("day", "Date32"), N = col("n", "Int64");
+const row = (day: string | null, region: string | null, n: number | null) => ({ day, region, n });
+const names = (s: ReturnType<typeof splitRows>) => s.parts.map((p) => [p.series.label, p.series.color]);
+
+test("a column splits an answer into a series for each value, coloured by the value and not by the rows' order", () => {
+  const spec: ChartSpec = { kind: "line", x: "day", y: "n", series: "region" };
+  const rows = [row("2026-01-01", "west", 1), row("2026-01-01", "east", 2), row("2026-01-02", null, 3), row("2026-01-02", "east", 4), row("2026-01-02", "", 5)];
+  const s = splitRows(spec, REGION, DAY_COL, N, rows);
+  const want = [["(empty)", "var(--series-1)"], ["east", "var(--series-2)"], ["west", "var(--series-3)"], ["no region", "var(--series-4)"]];
+  assert.deepEqual(names(s), want);
+  assert.equal(s.left, null);
+  assert.deepEqual(s.parts[1].rows.rows.map((r) => r.n), [2, 4]);
+  assert.deepEqual(names(splitRows(spec, REGION, DAY_COL, N, [...rows].reverse())), want);
+  // Numbers in number order; and a value's text is only ever a label.
+  assert.deepEqual(splitRows(spec, col("q", "Int64"), DAY_COL, N, [{ q: 10 }, { q: 9 }, { q: 100 }]).parts.map((p) => p.series.label), ["9", "10", "100"]);
+  assert.deepEqual(splitRows(spec, REGION, DAY_COL, N, [{ region: "__proto__" }, { region: "constructor" }]).parts.map((p) => p.series.label), ["__proto__", "constructor"]);
+});
+
+test("past the palette the largest keep a colour, and the others are grey, summed in a stack, or left out", () => {
+  // k0 to k9, k9 the largest; two x values each.
+  const rows = Array.from({ length: 10 }, (_, i) => [row("2026-01-01", "k" + i, i + 1), row("2026-01-02", "k" + i, i + 1)]).flat();
+  const at = (p: Partial<ChartSpec>) => splitRows({ kind: "bar", x: "day", y: "n", series: "region", ...p }, REGION, DAY_COL, N, rows);
+  const kept = ["k3", "k4", "k5", "k6", "k7", "k8", "k9"];
+  assert.deepEqual(at({}).parts.map((p) => p.series.label), kept);
+  assert.deepEqual(at({}).left, { values: 3, rows: 6 });
+  const points = at({ kind: "scatter" });
+  assert.deepEqual(points.parts.at(-1)!.series, { kind: "scatter", x: "day", y: "n", color: "var(--muted)", label: "3 others" });
+  assert.equal(points.parts.at(-1)!.rows.rows.length, 6);
+  const stacked = at({ stack: true });
+  // The same seven in the same colours, whether stacked or not.
+  assert.deepEqual(names(stacked).slice(0, 7), names(at({})));
+  const { series } = plotSeries("bar", stacked.parts.map((p) => p.rows), { stack: true });
+  const others = series.at(-1)!;
+  assert.deepEqual(others.marks.map((m) => [m.ylabel, m.y - m.base!]), [["6", 6], ["6", 6]], "1 + 2 + 3 at each x");
+  assert.equal(others.drawn, 6, "six rows in two marks");
+  assert.equal(others.marks[0].y, 55, "the top of the stack is the sum of every row at that x");
+  // Eight values are eight colours, and nothing is grey.
+  const eight = splitRows({ kind: "bar", x: "day", y: "n", series: "region" }, REGION, DAY_COL, N, rows.slice(0, 16));
+  assert.deepEqual([eight.parts.length, eight.left], [8, null]);
+});
+
+test("a stack agrees with the sum of its rows, and values below zero stand under it", () => {
+  const rows = [row("2026-01-02", "a", 3), row("2026-01-01", "a", 1), row("2026-01-01", "b", -4), row("2026-01-01", "c", 2), row("2026-01-02", "c", 0.1), row("2026-01-02", "c", 99), row("2026-01-02", "b", null)];
+  const spec: ChartSpec = { kind: "bar", x: "day", y: "n", series: "region", stack: true };
+  const whole = { x: DAY_COL, y: N, rows };
+  const { bands, series, gaps } = plotSeries("bar", splitRows(spec, REGION, DAY_COL, N, rows).parts.map((p) => p.rows), { stack: true, whole });
+  assert.deepEqual(bands, ["2026-01-01", "2026-01-02"]);
+  const at = (j: number) => series[j].marks.map((m) => [m.x, m.base, m.y, stackTotal(m)]);
+  assert.deepEqual(at(0), [[1, 0, 3, "3.1"], [0, 0, 1, "-1"]]);
+  assert.deepEqual(at(1), [[0, 0, -4, "-1"]]);
+  assert.deepEqual(at(2), [[0, 1, 3, "-1"], [1, 3, 3.1, "3.1"]]);
+  assert.deepEqual(series.map((s) => [s.drawn, s.empty, s.repeats]), [[2, 0, 0], [1, 1, 0], [2, 0, 1]], "a repeated x is still not added up");
+  assert.equal(gaps, 1, "b has no row on the 2nd");
+});
+
+test("a stacked area passes through every x, with no height where its series has no row", () => {
+  const t = col("t", "Int64"), s = col("s", "Utf8");
+  const rows = [{ t: 1, s: "a", n: 5 }, { t: 3, s: "a", n: 7 }, { t: 2, s: "b", n: 4 }, { t: 3, s: "b", n: 1 }, { t: 2, s: "c", n: -2 }];
+  const parts = splitRows({ kind: "area", x: "t", y: "n", series: "s", stack: true }, s, t, N, rows).parts;
+  const { banded, series, gaps } = plotSeries("area", parts.map((p) => p.rows), { stack: true });
+  assert.equal(banded, false);
+  assert.deepEqual(series[0].marks.map((m) => [m.x, m.base, m.y, !!m.filler]), [[1, 0, 5, false], [2, 0, 0, true], [3, 0, 7, false]]);
+  assert.deepEqual(series[1].marks.map((m) => [m.x, m.base, m.y, !!m.filler]), [[1, 5, 5, true], [2, 0, 4, false], [3, 7, 8, false]]);
+  assert.deepEqual(series[2].marks.map((m) => [m.x, m.base, m.y]), [[1, 0, 0], [2, 0, -2], [3, 0, 0]], "one below zero stays under it");
+  assert.equal(series[0].drawn, 2);
+  assert.equal(gaps, 3);
+  // Lines and points don't stack, whatever the settings say.
+  assert.equal(plotSeries("line", parts.map((p) => p.rows), { stack: true }).series[1].marks[0].base, undefined);
+});
+
+test("a split chart's bands are in its answer's order, not one series after another", () => {
+  const city = col("city", "Utf8");
+  const rows = [{ city: "Oslo", region: "b", n: 1 }, { city: "Lima", region: "a", n: 2 }, { city: "Oslo", region: "a", n: 3 }];
+  const parts = splitRows({ kind: "bar", x: "city", y: "n", series: "region" }, REGION, city, N, rows).parts.map((p) => p.rows);
+  assert.deepEqual(plotSeries("bar", parts, { whole: { x: city, y: N, rows } }).bands, ["Oslo", "Lima"]);
+  // A band only rows left out of the split have is not there: standing empty, it would read as zero.
+  assert.deepEqual(plotSeries("bar", parts.slice(1), { whole: { x: city, y: N, rows } }).bands, ["Oslo"]);
+  // An area over text is drawn from its first band to its last, whatever order its rows are in.
+  assert.deepEqual(plotSeries("area", parts, { whole: { x: city, y: N, rows } }).series[0].marks.map((m) => m.x), [0, 1]);
+});
+
+test("a layer over a split chart takes a colour from the end, and its own is not the split's", () => {
+  const spec: ChartSpec = { kind: "line", x: "day", y: "n", series: "region", layers: [{ query: "q", x: "day", y: "m" }, { query: "r", x: "day", y: "m", color: "s1" }] };
+  assert.deepEqual(layerSlots(spec), ["s8", "s1"]);
+  assert.deepEqual(names(splitRows(spec, REGION, DAY_COL, N, [row(null, "a", 1), row(null, "b", 1)])), [["a", "var(--series-2)"], ["b", "var(--series-3)"]]);
+  const many = Array.from({ length: 9 }, (_, i) => row("2026-01-01", "k" + i, 1));
+  assert.equal(splitRows(spec, REGION, DAY_COL, N, many).parts.length, 5, "six colours are left: five and what is left out");
+});
+
+test("the split and the stack are read back, stay through a change of kind, and go when unset", () => {
+  assert.deepEqual(asChart({ kind: "bar", x: "day", y: "n", series: "region", stack: true }), { kind: "bar", x: "day", y: "n", series: "region", stack: true });
+  assert.deepEqual(asChart({ kind: "bar", x: "day", y: "n", series: 3, stack: "yes" }), { kind: "bar", x: "day", y: "n" });
+  const cols = [DAY_COL, REGION, N, col("m", "Int64")], first = defaultChart(cols);
+  const bar: ChartSpec = { kind: "bar", x: "day", y: "n", series: "region", stack: true };
+  const pie = nextChart(bar, { kind: "donut" }, cols, first);
+  assert.deepEqual([pie.series, pie.stack], ["region", true]);
+  assert.equal(splitColumn(pie, cols), undefined, "a donut's slices are its rows");
+  assert.deepEqual(nextChart(pie, { kind: "area" }, cols, first), { ...bar, kind: "area" });
+  assert.deepEqual(nextChart(bar, { series: "", stack: false }, cols, first), { kind: "bar", x: "day", y: "n" });
+  assert.equal("series" in nextChart({ ...bar, series: "m" }, { y: "m" }, cols, first), false);
+  assert.equal(splitColumn({ ...bar, series: "gone" }, cols), undefined);
+});
+
+test("the edge two stacked areas share is one path in both, in every curve", () => {
+  const a = [{ x: 0, y: 10 }, { x: 10, y: 4 }, { x: 20, y: 8 }], b = [{ x: 0, y: 30 }, { x: 10, y: 25 }, { x: 20, y: 28 }];
+  for (const curve of [undefined, "smooth", "step"] as const) {
+    assert.equal(betweenPathOf(a, b, 50, curve), `${areaPathOf(a, 50, curve)} ${areaPathOf(b, 50, curve)}`);
+  }
+});
+
+test("a scatter over text draws every row, in a split, of its others too", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => ["a", "b"].map((city) => ({ city, region: "k" + i, n: i + 1 }))).flat();
+  const { parts } = splitRows({ kind: "scatter", x: "city", y: "n", series: "region" }, REGION, col("city", "Utf8"), N, rows);
+  const others = plotSeries("scatter", parts.map((p) => p.rows)).series.at(-1)!;
+  assert.deepEqual([others.marks.length, others.drawn, others.repeats], [6, 6, 0]);
+  assert.deepEqual(others.marks.map((m) => m.x), [0, 1, 0, 1, 0, 1]);
+});
+
+test("a layer the picker adds to a split chart keeps the last colour, and repaints none of the split's", () => {
+  const spec: ChartSpec = { kind: "bar", x: "day", y: "n", series: "region" }, rows = [row(null, "a", 1), row(null, "b", 1)];
+  const layers = addLayer(spec, { query: "q", x: "day", y: "m" });
+  assert.equal(layers[0].color, "s8");
+  assert.deepEqual(names(splitRows({ ...spec, layers }, REGION, DAY_COL, N, rows)), names(splitRows(spec, REGION, DAY_COL, N, rows)));
+});
+
+test("a split column the answer no longer has frees no colour: the chart and its layer still differ", () => {
+  const spec: ChartSpec = { kind: "bar", x: "day", y: "n", color: "s8", series: "gone", layers: [{ query: "q", x: "day", y: "m" }] };
+  const drawn = asDrawn(spec, [DAY_COL, N]);
+  assert.equal("series" in drawn, false);
+  assert.deepEqual(seriesOf(drawn).map((s) => s.color), ["var(--series-8)", "var(--series-1)"]);
+  assert.equal(addLayer(asDrawn({ ...spec, layers: [] }, [DAY_COL, N]), { query: "q", x: "day", y: "m" })[0].color, "s1");
+  // One it has is left as it is.
+  const split = { ...spec, series: "region" };
+  assert.equal(asDrawn(split, [DAY_COL, REGION, N]), split);
+});
+
+const REGION_NO = col("region", "Int64");
+test("a number that splits the chart is not also drawn up y, unless it is the only one or is asked for", () => {
+  const cols = [DAY_COL, REGION_NO, N];
+  assert.deepEqual(chartAsked(cols, { x: "day", series: "region" }), { spec: { kind: "line", x: "day", y: "n", series: "region" }, asked: true });
+  assert.equal(chartAsked(cols, { x: "day", y: "region", series: "region" }).spec!.y, "region");
+  assert.equal(chartAsked([DAY_COL, REGION_NO], { x: "day", series: "region" }).spec!.y, "region");
+});
+
+test("a split by a number comes back from a histogram, with another number up y", () => {
+  const cols = [DAY_COL, REGION_NO, N], first = defaultChart(cols), bar: ChartSpec = { kind: "bar", x: "day", y: "n", series: "region" };
+  assert.equal(first!.y, "region", "the first chart would draw the split's own column");
+  assert.deepEqual(nextChart(nextChart(bar, { kind: "histogram" }, cols, first), { kind: "bar" }, cols, first), bar);
+  // Picked for y, it still stops being the split; and with no other number there is none to keep it for.
+  assert.equal("series" in nextChart(bar, { y: "region" }, cols, first), false);
+  const two = [DAY_COL, REGION_NO];
+  assert.deepEqual(nextChart({ kind: "histogram", x: "day", series: "region" }, { kind: "bar" }, two, defaultChart(two)), { kind: "bar", x: "day", y: "region" });
 });

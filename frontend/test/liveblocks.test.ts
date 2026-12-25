@@ -146,3 +146,19 @@ test("a pinned run is not called missing before the history is read", () => {
   const n = runBlock(null, "r1");
   assert.ok("notice" in n && !/not in this workspace/.test(n.notice));
 });
+
+test("a block can split its chart by a column and stack it", () => {
+  assert.deepEqual(parseLive('query=q series="wine colour" stack=true'), { ref: { query: "q" }, series: "wine colour", stack: true, unknown: [] });
+  assert.match((parseLive("query=q stack=yes") as { error: string }).error, /stack= is true or false/);
+  // The column that splits is not also what lies along x, while another can.
+  assert.deepEqual(drawn("query=q series=city"), { spec: { kind: "bar", x: "region", y: "n", series: "city" }, asked: true });
+  assert.deepEqual(drawn("query=q kind=area x=day series=region stack=true"), { spec: { kind: "area", x: "day", y: "n", series: "region", stack: true }, asked: true });
+  const q = query("q", { viz: { view: "chart", chart: { kind: "bar", x: "city", y: "n", series: "region", stack: true } } as unknown as WsSavedQuery["viz"] });
+  assert.deepEqual(drawn("query=q", q).spec, { kind: "bar", x: "city", y: "n", series: "region", stack: true });
+  assert.deepEqual(drawn("query=q stack=false", q).spec, { kind: "bar", x: "city", y: "n", series: "region" });
+});
+
+test("stack= asks for a chart, true or false, and view= still decides", () => {
+  const q = query("q", { viz: { view: "table" } as unknown as WsSavedQuery["viz"] }), view = (s: string) => vizOf(parseLive(s) as LiveBlock, q).view;
+  assert.deepEqual([view("query=q"), view("query=q stack=true"), view("query=q stack=false"), view("query=q stack=false view=table")], ["table", "chart", "chart", "table"]);
+});

@@ -9,7 +9,7 @@
 // output is held to fixtures that `dagpane check` reads against a live server.
 import type { Column, Engines } from "./api";
 // The extension is written out so Node, which runs the tests without a bundler, finds the file.
-import { chartFits, scaleOf, type ChartSpec } from "./chartmath.ts";
+import { chartFits, scaleOf, splitColumn, type ChartSpec } from "./chartmath.ts";
 import { latestPath } from "./marts.ts";
 
 /** What a manifest is made from. */
@@ -79,6 +79,9 @@ export function paneFor(chart: ChartSpec | null | undefined, columns: Column[]):
   if (!chartFits(chart, columns)) {
     return { pane: table, note: `The saved chart's columns (${[chart.x, chart.y].filter(Boolean).join(", ")}) are not in the query's result as a chart needs them, so the pane is the result as a table.` };
   }
+  // One series through the rows of several would join points that belong to different ones.
+  const by = splitColumn(chart, columns);
+  if (by) return { pane: table, note: `The saved chart has a series for each ${by.name}, which dagpane does not draw in one pane, so the pane is the result as a table.` };
   const x = tomlString(chart.x), y = tomlString(chart.y ?? "");
   const xScale = scaleOf(columns.find((c) => c.name === chart.x)!.data_type);
   switch (chart.kind) {

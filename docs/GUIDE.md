@@ -978,7 +978,28 @@ only how the marks are painted, and both are kept with the chart:
 - **Gradient** fades a bar from its value's end towards zero, and an area from the top of the
   plot to zero. **Hatched** and **Dotted** fill with lines or dots of the series' colour.
   **Glow** puts a soft halo of the mark's own colour behind it.
-- A chart with layers draws every series in the same line and look, each in its own colour.
+- A chart of several series, split by a column or with layers, draws them all in the same line and
+  look, each in its own colour.
+
+**Colour by a column.** An answer in long form, such as
+`SELECT month, region, sum(amount) AS revenue FROM t GROUP BY 1, 2`, holds several series in one
+column. **colour by** draws a bar, line, area or scatter for each value of that column, named in a
+legend. For bars and areas a select beside it then puts the series **Side by side** (areas:
+**Overlaid**) or **Stacked**.
+
+- **A stack's height is the sum** of its rows, and hovering any part gives its own value and that
+  sum. Values below zero stack down from zero, apart from those above it. Where a series has no row
+  it adds nothing, and the caption counts those places.
+- **Nothing is added up for you otherwise.** Of two rows with the same x and the same series, the
+  first is drawn as a bar and the caption counts the other: `GROUP BY` both columns to draw their
+  sum.
+- **Colours go to the values in their own order**, not the rows', so another run that returns the
+  same values colours them the same. Rows with no value in the column are a series of their own.
+- **Eight colours, so eight series at most.** With more values, the seven largest keep a colour.
+  The others are one grey series, their sum in a stack and all their points in a scatter; bars,
+  lines and areas that don't stack leave them out, and the caption says how many.
+- A saved query laid over the chart takes a colour from the other end of the palette, and stands on
+  the stack when the chart is stacked.
 
 - **It draws the rows the tab holds:** the first 200 of a SQL result, the first 500 of a cached
   run. The caption says how many it drew, how many it left out for having no value to draw, and
@@ -1016,7 +1037,8 @@ dagpane run revenue-by-city.dagpane.toml      # serves the dashboard at http://1
 - **Its chart, as dagpane draws it:** a bar is a bar; a line over numbers, dates or times is a
   line, its points in x's order; a line over text is bars. An area is the line along its top,
   and a donut is bars of the same numbers. dagpane draws no scatter or histogram, so those, and
-  a query with no chart, are the result as a table. The file says which, and why. A look or a
+  a query with no chart, are the result as a table; so is a chart split by a column, since a
+  dagpane pane draws one series. The file says which, and why. A look or a
   curve is Lakeleto's own and is not carried over.
 - **A token is named, never written.** On a server started with `--token`, set `LAKELETO_TOKEN`
   to it before running dagpane; dagpane sends it in a header, and over a network only over

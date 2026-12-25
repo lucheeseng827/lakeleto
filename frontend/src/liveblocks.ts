@@ -22,7 +22,7 @@ import { parseMarkdown } from "./markdown.ts";
 export const LIVE_MAX = 30;
 
 export type LiveRef = { query: string } | { run: string };
-export interface LiveBlock { ref: LiveRef; view?: ResultMode; kind?: ChartKind; x?: string; y?: string; unknown: string[] }
+export interface LiveBlock { ref: LiveRef; view?: ResultMode; kind?: ChartKind; x?: string; y?: string; series?: string; stack?: boolean; unknown: string[] }
 
 const KINDS: readonly ChartKind[] = ["bar", "line", "area", "scatter", "donut", "histogram"];
 const PAIR = /([A-Za-z_][\w-]*)=(?:"((?:[^"\\]|\\.)*)"|([^\s"]*))(?=\s|$)/y;
@@ -50,11 +50,13 @@ export function parseLive(info: string): LiveBlock | { error: string } {
   const view = said.get("view"), kind = said.get("kind");
   if (view !== undefined && view !== "table" && view !== "chart") return { error: `view= is table or chart, not ${view}` };
   if (kind !== undefined && !KINDS.includes(kind as ChartKind)) return { error: `kind= is one of ${KINDS.join(", ")}, not ${kind}` };
-  const x = said.get("x"), y = said.get("y");
+  const x = said.get("x"), y = said.get("y"), series = said.get("series"), stack = said.get("stack");
+  if (stack !== undefined && stack !== "true" && stack !== "false") return { error: `stack= is true or false, not ${stack}` };
   return {
     ref: query ? { query } : { run: run! },
     ...(view ? { view: view as ResultMode } : {}), ...(kind ? { kind: kind as ChartKind } : {}), ...(x ? { x } : {}), ...(y ? { y } : {}),
-    unknown: [...said.keys()].filter((k) => !["query", "run", "view", "kind", "x", "y"].includes(k)),
+    ...(series ? { series } : {}), ...(stack ? { stack: stack === "true" } : {}),
+    unknown: [...said.keys()].filter((k) => !["query", "run", "view", "kind", "x", "y", "series", "stack"].includes(k)),
   };
 }
 
@@ -120,12 +122,12 @@ export function layerNow(answers: LiveAnswers, ws: Queries, l: Layer, resolve: (
 export function vizOf(b: LiveBlock, q?: WsSavedQuery): { view: ResultMode; chart?: ChartSpec; ask: ChartAsk } {
   const saved = q?.viz as Partial<SavedViz> | null | undefined;
   const own = asChart(saved?.chart);
-  const ask: ChartAsk = { ...(b.kind ? { kind: b.kind } : {}), ...(b.x ? { x: b.x } : {}), ...(b.y ? { y: b.y } : {}) };
+  const ask: ChartAsk = { ...(b.kind ? { kind: b.kind } : {}), ...(b.x ? { x: b.x } : {}), ...(b.y ? { y: b.y } : {}), ...(b.series ? { series: b.series } : {}), ...(b.stack !== undefined ? { stack: b.stack } : {}) };
   // A saved histogram has no y to change, so a column named for one asks for another kind.
   const over = own?.kind === "histogram" && b.y && !b.kind;
   if (over && ask.x === undefined) ask.x = own.x;
   const chart = over ? undefined : asChart({ ...own, ...ask });
-  const view = b.view ?? (b.kind || b.x || b.y || saved?.view === "chart" ? "chart" : "table");
+  const view = b.view ?? (b.kind || b.x || b.y || b.series || b.stack !== undefined || saved?.view === "chart" ? "chart" : "table");
   return { view, ...(chart ? { chart } : {}), ask };
 }
 

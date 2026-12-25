@@ -237,3 +237,12 @@ test("a server's protocol is compared as two numbers, and one it does not state 
   assert.equal(protocolAtLeast(undefined, 1, 17), false);
   assert.equal(protocolAtLeast("latest", 1, 17), false);
 });
+
+test("a chart split by a column is a table in dagpane, which draws one series to a pane", () => {
+  const cols = [col("day", "Date32"), col("region", "Utf8"), col("n", "Int64")];
+  const p = paneFor({ kind: "line", x: "day", y: "n", series: "region" }, cols);
+  assert.match(p.pane, /^table/);
+  assert.match(p.note!, /a series for each region/);
+  // A column the answer no longer has splits nothing, there or here.
+  assert.match(paneFor({ kind: "line", x: "day", y: "n", series: "gone" }, cols).pane, /^line/);
+});
