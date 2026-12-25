@@ -220,9 +220,14 @@ pub fn members(root: Option<&Path>, source: &Source) -> Result<()> {
 pub fn resolved(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(real) if real.starts_with(root) => Ok(real),
-        // Not there at all: no link to follow, and nothing outside the root told.
-        Err(e) if std::fs::symlink_metadata(path).is_err() => Err(e.into()),
-        _ => Err(out_of_root()),
+        Ok(_) => Err(out_of_root()),
+        // Not there at all: no link to follow, and nothing outside the root told. The error is the
+        // second look's: macOS gives `EINVAL` for a link taken away as it was being resolved, and
+        // a caller that passes over what is gone looks for `NotFound`.
+        Err(_) => match std::fs::symlink_metadata(path) {
+            Err(gone) => Err(gone.into()),
+            Ok(_) => Err(out_of_root()),
+        },
     }
 }
 

@@ -119,6 +119,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **On macOS, a folder that is written to while it is read under `--root` no longer fails with "Invalid
+  argument" now and then.** A link deleted just as it was looked at gave that error; it is passed over,
+  as any file deleted meanwhile is.
 - **A scatter over a text column with queries laid over it draws every row,** not the first at each
   value.
 - **The last date along a chart's x is no longer cut off** at the plot's right edge.
