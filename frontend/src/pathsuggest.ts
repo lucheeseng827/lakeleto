@@ -71,3 +71,12 @@ export function listingError(message: string): string {
     ? "Outside the folder this server can read (its --root)."
     : message;
 }
+
+/** The folder to list for a file that is open: the part of its path before the last separator.
+ *  A name with no separator is in the server's own default folder, which is asked for as `""`:
+ *  under `--root` a file at the top of the root is named that way (protocol 1.13). */
+export function folderOf(path: string): string {
+  const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (i < 0) return "";
+  return i === 0 ? path.slice(0, 1) : path.slice(0, i);
+}

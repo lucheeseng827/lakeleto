@@ -18,16 +18,19 @@
 //! ranged requests. Manifests compressed with deflate / snappy / zstd
 //! are read transparently. Handles append-only / copy-on-write **and** merge-on-read (positional
 //! `content = 1` + **equality** `content = 2`, the latter with sequence-number semantics) v1 & v2
-//! tables, plus **schema evolution** (files unified to the current schema by field-id: rename /
-//! add-null-fill / drop / type-promotion) and **statistics/partition pruning** (a filtered scan
-//! skips data files whose manifest bounds — or, for an equality filter, whose bucket/truncate/
-//! identity **partition** value — prove they can't match; conservatively, and consistent with
-//! Arrow's `total_cmp` float order, so a hidden NaN never causes a wrong skip).
+//! tables, plus **schema evolution** (files unified to the current schema by field-id, the fields
+//! inside a struct, a list or a map as the columns are: rename / add / drop / type-promotion, a
+//! column a file leaves out taken from where Iceberg says: [`ColumnRules`]) and
+//! **statistics/partition pruning** (a filtered scan skips data files whose manifest bounds — or,
+//! for an equality filter, whose bucket/truncate/day/hour/identity **partition** value — prove they
+//! can't match; conservatively, and consistent with Arrow's `total_cmp` float order, so a hidden
+//! NaN never causes a wrong skip).
 //!
 //! ## Format versions, and the one case this reader refuses
 //!
 //! v1 and v2 are read in full. **v3** (GA across Snowflake / Databricks / AWS during 2026) is read
-//! too, with two carve-outs, because its additions land in different places:
+//! too, a column's initial default included, but for two things, because its additions land in
+//! different places:
 //!
 //! - **Deletion vectors are refused.** v3 replaces positional delete *files* with Puffin deletion
 //!   vectors, which arrive as delete-manifest entries whose `file_format` is `puffin`. This reader
@@ -38,8 +41,11 @@
 //!   case, which under-reports and is only warned about.)
 //! - **Row lineage and the VARIANT / GEOMETRY types are not modelled**, and a v3 table is noted on
 //!   stderr for that reason. It is not refused: a v3 table using none of them reads exactly right,
-//!   and refusing the version wholesale would break tables that work today.
+//!   and refusing the version wholesale would break tables that work today. A column of such a type,
+//!   or a nested one with such a type inside, has the type and the fields the table's first data
+//!   file gives it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -47,14 +53,20 @@ use std::sync::Arc;
 
 use apache_avro::types::Value;
 use apache_avro::Reader;
+use arrow_array::cast::AsArray;
 use arrow_array::{
-    new_null_array, Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, RecordBatch,
-    RecordBatchOptions, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    new_null_array, Array, ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float64Array, ListArray, MapArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
+    Time64MicrosecondArray, TimestampMicrosecondArray, UInt32Array,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
+use arrow_cast::CastOptions;
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef, TimeUnit};
+use arrow_select::take::take;
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 
 #[cfg(feature = "object-store")]
 use crate::context::RequestContext;
@@ -83,11 +95,46 @@ pub struct FileStats {
 }
 
 /// A partition value read from a data file's manifest `partition` struct (one per partition-spec
-/// field, in spec order). Only the shapes the pruner compares are kept; anything else is `None`.
-#[derive(Debug, Clone, PartialEq)]
+/// field, in spec order). A shape that is none of these is `None` where one is held.
+#[derive(Debug, Clone)]
 pub enum PartVal {
+    Null,
+    Bool(bool),
+    /// An `int` or a `long`, and what is counted in one: a time's or a timestamp's microseconds
+    /// (nanoseconds for a `timestamp_ns`), and a day transform's days where the writer does not
+    /// call them a date.
     Int(i64),
+    /// A date, in days: a column's, or a day transform's.
+    Date(i32),
+    /// A `double`, or a `float` as the double it is.
+    Float(f64),
+    /// A decimal's unscaled value.
+    Decimal(i128),
     Str(String),
+    /// A `binary`, a `fixed`, or a `uuid`'s 16 bytes.
+    Bytes(Vec<u8>),
+}
+
+impl PartialEq for PartVal {
+    /// Floats as Iceberg compares a partition's: a NaN is a NaN, and -0.0 is not 0.0.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PartVal::Null, PartVal::Null) => true,
+            (PartVal::Bool(a), PartVal::Bool(b)) => a == b,
+            (PartVal::Int(a), PartVal::Int(b)) => a == b,
+            (PartVal::Date(a), PartVal::Date(b)) => a == b,
+            (PartVal::Int(a), PartVal::Date(b)) | (PartVal::Date(b), PartVal::Int(a)) => {
+                *a == i64::from(*b)
+            }
+            (PartVal::Float(a), PartVal::Float(b)) => {
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+            }
+            (PartVal::Decimal(a), PartVal::Decimal(b)) => a == b,
+            (PartVal::Str(a), PartVal::Str(b)) => a == b,
+            (PartVal::Bytes(a), PartVal::Bytes(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// A data file of the current snapshot plus the physical row positions deleted from it by
@@ -106,10 +153,15 @@ pub struct DataFileEntry {
     /// Data sequence number — an equality delete applies to this file only if its sequence
     /// number is strictly greater (so re-inserted rows written *after* a delete survive).
     pub seq: i64,
+    /// What tells this file from one that had its path before: the snapshot that added it, or a
+    /// DuckLake file's number in its catalog. In a format version 1 table nothing else may, for its
+    /// sequence numbers are all 0.
+    pub added: Option<i64>,
     /// Manifest statistics for file skipping (bounds, null counts, record count).
     pub stats: FileStats,
-    /// Partition tuple (one slot per partition-spec field, in order; `None` where the value is
-    /// null or an unhandled type). Used for transform-partition pruning.
+    /// Partition tuple (one slot per partition-spec field, in order; `None` where the value is of
+    /// a type this reader does not decode). Used for transform-partition pruning, and for the
+    /// value of an identity partition's column in a file that leaves the column out.
     pub partition: Vec<Option<PartVal>>,
     /// The partition spec `partition` was written under: its manifest's, as the manifest list
     /// names it. `None` where the list names none, or one the metadata does not declare.
@@ -123,6 +175,7 @@ pub struct DataFileEntry {
 /// One partition-spec field: which source column it partitions and by what transform.
 #[derive(Debug, Clone)]
 pub struct PartField {
+    /// 0, no column's id, for a transform of several columns (v3's `source-ids`).
     pub source_id: i32,
     pub transform: Transform,
 }
@@ -159,21 +212,14 @@ pub struct EqualityDelete {
     pub spec_id: Option<i32>,
 }
 
-/// An equality-delete file located during the manifest walk, before its keys are read.
-///
-/// A named struct rather than a tuple because it carries four fields whose order is not
-/// self-evident — and `partition` in particular is easy to lose, which is exactly how the
-/// partition-scope condition came to be missing in the first place.
-struct EqDeleteSpec {
-    path: PathBuf,
-    field_ids: Vec<i32>,
-    seq: i64,
-    partition: Vec<Option<PartVal>>,
-    spec_id: Option<i32>,
-}
-
 impl EqualityDelete {
-    /// Does this delete reach data file `file`, sequence numbers aside (the caller's)? Iceberg
+    /// Can this delete remove rows of data file `file`? Only of one with a lower sequence number,
+    /// so that rows written after the delete survive it, and only where [`Self::applies_to`] says.
+    pub fn reaches(&self, file: &DataFileEntry, single_spec: bool) -> bool {
+        self.seq > file.seq && self.applies_to(file, single_spec)
+    }
+
+    /// Does this delete reach data file `file`, sequence numbers aside ([`Self::reaches`])? Iceberg
     /// applies an equality delete to a data file when the delete's spec is unpartitioned, or the
     /// two were written under the same spec and share a partition. A delete under one spec never
     /// reaches another spec's files, whatever its values.
@@ -196,24 +242,24 @@ impl EqualityDelete {
     /// The spec's partition-scope condition, which the sequence-number check alone does not cover.
     ///
     /// Iceberg v2 scan planning applies a delete file to a data file only when **both** hold: the
-    /// data file's sequence number is strictly lower (implemented at the call site), **and** the
+    /// data file's sequence number is strictly lower ([`Self::reaches`]), **and** the
     /// two share a partition — or the delete file is unpartitioned. Without the second half an
     /// equality delete written for `region=EU` also deletes the matching keys out of `region=US`,
     /// which is a silent over-delete: rows vanish, no error is raised, and the row count is still
     /// presented as exact.
     ///
     /// **Precondition: both tuples come from the same partition spec.** Nothing in a tuple records
-    /// which spec produced it, so the caller establishes that — see [`Self::applies_to`]. Comparing tuples across specs is not merely imprecise:
-    /// two same-arity tuples can be over different source columns, so "provably different" would be
-    /// a false conclusion in the unsafe direction.
+    /// which spec produced it, so the caller establishes that — see [`Self::applies_to`].
+    /// Comparing tuples across specs is not merely imprecise: two same-arity tuples can be over
+    /// different source columns, so "provably different" would be a false conclusion in the unsafe
+    /// direction.
     ///
-    /// Conservative in the direction this module already chose. `PartVal` decodes only ints and
-    /// strings, so a slot is `None` for a null value *or* for a type this reader does not model —
-    /// and those two cases are indistinguishable here. A delete is therefore skipped **only when
-    /// the two tuples are provably different**: same arity, and some slot where both sides are
-    /// decoded and unequal. Anything less certain keeps the previous behaviour of applying the
-    /// delete, because under-reporting live rows is recoverable while resurfacing deleted rows is
-    /// the failure this file refuses elsewhere (see the `content == 1` arm of `plan`).
+    /// Conservative in the direction this module already chose. A slot is `None` for a type this
+    /// reader does not decode; a null is a value like any other, equal to a null alone. A delete is
+    /// skipped **only when the two tuples are provably different**: same arity, and some slot where
+    /// both sides are decoded and unequal. Anything less certain applies the delete, because
+    /// under-reporting live rows is recoverable while resurfacing deleted rows is the failure this
+    /// file refuses elsewhere (see the `content == 1` arm of `plan`).
     pub fn applies_to_partition(&self, data_partition: &[Option<PartVal>]) -> bool {
         if self.partition.is_empty() {
             return true; // unpartitioned delete spec — applies table-wide
@@ -234,17 +280,18 @@ impl EqualityDelete {
     }
 }
 
-/// A column of the table's **current** schema (field-id, name, nullability, and the Arrow type
-/// it maps to — `None` for nested/unmapped Iceberg types, resolved from a data file instead).
+/// A column of one of the table's schemas (field-id, name, nullability, and the Arrow type it maps
+/// to). A nested type's own fields each carry their field id. The type is `None` for one this
+/// reader does not map (a `variant`, a `geometry`, or a nested type with one inside), resolved from
+/// a data file instead.
 #[derive(Debug, Clone)]
 pub struct IcebergField {
     pub id: i32,
     pub name: String,
     pub required: bool,
     pub arrow_type: Option<DataType>,
-    /// The value a data file written before the column was added holds for it, as text
-    /// ([`array_from_text`] reads it). `None` reads such a file's rows as null.
-    pub initial_default: Option<String>,
+    /// The type as the metadata writes it, where `arrow_type` is `None`.
+    pub unmapped: Option<serde_json::Value>,
 }
 
 /// The table's current schema, used to unify data files written under older schemas
@@ -267,6 +314,8 @@ pub struct TablePlan {
     /// The default partition spec's fields (in order, matching each file's `partition` tuple),
     /// for transform-partition pruning. Empty for unpartitioned tables.
     pub partition_spec: Vec<PartField>,
+    /// What says where a data file's rows take each column from: see [`ColumnRules`].
+    pub columns: ColumnRules,
     /// Count of data files skipped because they aren't Parquet (this reader is Parquet-only, so
     /// an ORC/Avro data file in a migrated table is dropped). Surfaced so callers know row counts
     /// may under-report rather than silently trusting an incomplete plan.
@@ -292,8 +341,753 @@ pub struct TablePlan {
     pub committed_ms: Option<i64>,
     /// Is `schema` the table's whole schema, every type known, so a plan with no files reads as
     /// no rows of it? A DuckLake catalog's is. An Iceberg plan leaves this `false`, and one with no
-    /// data files has no footer to take a schema from.
+    /// data files is refused.
     pub schema_complete: bool,
+    /// The table's `table-uuid`, when its metadata has one that is not all zeros.
+    pub table_uuid: Option<String>,
+}
+
+/// What a table's metadata says about reading a column out of a data file that has none of its
+/// field id. Iceberg's order, which [`ColumnRules::source`] follows for a column and for a field
+/// inside one alike:
+///
+/// 1. the column of the field's id;
+/// 2. the value of an identity partition on the field, which the file's manifest entry records. A
+///    table migrated from Hive has files that leave their partition columns out. A null one only
+///    counts where the next rule finds no column: pyiceberg's `add_files` records null for every
+///    partition on a field inside a struct;
+/// 3. a column with no field id that the table's name mapping gives to the field, or, in a table
+///    with no mapping, one of the field's own name;
+/// 4. the field's `initial-default` (v3);
+/// 5. null.
+#[derive(Debug, Clone, Default)]
+pub struct ColumnRules {
+    /// Every top-level field any of the table's schemas has, by id: the current one's where it has
+    /// the field, since an equality delete can name a column dropped since.
+    fields: HashMap<i32, IcebergField>,
+    /// Each field's initial default, by its id, at every level.
+    defaults: HashMap<i32, InitialDefault>,
+    /// The table's name mapping (`schema.name-mapping.default`), as each field id's names at every
+    /// level; or what is wrong with it, for the first file that needs it.
+    names: Option<std::result::Result<HashMap<i32, Vec<String>>, String>>,
+    /// Each partition spec's fields, by its id.
+    specs: HashMap<i32, Vec<PartField>>,
+    /// Whether a file's column is read in any type Arrow casts it to, not only in one that Iceberg
+    /// promotes its own to: a DuckLake widens in more ways (an integer to a `double`), and has
+    /// checked each.
+    any_cast: bool,
+}
+
+/// A column's initial default as an array of one; or why it is not read, for the first file that
+/// needs it.
+type InitialDefault = std::result::Result<ArrayRef, String>;
+
+/// Where a data file's rows take one column's values from.
+#[derive(Debug)]
+enum ColumnSource<'a> {
+    /// The file's column at this place.
+    Column(usize),
+    /// One value for every row, from the file's partition.
+    Partition(&'a PartVal),
+    /// One value for every row: the column's initial default.
+    Default(&'a ArrayRef),
+    Null,
+}
+
+/// A column, or a field inside one, to find in a data file.
+struct Wanted<'a> {
+    id: Option<i32>,
+    name: &'a str,
+    /// The path to the field inside its column, with the dot after it; empty for a column.
+    within: &'a str,
+}
+
+impl<'a> Wanted<'a> {
+    fn of(field: &'a Field, within: &'a str) -> Self {
+        Wanted {
+            id: field_id(field),
+            name: field.name(),
+            within,
+        }
+    }
+
+    /// As a message names it.
+    fn path(&self) -> String {
+        format!("{}{}", self.within, self.name)
+    }
+}
+
+/// An identity partition's value of a column, in one data file.
+enum Identity<'a> {
+    /// The file's spec has no identity partition on the column.
+    None,
+    Value(&'a PartVal),
+    /// It has one, or may, and the value is not known: its manifest records no spec the metadata
+    /// declares, or no value, or one of a type this reader does not decode.
+    Unknown,
+}
+
+impl ColumnRules {
+    /// The rules of a DuckLake's table, which says no more of a missing column than its default, as
+    /// text: each one's field id, default and type.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn of_ducklake<'a>(
+        defaults: impl IntoIterator<Item = (i32, &'a str, &'a DataType)>,
+    ) -> Self {
+        let defaults = defaults.into_iter();
+        ColumnRules {
+            defaults: defaults
+                .map(|(id, text, ty)| (id, array_from_text(&[Some(text)], ty).map_err(reason)))
+                .collect(),
+            any_cast: true,
+            ..Default::default()
+        }
+    }
+
+    /// Where data file `entry` has `wanted` among `file`: its columns, or the fields of a struct of
+    /// its. `by_id` is their [`field_id_index`].
+    fn source<'a>(
+        &'a self,
+        entry: &'a DataFileEntry,
+        file: &Fields,
+        by_id: &HashMap<i32, usize>,
+        wanted: &Wanted,
+    ) -> Result<ColumnSource<'a>> {
+        if let Some(&at) = wanted.id.and_then(|id| by_id.get(&id)) {
+            return Ok(ColumnSource::Column(at));
+        }
+        let identity = match wanted.id {
+            Some(id) => self.identity(entry, id),
+            None => Identity::None,
+        };
+        if let Identity::Value(value) = identity {
+            if *value != PartVal::Null {
+                return Ok(ColumnSource::Partition(value));
+            }
+        }
+        if let Some(at) = self.by_name(file, by_id, wanted)? {
+            return Ok(ColumnSource::Column(at));
+        }
+        match identity {
+            Identity::Value(_) => return Ok(ColumnSource::Null),
+            Identity::Unknown => {
+                return Err(EngineError::UnsupportedFormat {
+                    detail: format!(
+                        "iceberg: data file {} has no column `{}`, which the table is partitioned \
+                         by, and its manifest does not give the value in a form this reader knows. \
+                         Reading it as null would be a wrong answer",
+                        entry.path.display(),
+                        wanted.path()
+                    ),
+                })
+            }
+            Identity::None => {}
+        }
+        match wanted.id.and_then(|id| self.defaults.get(&id)) {
+            Some(Ok(value)) => Ok(ColumnSource::Default(value)),
+            Some(Err(why)) => Err(unread(
+                &wanted.path(),
+                &entry.path,
+                format!("it has none, and the column's initial default is not read: {why}"),
+            )),
+            None => Ok(ColumnSource::Null),
+        }
+    }
+
+    /// The one of `file` that carries no field id and has one of `wanted`'s names. A column that
+    /// carries another field's id is that field's, whatever it is called: a column dropped and
+    /// added again under its old name is a new one.
+    fn by_name(
+        &self,
+        file: &Fields,
+        by_id: &HashMap<i32, usize>,
+        wanted: &Wanted,
+    ) -> Result<Option<usize>> {
+        // Where every column has its id the mapping has nothing to say, broken or not.
+        if by_id.len() == file.len() {
+            return Ok(None);
+        }
+        let named = |name: &str| {
+            file.iter()
+                .position(|f| f.name() == name && field_id(f).is_none())
+        };
+        let (Some(names), Some(id)) = (&self.names, wanted.id) else {
+            return Ok(named(wanted.name));
+        };
+        match names {
+            Ok(names) => Ok(names
+                .get(&id)
+                .and_then(|names| names.iter().find_map(|n| named(n)))),
+            Err(why) => Err(EngineError::UnsupportedFormat {
+                detail: format!(
+                    "iceberg: the table's `{NAME_MAPPING_KEY}`, which says what the columns of a \
+                     data file without field ids are, is not a name mapping: {why}"
+                ),
+            }),
+        }
+    }
+
+    fn identity<'a>(&'a self, entry: &'a DataFileEntry, id: i32) -> Identity<'a> {
+        let on_it = |f: &PartField| f.source_id == id && f.transform == Transform::Identity;
+        let only = || self.specs.values().next().filter(|_| self.specs.len() == 1);
+        let Some(spec) = entry
+            .spec_id
+            .and_then(|id| self.specs.get(&id))
+            .or_else(only)
+        else {
+            return match self.specs.values().flatten().any(on_it) {
+                true => Identity::Unknown,
+                false => Identity::None,
+            };
+        };
+        match spec.iter().position(on_it) {
+            None => Identity::None,
+            // A tuple of another length is not of this spec, and its places are not these fields'.
+            Some(at) if entry.partition.len() == spec.len() => match &entry.partition[at] {
+                Some(value) => Identity::Value(value),
+                None => Identity::Unknown,
+            },
+            Some(_) => Identity::Unknown,
+        }
+    }
+
+    /// `footer`, by which one of the table's files is read, with its timestamps of Parquet's old
+    /// 96-bit type in microseconds, as Iceberg's are, but where the table's own column is in
+    /// nanoseconds. Read as they are by default, all in nanoseconds, one before 1677 or after 2262
+    /// comes out as another date, and `9999-12-31` is a common one.
+    fn settled(
+        &self,
+        current: Option<&IcebergSchema>,
+        footer: ArrowReaderMetadata,
+    ) -> Result<ArrowReaderMetadata> {
+        let columns = footer.parquet_schema().columns();
+        let mut old = columns
+            .iter()
+            .map(|c| c.physical_type() == parquet::basic::Type::INT96);
+        if !old.clone().any(|old| old) {
+            return Ok(footer);
+        }
+        // In a file with no field ids two of them can have one name. The last of them stands: the
+        // current one, or the one added last.
+        let mut table: Vec<&IcebergField> = self.fields.values().collect();
+        table.sort_by_key(|f| f.id);
+        table.extend(current.iter().flat_map(|schema| &schema.fields));
+        let table = table.into_iter().filter_map(|f| {
+            let wanted = Wanted {
+                id: Some(f.id),
+                name: &f.name,
+                within: "",
+            };
+            Some((wanted, f.arrow_type.as_ref()?))
+        });
+        let fields = self.fields_settled(footer.schema().fields(), table, &mut old);
+        let schema = ArrowSchema::new_with_metadata(fields, footer.schema().metadata().clone());
+        let options = ArrowReaderOptions::new().with_schema(Arc::new(schema));
+        ArrowReaderMetadata::try_new(footer.metadata().clone(), options)
+            .map_err(EngineError::parquet)
+    }
+
+    /// [`Self::settled`] for `file`, its columns or the fields of a struct of its. `old` says of
+    /// each column of values whether it is of that type.
+    fn fields_settled<'a>(
+        &self,
+        file: &Fields,
+        table: impl Iterator<Item = (Wanted<'a>, &'a DataType)>,
+        old: &mut dyn Iterator<Item = bool>,
+    ) -> Fields {
+        let by_id = field_id_index(file);
+        let mut types = vec![None; file.len()];
+        for (wanted, ty) in table {
+            let at = wanted.id.and_then(|id| by_id.get(&id)).copied();
+            // A name mapping that is not one is said where the column is read.
+            let by_name = || self.by_name(file, &by_id, &wanted).ok().flatten();
+            if let Some(at) = at.or_else(by_name) {
+                types[at] = Some(ty);
+            }
+        }
+        let each = file.iter().zip(types);
+        each.map(|(field, ty)| self.field_settled(field, ty, old))
+            .collect()
+    }
+
+    fn field_settled(
+        &self,
+        field: &Field,
+        table: Option<&DataType>,
+        old: &mut dyn Iterator<Item = bool>,
+    ) -> Field {
+        use DataType::*;
+        let ty = match (field.data_type(), table) {
+            (Struct(file), table) => {
+                let inside = match table {
+                    Some(Struct(fields)) => fields.as_ref(),
+                    _ => &[],
+                };
+                let inside = inside.iter().map(|f| (Wanted::of(f, ""), f.data_type()));
+                Struct(self.fields_settled(file, inside, old))
+            }
+            (List(file), table) => {
+                let inside = match table {
+                    Some(List(element)) => Some(element.data_type()),
+                    _ => None,
+                };
+                List(Arc::new(self.field_settled(file, inside, old)))
+            }
+            // The key, and then the value, whatever the writer calls them.
+            (Map(entries, sorted), table) => {
+                let pair = |ty: &DataType| match ty {
+                    Struct(pair) => pair.clone(),
+                    _ => Fields::empty(),
+                };
+                let inside = match table {
+                    Some(Map(entries, _)) => pair(entries.data_type()),
+                    _ => Fields::empty(),
+                };
+                let mut inside = inside.iter().map(|f| f.data_type());
+                let file = pair(entries.data_type());
+                let file = file
+                    .iter()
+                    .map(|f| self.field_settled(f, inside.next(), old));
+                let entries = entries.as_ref().clone();
+                Map(
+                    Arc::new(entries.with_data_type(Struct(file.collect()))),
+                    *sorted,
+                )
+            }
+            (ty, table) => match (ty, old.next() == Some(true), table) {
+                (_, true, Some(Timestamp(TimeUnit::Nanosecond, _))) => ty.clone(),
+                (Timestamp(..), true, _) => Timestamp(TimeUnit::Microsecond, None),
+                _ => ty.clone(),
+            },
+        };
+        field.clone().with_data_type(ty)
+    }
+
+    /// Whether data file `entry`, if it leaves out the column of field `id`, still has a value for
+    /// it: its partition's, or the column's initial default.
+    fn gives(&self, entry: &DataFileEntry, id: i32) -> bool {
+        match self.identity(entry, id) {
+            Identity::Value(value) => *value != PartVal::Null,
+            Identity::Unknown => true,
+            Identity::None => self.defaults.contains_key(&id),
+        }
+    }
+
+    /// The table's `fields` as data file `entry` has them, each in as many rows as `rows`: `file`
+    /// and `columns` are the file's columns, or, `within` a nested one, the fields of a struct of
+    /// its. In the rows `rows` has null, those the struct itself is null in, a field the file
+    /// lacks has no value: SQL reads a field out of a struct without a look at the struct's nulls.
+    fn read_fields(
+        &self,
+        entry: &DataFileEntry,
+        file: &Fields,
+        columns: &[ArrayRef],
+        rows: &UInt32Array,
+        fields: &Fields,
+        within: &str,
+    ) -> Result<Vec<ArrayRef>> {
+        let by_id = field_id_index(file);
+        let read = |field: &Field| {
+            let wanted = Wanted::of(field, within);
+            let (ty, path) = (field.data_type(), wanted.path());
+            let one = match self.source(entry, file, &by_id, &wanted)? {
+                ColumnSource::Column(at) => return self.read_as(entry, &columns[at], ty, &path),
+                ColumnSource::Partition(value) => {
+                    partition_value(value, ty).map_err(|why| unread(&path, &entry.path, why))?
+                }
+                ColumnSource::Default(value) => self.read_as(entry, value, ty, &path)?,
+                ColumnSource::Null if rows.null_count() < rows.len() && !field.is_nullable() => {
+                    let why = "it has none, and the column is required and has no default";
+                    return Err(unread(&path, &entry.path, why));
+                }
+                ColumnSource::Null => return Ok(new_null_array(ty, rows.len())),
+            };
+            take(&one, rows, None).map_err(EngineError::arrow)
+        };
+        fields.iter().map(|field| read(field)).collect()
+    }
+
+    /// `array`, which data file `entry` has for the column or field at `path`, as the table's type
+    /// `to`: the fields inside a nested one are found as the table's columns are, each by its id,
+    /// and what is not nested is [`promoted`].
+    fn read_as(
+        &self,
+        entry: &DataFileEntry,
+        array: &ArrayRef,
+        to: &DataType,
+        path: &str,
+    ) -> Result<ArrayRef> {
+        let bad = |e: arrow_schema::ArrowError| unread(path, &entry.path, e);
+        // A list's element, and a map's key and value, are the only ones there are.
+        let inside = |array: &ArrayRef, field: &Field| {
+            let path = format!("{path}.{}", field.name());
+            self.read_as(entry, array, field.data_type(), &path)
+        };
+        Ok(match (array.data_type(), to) {
+            (from, to) if from == to => array.clone(),
+            (DataType::Struct(file), DataType::Struct(fields)) => {
+                // Only the struct of a type this reader does not map, a `variant`, has fields with
+                // no ids of the table's. One more of them than it knows may be where a value is.
+                let unmapped = !self.fields.is_empty()
+                    && !fields.is_empty()
+                    && fields.iter().all(|f| field_id(f).is_none());
+                if unmapped && file.iter().any(|f| fields.find(f.name()).is_none()) {
+                    let why = format!(
+                        "it is {} there and {to} in another file, and this reader does not map \
+                         the column's type",
+                        array.data_type()
+                    );
+                    return Err(unread(path, &entry.path, why));
+                }
+                let from = array.as_struct();
+                let (n, within) = (from.len(), format!("{path}."));
+                let nulls = from.nulls().cloned();
+                let rows = UInt32Array::new(vec![0; n].into(), nulls.clone());
+                let columns =
+                    self.read_fields(entry, file, from.columns(), &rows, fields, &within)?;
+                Arc::new(
+                    StructArray::try_new_with_length(fields.clone(), columns, nulls, n)
+                        .map_err(bad)?,
+                )
+            }
+            (DataType::List(_), DataType::List(element)) => {
+                let from = array.as_list::<i32>();
+                let values = inside(from.values(), element)?;
+                let (offsets, nulls) = (from.offsets().clone(), from.nulls().cloned());
+                Arc::new(ListArray::try_new(element.clone(), offsets, values, nulls).map_err(bad)?)
+            }
+            (DataType::Map(..), DataType::Map(entries, sorted)) => {
+                let from = array.as_map();
+                let DataType::Struct(pair) = entries.data_type() else {
+                    unreachable!("a map's entries are a struct");
+                };
+                let columns = vec![
+                    inside(from.keys(), &pair[0])?,
+                    inside(from.values(), &pair[1])?,
+                ];
+                let pairs = StructArray::try_new(pair.clone(), columns, None).map_err(bad)?;
+                let (offsets, nulls) = (from.offsets().clone(), from.nulls().cloned());
+                Arc::new(
+                    MapArray::try_new(entries.clone(), offsets, pairs, nulls, *sorted)
+                        .map_err(bad)?,
+                )
+            }
+            _ => {
+                promoted(array, to, self.any_cast).map_err(|why| unread(path, &entry.path, why))?
+            }
+        })
+    }
+
+    /// The columns an equality delete on `ids` compares, as `entry`'s rows have them, each in the
+    /// type the table's schema gives it: `None` for one that is null in every row.
+    fn keys(
+        &self,
+        entry: &DataFileEntry,
+        batch: &RecordBatch,
+        ids: &[i32],
+    ) -> Result<Vec<Option<ArrayRef>>> {
+        let schema = batch.schema();
+        let by_id = field_id_index(schema.fields());
+        ids.iter()
+            .map(|id| {
+                let (wanted, ty) = self.key(id);
+                let n = batch.num_rows();
+                let value = match self.source(entry, schema.fields(), &by_id, &wanted)? {
+                    ColumnSource::Column(at) => Ok(batch.column(at).clone()),
+                    // Compared as null, it would delete nothing, and nobody would be told.
+                    ColumnSource::Null if ty.is_none() && !self.fields.is_empty() => {
+                        return Err(EngineError::UnsupportedFormat {
+                            detail: format!(
+                                "iceberg: an equality delete compares field-id {id}, which data \
+                                 file {} does not have, and which is no column of any of the \
+                                 table's schemas in a type this reader maps",
+                                entry.path.display()
+                            ),
+                        })
+                    }
+                    ColumnSource::Null => return Ok(None),
+                    ColumnSource::Default(value) => {
+                        take(value, &all(n), None).map_err(EngineError::arrow)
+                    }
+                    ColumnSource::Partition(value) => match ty {
+                        Some(ty) => partition_value(value, ty)
+                            .map_err(|why| unread(wanted.name, &entry.path, why))
+                            .and_then(|value| {
+                                take(&value, &all(n), None).map_err(EngineError::arrow)
+                            }),
+                        None => return Err(unread(wanted.name, &entry.path, UNMAPPED)),
+                    },
+                }?;
+                in_type(&value, ty)
+                    .map(Some)
+                    .map_err(|why| unread(wanted.name, &entry.path, why))
+            })
+            .collect()
+    }
+
+    /// The column an equality delete names by `id`, and its type, when a schema of the table has it
+    /// and this reader maps it.
+    fn key(&self, id: &i32) -> (Wanted<'_>, Option<&DataType>) {
+        let field = self.fields.get(id);
+        let wanted = Wanted {
+            id: Some(*id),
+            name: field.map_or("", |f| f.name.as_str()),
+            within: "",
+        };
+        (wanted, field.and_then(|f| f.arrow_type.as_ref()))
+    }
+
+    /// Each row of an equality-delete file, as a key over `ids` ([`row_keys`]).
+    fn delete_keys(&self, bytes: Bytes, path: &Path, ids: &[i32]) -> Result<HashSet<String>> {
+        let footer = ArrowReaderMetadata::load(&bytes, reader_options());
+        let footer = self.settled(None, footer.map_err(EngineError::parquet)?)?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, footer);
+        let reader = reader.build().map_err(EngineError::parquet)?;
+        let mut keys = HashSet::new();
+        for batch in reader {
+            let batch = batch.map_err(EngineError::arrow)?;
+            let schema = batch.schema();
+            let by_id = field_id_index(schema.fields());
+            let columns = ids
+                .iter()
+                .map(|id| {
+                    let (wanted, ty) = self.key(id);
+                    let at = match by_id.get(id) {
+                        Some(&at) => Some(at),
+                        None => self.by_name(schema.fields(), &by_id, &wanted)?,
+                    };
+                    match at {
+                        Some(at) => in_type(batch.column(at), ty)
+                            .map(Some)
+                            .map_err(|why| unread(wanted.name, path, why)),
+                        // Read as null, it would delete every row whose own column is one.
+                        None => Err(EngineError::UnsupportedFormat {
+                            detail: format!(
+                                "iceberg: equality-delete file {} has no top-level column of \
+                                 field-id {id}, which it is recorded to compare",
+                                path.display()
+                            ),
+                        }),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            keys.extend(row_keys(&columns, batch.num_rows())?);
+        }
+        Ok(keys)
+    }
+}
+
+/// The error for a column of a file that is not read, for the reason `why`.
+fn unread(column: &str, file: &Path, why: impl std::fmt::Display) -> EngineError {
+    EngineError::UnsupportedFormat {
+        detail: format!(
+            "iceberg: column `{column}` is not read from {}: {why}",
+            file.display()
+        ),
+    }
+}
+
+/// What `e` says, without the words for its kind, to be said within another error.
+fn reason(e: EngineError) -> String {
+    match e {
+        EngineError::UnsupportedFormat { detail } => detail,
+        other => other.to_string(),
+    }
+}
+
+/// A cast that fails on a value its type does not hold, where Arrow's own makes it a null.
+const STRICT: CastOptions<'static> = CastOptions {
+    safe: false,
+    format_options: FormatOptions::new(),
+};
+
+/// `column` in the type `ty`, when that is known.
+fn in_type(column: &ArrayRef, ty: Option<&DataType>) -> std::result::Result<ArrayRef, String> {
+    match ty {
+        Some(ty) => promoted(column, ty, false),
+        None => Ok(column.clone()),
+    }
+}
+
+/// A file's column that is not nested, in the table's type `to`. A value `to` does not hold is an
+/// error, and so is a type that is not one it [`promotes`], unless it is read by `any_cast`.
+fn promoted(
+    column: &ArrayRef,
+    to: &DataType,
+    any_cast: bool,
+) -> std::result::Result<ArrayRef, String> {
+    let cast = |column: &ArrayRef, to: &DataType| {
+        arrow_cast::cast_with_options(column, to, &STRICT).map_err(|e| e.to_string())
+    };
+    match (column.data_type(), to) {
+        (from, to) if from == to => Ok(column.clone()),
+        (from, to) if !any_cast && !promotes(from, to) => Err(format!(
+            "it is {from} there, which is not read as the table's {to}"
+        )),
+        // Through seconds, which hold every date: Arrow does not check that a finer unit does.
+        (DataType::Date32, DataType::Timestamp(..)) => cast(
+            &cast(column, &DataType::Timestamp(TimeUnit::Second, None))?,
+            to,
+        ),
+        _ => cast(column, to),
+    }
+}
+
+/// Whether a column of type `from` in a data file is read as the table's `to`: the promotions
+/// Iceberg allows (an integer or a float to a wider one, a decimal to one of more digits, a date to
+/// a timestamp without a zone), and the Parquet types writers have one of Iceberg's in: text not
+/// said to be text, a time or a timestamp in another unit, and a timestamp said to be in UTC or not.
+fn promotes(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    let decimal = |t: &DataType| match *t {
+        Decimal128(p, s) | Decimal256(p, s) => Some((p, s)),
+        _ => None,
+    };
+    if let (Some((p, s)), Some((to_p, to_s))) = (decimal(from), decimal(to)) {
+        return s == to_s && p <= to_p;
+    }
+    match (from, to) {
+        (Null, _) | (Date32, Timestamp(_, None)) => true,
+        (Timestamp(..), Timestamp(..)) => true,
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => true,
+        (Utf8 | Binary, Utf8 | Binary) => true,
+        (FixedSizeBinary(_), Binary) | (Binary, FixedSizeBinary(_)) => true,
+        _ => {
+            ((from.is_integer() && to.is_integer()) || (from.is_floating() && to.is_floating()))
+                && from.primitive_width() <= to.primitive_width()
+        }
+    }
+}
+
+/// Why a value that is not in a file's own column cannot be made one.
+const UNMAPPED: &str = "it has none, and this reader does not map the column's type";
+
+/// The place of an array's only value, `n` times.
+fn all(n: usize) -> UInt32Array {
+    UInt32Array::from(vec![0; n])
+}
+
+/// How a table's files are opened: by the Parquet schema they have, which holds the field ids. The
+/// Arrow schema some writers leave beside it may lack them, and says no more than which of Arrow's
+/// layouts of a type the writer had its rows in.
+pub(crate) fn reader_options() -> ArrowReaderOptions {
+    ArrowReaderOptions::new().with_skip_arrow_metadata(true)
+}
+
+/// A partition value as an array of one, of type `ty`.
+fn partition_value(value: &PartVal, ty: &DataType) -> std::result::Result<ArrayRef, String> {
+    let bad = || format!("it has none, and the file's partition value is not of type {ty}");
+    let array: ArrayRef = match (value, ty) {
+        (PartVal::Bool(b), DataType::Boolean) => {
+            Arc::new(arrow_array::BooleanArray::from(vec![*b]))
+        }
+        (PartVal::Int(v), DataType::Int32 | DataType::Date32) => {
+            Arc::new(arrow_array::Int32Array::from(vec![
+                i32::try_from(*v).map_err(|_| bad())?
+            ]))
+        }
+        (PartVal::Date(v), DataType::Date32) => Arc::new(Date32Array::from(vec![*v])),
+        (PartVal::Int(v), DataType::Int64 | DataType::Time64(_) | DataType::Timestamp(..)) => {
+            Arc::new(arrow_array::Int64Array::from(vec![*v]))
+        }
+        (PartVal::Float(v), DataType::Float32 | DataType::Float64) => {
+            Arc::new(Float64Array::from(vec![*v]))
+        }
+        (PartVal::Decimal(v), DataType::Decimal128(p, s)) => Arc::new(
+            Decimal128Array::from(vec![*v])
+                .with_precision_and_scale(*p, *s)
+                .map_err(|e| e.to_string())?,
+        ),
+        (PartVal::Str(v), DataType::Utf8) => Arc::new(StringArray::from(vec![v.as_str()])),
+        (PartVal::Bytes(v), DataType::Binary) => {
+            Arc::new(arrow_array::BinaryArray::from(vec![v.as_slice()]))
+        }
+        (PartVal::Bytes(v), DataType::FixedSizeBinary(n)) => fixed(v, *n).ok_or_else(bad)?,
+        _ => return Err(bad()),
+    };
+    // The number a date, a time or a timestamp is counted in, or a `float` as the double it was.
+    arrow_cast::cast_with_options(&array, ty, &STRICT).map_err(|e| e.to_string())
+}
+
+/// `bytes` as a `fixed` of `n` bytes, an array of one: `None` when they are not `n`.
+fn fixed(bytes: &[u8], n: i32) -> Option<ArrayRef> {
+    let one = std::iter::once(bytes).filter(|b| i32::try_from(b.len()) == Ok(n));
+    let array = FixedSizeBinaryArray::try_from_iter(one).ok()?;
+    Some(Arc::new(array))
+}
+
+#[cfg(feature = "sql")]
+impl TablePlan {
+    /// Each data file's key, begun with `all` ([`crate::engine::sql::by_file::KnownFiles::keys`]):
+    /// the table's schema and [`ColumnRules`], and of the file all that its entry says and what each
+    /// equality delete that reaches it holds.
+    pub(crate) fn file_keys(
+        &self,
+        all: crate::engine::sql::by_file::Key,
+    ) -> Vec<crate::engine::sql::by_file::Key> {
+        use crate::engine::sql::by_file::Key;
+        use std::collections::BTreeMap;
+        fn sorted<T>(of: &HashMap<i32, T>) -> BTreeMap<&i32, &T> {
+            of.iter().collect()
+        }
+        // Not `Debug` of the whole: a map says its entries in another order each time.
+        let ColumnRules {
+            fields,
+            defaults,
+            names,
+            specs,
+            any_cast,
+        } = &self.columns;
+        let names = names.as_ref().map(|n| n.as_ref().map(sorted));
+        let all = all
+            .with(format!("{:?}", self.schema))
+            .with(format!("{:?}", sorted(fields)))
+            .with(format!("{:?}", sorted(defaults)))
+            .with(format!("{names:?}"))
+            .with(format!("{:?}", sorted(specs)))
+            .with(format!("{any_cast}"));
+        let deletes: Vec<String> = (self.equality_deletes.iter())
+            .map(|delete| {
+                let mut keys: Vec<&String> = delete.keys.iter().collect();
+                keys.sort_unstable();
+                let of = Key::default().with(format!("{:?}", delete.field_ids));
+                keys.into_iter().fold(of, |key, k| key.with(k)).hex()
+            })
+            .collect();
+        let key = |file: &DataFileEntry| {
+            let DataFileEntry {
+                path,
+                size,
+                deletes: positions,
+                seq,
+                added,
+                stats,
+                partition,
+                spec_id,
+                contents,
+            } = file;
+            let positions: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let mut key = all
+                .clone()
+                .with(path.as_os_str().as_encoded_bytes())
+                .with(format!("{size:?} {seq} {added:?} {spec_id:?}"))
+                .with(stats.record_count.to_string())
+                .with(format!("{partition:?}"))
+                .with(contents.as_deref().unwrap_or_default())
+                .with(positions);
+            // In no order of the manifests', which a rewrite of them changes.
+            let mut reach: Vec<&String> = (self.equality_deletes.iter().zip(&deletes))
+                .filter(|(delete, _)| delete.reaches(file, self.single_partition_spec))
+                .map(|(_, held)| held)
+                .collect();
+            reach.sort_unstable();
+            for delete in reach {
+                key = key.with(delete);
+            }
+            key
+        };
+        self.files.iter().map(key).collect()
+    }
 }
 
 impl DataFileEntry {
@@ -314,16 +1108,27 @@ impl TablePlan {
         !self.equality_deletes.is_empty() || self.files.iter().any(|f| !f.deletes.is_empty())
     }
 
+    /// The schema the table's rows are read in, as its metadata gives it: `None` where that
+    /// declares none, or has a column of a type this reader does not map, which only a data file
+    /// can say ([`target_schema`]).
+    pub fn metadata_schema(&self) -> Option<SchemaRef> {
+        let fields = self.schema.as_ref()?.fields.iter();
+        let fields = fields.map(|f| Some(target_field(f, f.arrow_type.clone()?)));
+        Some(Arc::new(ArrowSchema::new(
+            fields.collect::<Option<Vec<_>>>()?,
+        )))
+    }
+
+    /// How one of its files, which has `footer`, is read: see [`ColumnRules::settled`].
+    pub(crate) fn settled(&self, footer: ArrowReaderMetadata) -> Result<ArrowReaderMetadata> {
+        self.columns.settled(self.schema.as_ref(), footer)
+    }
+
     /// The schema a plan with no data files reads as, no rows of: its own, when that is complete
-    /// ([`Self::schema_complete`]). `None` when the plan has files or its schema is not complete,
-    /// and the schema is then a data file's to give.
-    pub fn empty_schema(&self) -> Result<Option<SchemaRef>> {
-        match &self.schema {
-            Some(schema) if self.files.is_empty() && self.schema_complete => {
-                target_schema(schema, &ArrowSchema::empty()).map(Some)
-            }
-            _ => Ok(None),
-        }
+    /// ([`Self::schema_complete`]). `None` when the plan has files or its schema is not complete.
+    pub fn empty_schema(&self) -> Option<SchemaRef> {
+        self.metadata_schema()
+            .filter(|_| self.files.is_empty() && self.schema_complete)
     }
 }
 
@@ -655,8 +1460,8 @@ fn describe_from(
             .map(|f| crate::engine::ColumnSchema {
                 name: f.name.clone(),
                 data_type: match &f.arrow_type {
-                    Some(t) => format!("{t}"),
-                    None => raw_types.get(&f.id).cloned().unwrap_or_default(),
+                    Some(t) if !t.is_nested() => format!("{t}"),
+                    _ => raw_types.get(&f.id).cloned().unwrap_or_default(),
                 },
                 nullable: !f.required,
             })
@@ -730,7 +1535,7 @@ fn describe_from(
                     out.note(why);
                     (None, None)
                 }
-                // A type this reader maps to none (`timestamp_ns`, a struct, a list, …).
+                // A type this reader maps to none (`variant`, `geometry`, …).
                 None => {
                     out.note(BOUNDS_TAKEN);
                     (None, None)
@@ -904,9 +1709,11 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
     // manifest-list entry when the manifest-entry leaves it null) and its manifest's partition
     // spec (when the metadata declares it).
     let specs = partition_specs(&meta);
+    let columns = column_rules(&meta);
     let mut data_files: Vec<DataFileEntry> = Vec::new();
     let mut pos_delete_files: Vec<PathBuf> = Vec::new();
-    let mut eq_delete_specs: Vec<EqDeleteSpec> = Vec::new();
+    // Each with the file its keys are in, read once it is known to reach a data file.
+    let mut eq_delete_files: Vec<(PathBuf, EqualityDelete)> = Vec::new();
     let mut skipped_non_parquet = 0usize;
     // Delete files this reader cannot parse — in practice **Iceberg v3 deletion vectors**, which
     // are Puffin blobs (`file_format = "puffin"`) carried in a delete manifest. Dropping a *data*
@@ -942,24 +1749,28 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
                     size: e.file_size,
                     deletes: BTreeSet::new(),
                     seq,
+                    added: e.snapshot.or(listed.added),
                     stats: std::mem::take(&mut e.stats),
                     partition: std::mem::take(&mut e.partition),
                     spec_id,
                     contents: None,
                 }),
                 (1, 1) => pos_delete_files.push(files.resolve(&e.file_path)?),
-                (1, 2) => eq_delete_specs.push(EqDeleteSpec {
-                    path: files.resolve(&e.file_path)?,
-                    field_ids: std::mem::take(&mut e.equality_ids),
-                    seq,
-                    // A spec that partitions nothing (no fields, or only `void` ones) makes the
-                    // delete the whole table's, however many slots its tuple has.
-                    partition: match spec_id.and_then(|id| specs.get(&id)) {
-                        Some(false) => Vec::new(),
-                        _ => std::mem::take(&mut e.partition),
+                (1, 2) => eq_delete_files.push((
+                    files.resolve(&e.file_path)?,
+                    EqualityDelete {
+                        field_ids: std::mem::take(&mut e.equality_ids),
+                        keys: HashSet::new(),
+                        seq,
+                        // A spec that partitions nothing (no fields, or only `void` ones) makes the
+                        // delete the whole table's, however many slots its tuple has.
+                        partition: match spec_id.and_then(|id| specs.get(&id)) {
+                            Some(false) => Vec::new(),
+                            _ => std::mem::take(&mut e.partition),
+                        },
+                        spec_id,
                     },
-                    spec_id,
-                }),
+                )),
                 _ => {}
             }
         }
@@ -979,20 +1790,27 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
         }
     }
 
-    // Read every equality-delete file into its key set over the equality columns.
+    // Read into its key set each equality-delete file that reaches a data file. One that reaches
+    // none is what a compaction leaves behind, and nothing is lost by passing it over.
+    let single_partition_spec = has_single_partition_spec(&meta);
     let mut equality_deletes = Vec::new();
-    for spec in eq_delete_specs {
-        if spec.field_ids.is_empty() {
+    for (path, mut delete) in eq_delete_files {
+        let reaches = |file| delete.reaches(file, single_partition_spec);
+        if !data_files.iter().any(reaches) {
             continue;
         }
-        let keys = read_equality_delete_keys(files.read(&spec.path)?, &spec.field_ids)?;
-        equality_deletes.push(EqualityDelete {
-            field_ids: spec.field_ids,
-            keys,
-            seq: spec.seq,
-            partition: spec.partition,
-            spec_id: spec.spec_id,
-        });
+        // Left out, its deleted rows would come back as live ones.
+        if delete.field_ids.is_empty() {
+            return Err(EngineError::UnsupportedFormat {
+                detail: format!(
+                    "iceberg: equality-delete file {} is recorded with no columns to compare \
+                     (`equality_ids`), so which rows it deletes is not known",
+                    path.display()
+                ),
+            });
+        }
+        delete.keys = columns.delete_keys(files.read(&path)?, &path, &delete.field_ids)?;
+        equality_deletes.push(delete);
     }
 
     for file in &mut data_files {
@@ -1054,11 +1872,15 @@ fn plan_from(files: &dyn TableFiles, meta: &[u8]) -> Result<TablePlan> {
         schema: parse_current_schema(&meta),
         equality_deletes,
         partition_spec: parse_partition_spec(&meta),
-        single_partition_spec: has_single_partition_spec(&meta),
+        columns,
+        single_partition_spec,
         skipped_non_parquet,
         format_version,
         committed_ms,
         schema_complete: false,
+        table_uuid: (meta.get("table-uuid").and_then(|v| v.as_str()))
+            .filter(|uuid| uuid.contains(|c| c != '0' && c != '-'))
+            .map(str::to_string),
     })
 }
 
@@ -1115,18 +1937,115 @@ fn parse_partition_spec(meta: &serde_json::Value) -> Vec<PartField> {
     } else {
         meta.get("partition-spec").and_then(|v| v.as_array())
     };
-    let Some(fields) = fields else {
-        return Vec::new();
-    };
+    fields.map_or_else(Vec::new, |fields| partition_fields(fields))
+}
+
+/// A partition spec's `fields`, every one of them in its place: a file's partition tuple has a
+/// value for each. One that names no single source column (v3's `source-ids`), or no transform, is
+/// no column's.
+fn partition_fields(fields: &[serde_json::Value]) -> Vec<PartField> {
     fields
         .iter()
-        .filter_map(|f| {
-            Some(PartField {
-                source_id: f.get("source-id")?.as_i64()? as i32,
-                transform: parse_transform(f.get("transform")?.as_str()?),
-            })
+        .map(|f| {
+            let source_id = f
+                .get("source-id")
+                .and_then(|v| v.as_i64())
+                .and_then(|id| i32::try_from(id).ok());
+            let transform = f.get("transform").and_then(|v| v.as_str());
+            match (source_id, transform) {
+                (Some(source_id), Some(transform)) => PartField {
+                    source_id,
+                    transform: parse_transform(transform),
+                },
+                _ => PartField {
+                    source_id: 0,
+                    transform: Transform::Other,
+                },
+            }
         })
         .collect()
+}
+
+/// The table property that holds its name mapping, as JSON.
+const NAME_MAPPING_KEY: &str = "schema.name-mapping.default";
+
+/// What the metadata says of columns that data files leave out ([`ColumnRules`]).
+fn column_rules(meta: &serde_json::Value) -> ColumnRules {
+    let mut fields = HashMap::new();
+    let mut defaults = HashMap::new();
+    let schemas = meta.get("schemas").and_then(|v| v.as_array());
+    // The current one last, so that its fields are the ones kept.
+    for schema in schemas
+        .into_iter()
+        .flatten()
+        .chain(current_schema_object(meta))
+    {
+        for field in parse_schema(schema).into_iter().flat_map(|s| s.fields) {
+            fields.insert(field.id, field);
+        }
+        initial_defaults(schema, &mut defaults);
+    }
+    let names = meta
+        .get("properties")
+        .and_then(|p| p.get(NAME_MAPPING_KEY))
+        .and_then(|v| v.as_str())
+        .map(name_mapping);
+    let mut specs: HashMap<i32, Vec<PartField>> = meta
+        .get("partition-specs")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|spec| {
+            let id = i32::try_from(spec.get("spec-id")?.as_i64()?).ok()?;
+            Some((id, partition_fields(spec.get("fields")?.as_array()?)))
+        })
+        .collect();
+    // v1 metadata has one spec, and names it by no id.
+    if specs.is_empty() {
+        specs.insert(0, parse_partition_spec(meta));
+    }
+    ColumnRules {
+        fields,
+        defaults,
+        names,
+        specs,
+        any_cast: false,
+    }
+}
+
+/// A name mapping's fields: each field id, at every level, with the names a file written without
+/// ids may have it by. An error says what is not as the format has it. Passed over, a broken entry
+/// would leave its column null.
+fn name_mapping(text: &str) -> std::result::Result<HashMap<i32, Vec<String>>, String> {
+    fn add(
+        fields: &serde_json::Value,
+        out: &mut HashMap<i32, Vec<String>>,
+    ) -> std::result::Result<(), String> {
+        for field in fields.as_array().ok_or("its fields are not a list")? {
+            let names = field.get("names").and_then(|n| n.as_array());
+            let names = names.and_then(|names| {
+                let names = names.iter().map(|n| Some(n.as_str()?.to_string()));
+                names.collect::<Option<Vec<_>>>()
+            });
+            let names = names.ok_or("a field has no list of `names`")?;
+            // A column of the files that is none of the table's has no id.
+            if let Some(id) = field.get("field-id").filter(|id| !id.is_null()) {
+                let id = id.as_i64().and_then(|id| i32::try_from(id).ok());
+                let id = id.ok_or("a `field-id` is not a field id")?;
+                if out.insert(id, names).is_some() {
+                    return Err(format!("field id {id} is in it twice"));
+                }
+            }
+            if let Some(fields) = field.get("fields").filter(|f| !f.is_null()) {
+                add(fields, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mapping = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut names = HashMap::new();
+    add(&mapping, &mut names)?;
+    Ok(names)
 }
 
 fn parse_transform(s: &str) -> Transform {
@@ -1164,16 +2083,85 @@ fn parse_schema(schema_obj: &serde_json::Value) -> Option<IcebergSchema> {
         let id = f.get("id")?.as_i64()? as i32;
         let name = f.get("name")?.as_str()?.to_string();
         let required = f.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
-        let arrow_type = f.get("type").and_then(iceberg_type_to_arrow);
+        let ty = f.get("type");
+        let arrow_type = ty.and_then(iceberg_type_to_arrow);
+        let unmapped = ty.filter(|_| arrow_type.is_none()).cloned();
         fields.push(IcebergField {
             id,
             name,
             required,
             arrow_type,
-            initial_default: None,
+            unmapped,
         });
     }
     (!fields.is_empty()).then_some(IcebergSchema { fields })
+}
+
+/// Adds to `out` the initial default of every field inside the Iceberg type `ty`, at every level: a
+/// schema is a type too, a struct of the table's columns.
+fn initial_defaults(ty: &serde_json::Value, out: &mut HashMap<i32, InitialDefault>) {
+    for inner in ["element", "key", "value"] {
+        if let Some(ty) = ty.get(inner) {
+            initial_defaults(ty, out);
+        }
+    }
+    for field in ty
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let id = field.get("id").and_then(|id| id.as_i64());
+        let id = id.and_then(|id| i32::try_from(id).ok());
+        let (Some(id), Some(ty)) = (id, field.get("type")) else {
+            continue;
+        };
+        // Those of a struct's own fields first, which make up the struct's.
+        initial_defaults(ty, out);
+        match field.get("initial-default") {
+            None | Some(serde_json::Value::Null) => out.remove(&id),
+            Some(value) => out.insert(id, default_value(value, ty, out)),
+        };
+    }
+}
+
+/// An `initial-default` of the Iceberg type `ty`. Iceberg writes a boolean and a number as JSON's
+/// own, `binary` and `fixed` in hex, a struct as `{}`, which has its fields' own defaults
+/// (`inside`), and any other type that is not nested as text.
+fn default_value(
+    value: &serde_json::Value,
+    ty: &serde_json::Value,
+    inside: &HashMap<i32, InitialDefault>,
+) -> InitialDefault {
+    let dt = iceberg_type_to_arrow(ty).ok_or("this reader does not map its type")?;
+    let text = match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match &dt {
+        DataType::Struct(fields) if text == "{}" => {
+            let default = |f: &Field| match field_id(f).and_then(|id| inside.get(&id)) {
+                Some(default) => default.clone(),
+                None => Ok(new_null_array(f.data_type(), 1)),
+            };
+            let columns = fields.iter().map(|f| default(f));
+            let columns = columns.collect::<std::result::Result<_, _>>()?;
+            StructArray::try_new_with_length(fields.clone(), columns, None, 1)
+                .map(|one| Arc::new(one) as ArrayRef)
+                .map_err(|e| e.to_string())
+        }
+        DataType::Binary | DataType::FixedSizeBinary(_) if ty.as_str() != Some("uuid") => {
+            let one = hex_bytes(&text).and_then(|bytes| match dt {
+                DataType::FixedSizeBinary(n) => fixed(&bytes, n),
+                _ => Some(Arc::new(arrow_array::BinaryArray::from(vec![
+                    bytes.as_slice()
+                ]))),
+            });
+            one.ok_or_else(|| format!("it is not a {dt} written in hex"))
+        }
+        dt if dt.is_nested() => Err("one of a nested type is not read".to_string()),
+        dt => array_from_text(&[Some(&text)], dt).map_err(reason),
+    }
 }
 
 fn current_schema_object(meta: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -1191,9 +2179,53 @@ fn current_schema_object(meta: &serde_json::Value) -> Option<&serde_json::Value>
     meta.get("schema") // v1 fallback
 }
 
-/// Map an Iceberg primitive type name to its Arrow type. Nested/unknown types return `None`
-/// (the reader keeps the data file's physical type for that column).
+/// Map an Iceberg type to its Arrow type, a nested one's fields each with its field id. A type this
+/// reader does not map, or a nested one with such a type inside, returns `None`: only a data file
+/// can say what that is ([`target_schema`]).
 fn iceberg_type_to_arrow(t: &serde_json::Value) -> Option<DataType> {
+    arrow_type_with(t, &|_| None)
+}
+
+/// [`iceberg_type_to_arrow`], where a field inside a nested type that is of one this reader does not
+/// map has the type `other` gives its field id.
+fn arrow_type_with(
+    t: &serde_json::Value,
+    other: &dyn Fn(i32) -> Option<DataType>,
+) -> Option<DataType> {
+    let field = |name: &str, id: &serde_json::Value, ty: &serde_json::Value, required: bool| {
+        let id = i32::try_from(id.as_i64()?).ok()?;
+        let dt = match arrow_type_with(ty, other) {
+            None if !ty.is_object() => other(id)?,
+            dt => dt?,
+        };
+        Some(Arc::new(with_field_id(Field::new(name, dt, !required), id)))
+    };
+    let required =
+        |of: &serde_json::Value, key: &str| of.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    match t.get("type").and_then(|v| v.as_str()) {
+        Some("struct") => {
+            let fields = t.get("fields")?.as_array()?.iter().map(|f| {
+                let name = f.get("name")?.as_str()?;
+                field(name, f.get("id")?, f.get("type")?, required(f, "required"))
+            });
+            return Some(DataType::Struct(fields.collect::<Option<_>>()?));
+        }
+        Some("list") => {
+            let required = required(t, "element-required");
+            let element = field("element", t.get("element-id")?, t.get("element")?, required)?;
+            return Some(DataType::List(element));
+        }
+        Some("map") => {
+            let key = field("key", t.get("key-id")?, t.get("key")?, true)?;
+            let required = required(t, "value-required");
+            let value = field("value", t.get("value-id")?, t.get("value")?, required)?;
+            // The entries' field is Parquet's group, which has no field id.
+            let pair = DataType::Struct([key, value].into_iter().collect());
+            let entries = Field::new("key_value", pair, false);
+            return Some(DataType::Map(Arc::new(entries), false));
+        }
+        _ => {}
+    }
     let s = t.as_str()?;
     Some(match s {
         "boolean" => DataType::Boolean,
@@ -1205,6 +2237,10 @@ fn iceberg_type_to_arrow(t: &serde_json::Value) -> Option<DataType> {
         "time" => DataType::Time64(TimeUnit::Microsecond),
         "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
         "timestamptz" => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+        "timestamp_ns" => DataType::Timestamp(TimeUnit::Nanosecond, None),
+        "timestamptz_ns" => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+        // No data file has a column of it, and it is always null.
+        "unknown" => DataType::Null,
         "string" => DataType::Utf8,
         "uuid" => DataType::FixedSizeBinary(16),
         "binary" => DataType::Binary,
@@ -1227,26 +2263,25 @@ fn iceberg_type_to_arrow(t: &serde_json::Value) -> Option<DataType> {
     })
 }
 
-/// Field-id → column-index map from a data file's Arrow schema (`PARQUET:field_id` metadata).
-fn field_id_index(schema: &ArrowSchema) -> HashMap<i32, usize> {
-    let mut m = HashMap::new();
-    for (i, f) in schema.fields().iter().enumerate() {
-        if let Some(id) = f
-            .metadata()
-            .get("PARQUET:field_id")
-            .and_then(|v| v.parse::<i32>().ok())
-        {
-            m.insert(id, i);
-        }
-    }
-    m
+/// The field metadata key Arrow's Parquet reader gives a column's field id under.
+const FIELD_ID_KEY: &str = "PARQUET:field_id";
+
+/// A column's Iceberg field id.
+fn field_id(field: &Field) -> Option<i32> {
+    field.metadata().get(FIELD_ID_KEY)?.parse().ok()
 }
 
-/// Build the fixed Arrow output schema for the current Iceberg schema. Types Iceberg marks as
-/// nested/unmapped are resolved from `sample` (a data file's Arrow schema) by field-id or name.
-/// The field metadata key [`target_schema`] records a column's initial default under, for
-/// [`project_batch`] to fill a file that predates the column with.
-pub(crate) const INITIAL_DEFAULT_KEY: &str = "lakeleto:initial-default";
+fn with_field_id(field: Field, id: i32) -> Field {
+    field.with_metadata(HashMap::from([(FIELD_ID_KEY.to_string(), id.to_string())]))
+}
+
+/// Field-id → index map of a data file's columns, or of one of its structs' fields.
+fn field_id_index(fields: &Fields) -> HashMap<i32, usize> {
+    let fields = fields.iter().enumerate();
+    fields
+        .filter_map(|(i, f)| Some((field_id(f)?, i)))
+        .collect()
+}
 
 /// Values written as text (as a DuckLake catalog stores inlined rows and defaults), as an Arrow
 /// array of type `dt`. `None` is null. A value that is not one of `dt`'s is an error, never a null.
@@ -1291,20 +2326,22 @@ pub(crate) fn array_from_text(values: &[Option<&str>], dt: &DataType) -> Result<
         _ => {
             // A zone written as `+00` (as Postgres and DuckDB print one) is `+00:00` to Arrow.
             let tz = matches!(dt, DataType::Timestamp(_, Some(_)));
+            // Text is itself, the spaces around it too.
+            let as_it_is = matches!(
+                dt,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            );
             let text: StringArray = values
                 .iter()
                 .map(|v| {
                     v.map(|s| match s.trim() {
+                        _ if as_it_is => s.to_string(),
                         s if tz && has_hour_only_zone(s) => format!("{s}:00"),
                         s => s.to_string(),
                     })
                 })
                 .collect();
-            let options = arrow_cast::CastOptions {
-                safe: false,
-                ..Default::default()
-            };
-            arrow_cast::cast_with_options(&text, dt, &options).map_err(|e| {
+            arrow_cast::cast_with_options(&text, dt, &STRICT).map_err(|e| {
                 EngineError::UnsupportedFormat {
                     detail: format!("a value written as text is not a {dt}: {e}"),
                 }
@@ -1324,122 +2361,145 @@ fn has_hour_only_zone(s: &str) -> bool {
 
 /// A UUID written `8-4-4-4-12` (hyphens optional) as its 16 bytes.
 fn uuid_bytes(s: &str) -> Option<[u8; 16]> {
-    let hex: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
-    // Hex digits only: `from_str_radix` would take a sign.
-    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, pair) in hex.chunks(2).enumerate() {
-        let pair = std::str::from_utf8(pair).ok()?;
-        out[i] = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
+    hex_bytes(&s.replace('-', ""))?.try_into().ok()
 }
 
-pub fn target_schema(schema: &IcebergSchema, sample: &ArrowSchema) -> Result<SchemaRef> {
-    let by_id = field_id_index(sample);
+/// Bytes written in hex.
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    // Hex digits only: `from_str_radix` would take a sign.
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pairs = (0..s.len()).step_by(2);
+    pairs
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Column `field` in the Arrow type `ty`, its field id beside it.
+fn target_field(field: &IcebergField, ty: DataType) -> Field {
+    with_field_id(Field::new(&field.name, ty, !field.required), field.id)
+}
+
+/// The type of the field `id` among `fields`, or in one of them at any level.
+fn type_of_id(fields: &Fields, id: i32) -> Option<DataType> {
+    fields.iter().find_map(|field| {
+        if field_id(field) == Some(id) {
+            return Some(field.data_type().clone());
+        }
+        match field.data_type() {
+            DataType::Struct(fields) => type_of_id(fields, id),
+            DataType::List(one) | DataType::Map(one, _) => {
+                type_of_id(&[one.clone()].into_iter().collect(), id)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// The Arrow schema a table's rows are read in, for `schema`, the plan's current one. A column of a
+/// type this reader does not map, or a field of one inside a column, has the one `sample` (the
+/// first data file's Arrow schema) gives it, found by field id, or, a column, by the names one with
+/// none may have ([`ColumnRules`]). Where there is no such column, [`TablePlan::metadata_schema`]
+/// has it all and needs no file.
+pub fn target_schema(
+    plan: &TablePlan,
+    schema: &IcebergSchema,
+    sample: &ArrowSchema,
+) -> Result<SchemaRef> {
+    let by_id = field_id_index(sample.fields());
     let mut fields = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
-        let dt = match &f.arrow_type {
-            Some(dt) => dt.clone(),
-            None => {
-                let idx = by_id
-                    .get(&f.id)
-                    .copied()
-                    .or_else(|| sample.fields().iter().position(|sf| sf.name() == &f.name));
-                match idx {
-                    Some(i) => sample.field(i).data_type().clone(),
-                    None => {
-                        return Err(EngineError::UnsupportedFormat {
-                            detail: format!(
-                                "iceberg: cannot resolve a type for column `{}` (field-id {})",
-                                f.name, f.id
-                            ),
-                        })
-                    }
-                }
+        let dt = match (&f.arrow_type, &f.unmapped) {
+            (Some(dt), _) => Some(dt.clone()),
+            (None, Some(ty)) if ty.is_object() => {
+                arrow_type_with(ty, &|id| type_of_id(sample.fields(), id))
+            }
+            _ => {
+                let wanted = Wanted {
+                    id: Some(f.id),
+                    name: &f.name,
+                    within: "",
+                };
+                let at = match by_id.get(&f.id) {
+                    Some(&at) => Some(at),
+                    None => plan.columns.by_name(sample.fields(), &by_id, &wanted)?,
+                };
+                at.map(|i| sample.field(i).data_type().clone())
             }
         };
-        let mut md = HashMap::new();
-        md.insert("PARQUET:field_id".to_string(), f.id.to_string());
-        if let Some(default) = &f.initial_default {
-            md.insert(INITIAL_DEFAULT_KEY.to_string(), default.clone());
-        }
-        fields.push(Field::new(&f.name, dt, !f.required).with_metadata(md));
+        let dt = dt.ok_or_else(|| EngineError::UnsupportedFormat {
+            detail: format!(
+                "iceberg: cannot resolve a type for column `{}` (field-id {})",
+                f.name, f.id
+            ),
+        })?;
+        fields.push(target_field(f, dt));
     }
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
-/// Where column `target` is in a data file whose Arrow schema is `src`: by its field id
-/// (`by_id`, from [`field_id_index`]), else by name. `None` when the file predates the column.
-fn source_column(src: &ArrowSchema, by_id: &HashMap<i32, usize>, target: &Field) -> Option<usize> {
-    target
-        .metadata()
-        .get("PARQUET:field_id")
-        .and_then(|v| v.parse::<i32>().ok())
-        .and_then(|id| by_id.get(&id).copied())
-        .or_else(|| {
-            src.fields()
-                .iter()
-                .position(|sf| sf.name() == target.name())
-        })
-}
-
-/// The columns of a data file whose Arrow schema is `file` that a read into `target` needs, as
-/// indices of the file's top-level columns, in the file's order: each of `target`'s columns the
+/// The columns of data file `entry`, whose Arrow schema is `file`, that a read into `target` needs,
+/// as indices of the file's top-level columns, in the file's order: each of `target`'s columns the
 /// file has, found as [`project_batch`] finds it, and each column `ids` names by field id, as
-/// [`row_keys`] finds an equality delete's key columns. A column the file predates is not among
-/// them; [`project_batch`] fills it.
+/// [`equality_keys`] finds an equality delete's key columns. A column the file leaves out is not
+/// among them; [`project_batch`] fills it.
 pub fn file_columns(
+    plan: &TablePlan,
+    entry: &DataFileEntry,
     file: &ArrowSchema,
     target: &ArrowSchema,
     ids: impl IntoIterator<Item = i32>,
-) -> Vec<usize> {
-    let by_id = field_id_index(file);
-    let mut columns: BTreeSet<usize> = target
+) -> Result<Vec<usize>> {
+    let rules = &plan.columns;
+    let by_id = field_id_index(file.fields());
+    let keys = ids.into_iter().map(|id| rules.key(&id).0);
+    let mut columns = BTreeSet::new();
+    for wanted in target
         .fields()
         .iter()
-        .filter_map(|tf| source_column(file, &by_id, tf))
-        .collect();
-    columns.extend(ids.into_iter().filter_map(|id| by_id.get(&id).copied()));
-    columns.into_iter().collect()
+        .map(|f| Wanted::of(f, ""))
+        .chain(keys)
+    {
+        if let ColumnSource::Column(at) = rules.source(entry, file.fields(), &by_id, &wanted)? {
+            columns.insert(at);
+        }
+    }
+    Ok(columns.into_iter().collect())
 }
 
-/// Project a data-file batch onto `target` (schema evolution): match each target column to the
-/// file's by field-id (falling back to name when the file carries no field-ids), cast promoted
-/// types, and null-fill columns the file predates. A `target` of no columns keeps the batch's
-/// row count.
-pub fn project_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
-    let src = batch.schema();
-    let by_id = field_id_index(&src);
-    let n = batch.num_rows();
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-    for tf in target.fields() {
-        let want = tf.data_type();
-        let col = match source_column(&src, &by_id, tf) {
-            Some(i) => {
-                let c = batch.column(i).clone();
-                if c.data_type() == want {
-                    c
-                } else {
-                    arrow_cast::cast(&c, want).map_err(EngineError::arrow)?
-                }
-            }
-            // A column the file predates holds its initial default, when it has one.
-            None => match tf.metadata().get(INITIAL_DEFAULT_KEY) {
-                Some(default) => array_from_text(&vec![Some(default.as_str()); n], want)?,
-                None => new_null_array(want, n),
-            },
-        };
-        cols.push(col);
-    }
+/// Project a batch of data file `entry` onto `target` (schema evolution): match each target column,
+/// and each field inside one, to the file's by field-id, cast promoted types, and fill what the
+/// file leaves out as [`ColumnRules`] says. A `target` of no columns keeps the batch's row count.
+pub fn project_batch(
+    plan: &TablePlan,
+    entry: &DataFileEntry,
+    batch: &RecordBatch,
+    target: &SchemaRef,
+) -> Result<RecordBatch> {
+    let (file, n) = (batch.schema(), batch.num_rows());
+    let columns = batch.columns();
+    let columns =
+        plan.columns
+            .read_fields(entry, file.fields(), columns, &all(n), target.fields(), "")?;
     RecordBatch::try_new_with_options(
         target.clone(),
-        cols,
+        columns,
         &RecordBatchOptions::new().with_row_count(Some(n)),
     )
     .map_err(EngineError::arrow)
+}
+
+/// Each row of a batch of data file `entry`, as the key equality delete `delete` holds a deleted
+/// row by.
+pub fn equality_keys(
+    plan: &TablePlan,
+    entry: &DataFileEntry,
+    batch: &RecordBatch,
+    delete: &EqualityDelete,
+) -> Result<Vec<String>> {
+    let columns = plan.columns.keys(entry, batch, &delete.field_ids)?;
+    row_keys(&columns, batch.num_rows())
 }
 
 // ---- where a table's files are ----------------------------------------------------------
@@ -1732,6 +2792,8 @@ struct ListedManifest {
     /// The partition spec the manifest's entries were written under (`partition_spec_id`, which
     /// writers always record).
     spec_id: Option<i32>,
+    /// The snapshot that added the manifest, inherited likewise.
+    added: Option<i64>,
 }
 
 /// A manifest list's entries.
@@ -1755,6 +2817,7 @@ fn read_manifest_list(bytes: &[u8], path: &Path) -> Result<Vec<ListedManifest>> 
                 content,
                 seq,
                 spec_id,
+                added: field(&record, "added_snapshot_id").and_then(as_i64),
             });
         }
     }
@@ -1773,6 +2836,8 @@ struct ManifestEntry {
     file_size: Option<u64>,
     /// Entry sequence number (nullable → inherit the manifest's).
     sequence_number: Option<i64>,
+    /// The snapshot that added the file (nullable → the one that added the manifest).
+    snapshot: Option<i64>,
     /// data_file.equality_ids — the field-ids an equality-delete file matches on.
     equality_ids: Vec<i32>,
     /// Per-column bounds / null counts / record count (for statistics pruning).
@@ -1783,7 +2848,8 @@ struct ManifestEntry {
 
 /// Read a manifest's entries (works for both data and delete manifests).
 fn read_manifest_entries(bytes: &[u8], path: &Path) -> Result<Vec<ManifestEntry>> {
-    let reader = Reader::new(bytes)
+    let bytes = with_readable_schema(bytes);
+    let reader = Reader::new(&*bytes)
         .map_err(|e| EngineError::Other(format!("iceberg: manifest {}: {e}", path.display())))?;
     let mut out = Vec::new();
     for record in reader {
@@ -1831,6 +2897,7 @@ fn read_manifest_entries(bytes: &[u8], path: &Path) -> Result<Vec<ManifestEntry>
             file_format,
             file_size,
             sequence_number,
+            snapshot: field(&record, "snapshot_id").and_then(as_i64),
             equality_ids,
             stats,
             partition,
@@ -1839,77 +2906,154 @@ fn read_manifest_entries(bytes: &[u8], path: &Path) -> Result<Vec<ManifestEntry>
     Ok(out)
 }
 
-/// Extract a manifest `partition` struct's field values (in order) into the pruner's [`PartVal`]s.
-/// Nulls and unhandled Avro shapes become `None` (so the pruner keeps the file, never over-skips).
+/// An Avro file's `bytes`, its schema put in a form apache-avro reads. Of a partition's values it
+/// does not read a `uuid` as Iceberg writes one, a `fixed`, but takes a length to come before the
+/// 16 bytes; nor two columns of one `fixed` type, a decimal's included. The second is the first's
+/// name, which it does not know for a decimal's, or, as pyiceberg writes it, the first defined over
+/// again, which it refuses.
+fn with_readable_schema(bytes: &[u8]) -> Cow<'_, [u8]> {
+    use serde_json::Value as Json;
+
+    /// Takes the logical type off each `uuid` in `schema`, and has each `fixed` after the first of
+    /// its name defined where it stands, under a name of its own. `fixed` is those so far, by name.
+    /// Says whether there was any.
+    fn mend(schema: &mut Json, fixed: &mut HashMap<String, Json>) -> bool {
+        match schema {
+            Json::String(name) => {
+                let Some(mut first) = fixed.get(name.as_str()).cloned() else {
+                    return false;
+                };
+                mend(&mut first, fixed);
+                *schema = first;
+                true
+            }
+            Json::Array(all) => all.iter_mut().fold(false, |any, s| mend(s, fixed) | any),
+            Json::Object(of) if of.get("type").is_some_and(|ty| ty == "fixed") => {
+                let uuid = of.get("logicalType").is_some_and(|ty| ty == "uuid");
+                if uuid {
+                    of.remove("logicalType");
+                }
+                let Some(mut name) = of.get("name").and_then(Json::as_str).map(String::from) else {
+                    return uuid;
+                };
+                let again = fixed.contains_key(&name);
+                if again {
+                    name = format!("_{}", fixed.len());
+                    of.insert("name".into(), name.clone().into());
+                }
+                fixed.insert(name, schema.clone());
+                uuid || again
+            }
+            Json::Object(of) => ["type", "fields", "items", "values"]
+                .into_iter()
+                .fold(false, |any, key| {
+                    of.get_mut(key).is_some_and(|s| mend(s, fixed)) | any
+                }),
+            _ => false,
+        }
+    }
+    let mended = || {
+        // The key in the file's header, after its length; the schema's own length follows, seven
+        // bits to a byte, the least first, and doubled (Avro's `long`).
+        const KEY: &[u8] = b"\x16avro.schema";
+        let start = bytes.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+        let mut at = start;
+        let mut doubled = 0usize;
+        for shift in (0..usize::BITS).step_by(7) {
+            let byte = *bytes.get(at)?;
+            at += 1;
+            doubled |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let end = at.checked_add(doubled / 2)?;
+        let mut schema = serde_json::from_slice(bytes.get(at..end)?).ok()?;
+        if !mend(&mut schema, &mut HashMap::new()) {
+            return None;
+        }
+        let text = serde_json::to_vec(&schema).ok()?;
+        let mut mended = bytes[..start].to_vec();
+        let mut doubled = text.len() * 2;
+        while doubled > 0x7f {
+            mended.push((doubled & 0x7f) as u8 | 0x80);
+            doubled >>= 7;
+        }
+        mended.push(doubled as u8);
+        mended.extend(text);
+        mended.extend(&bytes[end..]);
+        Some(mended)
+    };
+    mended().map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// Extract a manifest `partition` struct's field values (in order) into [`PartVal`]s. One of a
+/// shape Iceberg writes no partition value in is `None`.
 fn as_partition(v: &Value) -> Vec<Option<PartVal>> {
     match unwrap(v) {
-        Value::Record(fields) => fields
-            .iter()
-            .map(|(_, val)| match unwrap(val) {
-                Value::Int(i) => Some(PartVal::Int(*i as i64)),
-                Value::Long(i) => Some(PartVal::Int(*i)),
-                Value::String(s) => Some(PartVal::Str(s.clone())),
-                _ => None,
-            })
-            .collect(),
+        Value::Record(fields) => fields.iter().map(|(_, val)| as_part_val(val)).collect(),
         _ => Vec::new(),
     }
 }
 
-/// Encode each row of `batch` into a key over the columns identified by `field_ids` (in order),
-/// using type-aware value formatting — so an equality-delete key and a data-row key compare equal
-/// exactly when the equality-column values do (across int↔long promotion etc.).
-pub fn row_keys(batch: &RecordBatch, field_ids: &[i32]) -> Result<Vec<String>> {
-    let by_id = field_id_index(&batch.schema());
-    // Distinct sentinels so a NULL never collides with an empty string or a literal separator.
-    let opts = FormatOptions::default().with_null("\u{0}∅");
-    // Each key column as it prints, so a `timestamptz` read as `UTC` encodes in every build.
-    let columns = field_ids
-        .iter()
-        .map(|id| {
-            by_id
-                .get(id)
-                .map(|&i| crate::zone::printable(batch.column(i)))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut formatters: Vec<Option<ArrayFormatter>> = Vec::with_capacity(field_ids.len());
-    for column in &columns {
-        match column {
-            Some(column) => formatters.push(Some(
-                ArrayFormatter::try_new(column, &opts).map_err(EngineError::arrow)?,
-            )),
-            None => formatters.push(None), // column absent → treated as null
+fn as_part_val(v: &Value) -> Option<PartVal> {
+    Some(match unwrap(v) {
+        Value::Null => PartVal::Null,
+        Value::Boolean(b) => PartVal::Bool(*b),
+        Value::Int(i) => PartVal::Int(i64::from(*i)),
+        Value::Date(i) => PartVal::Date(*i),
+        Value::Long(i)
+        | Value::TimeMicros(i)
+        | Value::TimestampMicros(i)
+        | Value::TimestampNanos(i)
+        | Value::LocalTimestampMicros(i)
+        | Value::LocalTimestampNanos(i) => PartVal::Int(*i),
+        Value::Float(f) => PartVal::Float(f64::from(*f)),
+        Value::Double(f) => PartVal::Float(*f),
+        Value::Decimal(d) => {
+            let bytes = Vec::<u8>::try_from(d).ok()?;
+            PartVal::Decimal(decode_i128_be(&bytes)?)
         }
-    }
-    let n = batch.num_rows();
-    let mut keys = Vec::with_capacity(n);
-    for r in 0..n {
-        let mut key = String::new();
-        for f in &formatters {
-            match f {
-                Some(fmt) => {
-                    let _ = write!(key, "{}", fmt.value(r));
-                }
-                None => key.push_str("\u{0}∅"),
-            }
-            key.push('\u{1f}'); // unit separator between columns
-        }
-        keys.push(key);
-    }
-    Ok(keys)
+        Value::String(s) => PartVal::Str(s.clone()),
+        Value::Bytes(b) | Value::Fixed(_, b) => PartVal::Bytes(b.clone()),
+        Value::Uuid(u) => PartVal::Bytes(u.as_bytes().to_vec()),
+        _ => return None,
+    })
 }
 
-/// Read an equality-delete Parquet file → the set of encoded keys over `field_ids`.
-fn read_equality_delete_keys(bytes: Bytes, field_ids: &[i32]) -> Result<HashSet<String>> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(EngineError::parquet)?;
-    let reader = builder.build().map_err(EngineError::parquet)?;
-    let mut keys = HashSet::new();
-    for batch in reader {
-        let batch = batch.map_err(EngineError::arrow)?;
-        for k in row_keys(&batch, field_ids)? {
-            keys.insert(k);
+/// Encode each of `n` rows into a key over `columns` (in order; `None` is null in every row): each
+/// cell as its type prints it, after its length, so an equality-delete key and a data-row key are
+/// equal exactly when their values are, whatever the text in them. Both sides' columns are in the
+/// table's own types ([`promoted`]): a `float` prints otherwise than the `double` it became.
+fn row_keys(columns: &[Option<ArrayRef>], n: usize) -> Result<Vec<String>> {
+    let opts = FormatOptions::default();
+    // Each key column as it prints, so a `timestamptz` read as `UTC` encodes in every build.
+    let columns = columns
+        .iter()
+        .map(|c| c.as_ref().map(crate::zone::printable).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    let columns = columns
+        .iter()
+        .map(|c| match c {
+            Some(c) => ArrayFormatter::try_new(c, &opts)
+                .map(|cells| Some((c, cells)))
+                .map_err(EngineError::arrow),
+            None => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut keys = Vec::with_capacity(n);
+    for row in 0..n {
+        let mut key = String::new();
+        for column in &columns {
+            match column {
+                Some((c, cells)) if c.is_valid(row) => {
+                    let cell = cells.value(row).to_string();
+                    let _ = write!(key, "{}:{cell}", cell.len());
+                }
+                _ => key.push('-'),
+            }
         }
+        keys.push(key);
     }
     Ok(keys)
 }
@@ -1919,8 +3063,10 @@ fn read_equality_delete_keys(bytes: Bytes, field_ids: &[i32]) -> Result<HashSet<
 fn read_positional_deletes(bytes: Bytes, path: &Path) -> Result<Vec<(String, i64)>> {
     use arrow_array::{Array, Int64Array, StringArray};
 
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(EngineError::parquet)?;
-    let reader = builder.build().map_err(EngineError::parquet)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, reader_options());
+    let reader = reader
+        .and_then(|r| r.build())
+        .map_err(EngineError::parquet)?;
     let mut out = Vec::new();
     for batch in reader {
         let batch = batch.map_err(EngineError::arrow)?;
@@ -2149,8 +3295,16 @@ fn range_might_match(op: FilterOp, lower: &PruneVal, upper: &PruneVal, value: &P
 }
 
 /// Can this data file possibly contain a row matching `filter`? Conservative — `true` unless the
-/// stats prove otherwise. `field` is the current-schema column named by the filter.
-fn file_might_match(filter: &FilterSpec, stats: &FileStats, field: &IcebergField) -> bool {
+/// stats prove otherwise. `field` is the current-schema column named by the filter. `given`: the
+/// file's rows have a value of it even where the file leaves the column out
+/// ([`ColumnRules::gives`]), so a count of nulls, which could be of a column left out, proves
+/// nothing.
+fn file_might_match(
+    filter: &FilterSpec,
+    stats: &FileStats,
+    field: &IcebergField,
+    given: bool,
+) -> bool {
     let Some(dt) = &field.arrow_type else {
         return true;
     };
@@ -2160,7 +3314,8 @@ fn file_might_match(filter: &FilterSpec, stats: &FileStats, field: &IcebergField
     }
     let id = field.id;
     // NaN is counted separately from nulls, so an all-null file stays all-null for float columns.
-    let all_null = stats.record_count > 0
+    let all_null = !given
+        && stats.record_count > 0
         && stats
             .null_counts
             .get(&id)
@@ -2205,7 +3360,12 @@ pub fn select_row_groups(
         .iter()
         .map(|f| (f.name.as_str(), f))
         .collect();
-    let by_id = field_id_index(parquet_schema);
+    let by_id = field_id_index(parquet_schema.fields());
+    // A row group's statistics are its leaf columns', and a nested column has several: a column's
+    // place among them is not its place among the file's columns.
+    let leaves = meta.file_metadata().schema_descr();
+    let leaf =
+        |top: usize| (0..leaves.num_columns()).find(|&l| leaves.get_column_root_idx(l) == top);
 
     // Precompute (parquet column index, op, value) for each filter we can evaluate at row-group
     // granularity (Int32/Int64/Utf8 columns present in this file).
@@ -2225,7 +3385,8 @@ pub fn select_row_groups(
             Some(DataType::Utf8) => true,
             _ => continue, // only int/long/utf8 prune cleanly against Parquet typed stats
         };
-        let (Some(&col), Some(dt)) = (by_id.get(&field.id), field.arrow_type.as_ref()) else {
+        let col = by_id.get(&field.id).and_then(|&top| leaf(top));
+        let (Some(col), Some(dt)) = (col, field.arrow_type.as_ref()) else {
             continue; // column absent from this file (e.g. added later) → can't prune on it
         };
         let Some(value) = parse_filter_val(dt, &f.value) else {
@@ -2328,9 +3489,22 @@ fn partition_might_match(
             transform_value(&pf.transform, dt, &filter.value),
             entry.partition.get(i),
         ) else {
-            continue; // unhandled transform/type or null/absent partition value → can't prune
+            continue; // unhandled transform/type or absent partition value → can't prune
         };
-        if expected != *actual {
+        // pyiceberg's `add_files` records null for a value it could not tell, of a file that may
+        // hold any ([`ColumnRules`]).
+        if *actual == PartVal::Null {
+            continue;
+        }
+        // Old writers rounded a timestamp before 1970 towards it, and recorded the day or the hour
+        // after its own: a file is kept for either, as Iceberg keeps one.
+        let next = match (&pf.transform, dt, &expected) {
+            (Transform::Day | Transform::Hour, DataType::Timestamp(..), PartVal::Int(v)) => {
+                (*v < 0).then(|| PartVal::Int(v + 1))
+            }
+            _ => None,
+        };
+        if expected != *actual && next.as_ref() != Some(actual) {
             return false; // this partition can't hold `col = v`
         }
     }
@@ -2463,7 +3637,8 @@ pub fn keep_mask(plan: &TablePlan, filters: &[FilterSpec]) -> Vec<bool> {
                 .iter()
                 .all(|filter| match by_name.get(filter.column.as_str()) {
                     Some(field) => {
-                        file_might_match(filter, &entry.stats, field)
+                        let given = plan.columns.gives(entry, field.id);
+                        file_might_match(filter, &entry.stats, field, given)
                             && partition_might_match(filter, entry, spec, field)
                     }
                     None => true, // filter on an unknown column → can't prune
@@ -2490,6 +3665,7 @@ pub fn prune(plan: &TablePlan, filters: &[FilterSpec]) -> (TablePlan, usize) {
             schema: plan.schema.clone(),
             equality_deletes: plan.equality_deletes.clone(),
             partition_spec: plan.partition_spec.clone(),
+            columns: plan.columns.clone(),
             // Carried, not recomputed: pruning drops files, it does not change how many partition
             // specs the table has, and defaulting this to `false` here would silently widen every
             // pruned scan's deletes.
@@ -2498,6 +3674,7 @@ pub fn prune(plan: &TablePlan, filters: &[FilterSpec]) -> (TablePlan, usize) {
             format_version: plan.format_version,
             committed_ms: plan.committed_ms,
             schema_complete: plan.schema_complete,
+            table_uuid: plan.table_uuid.clone(),
         },
         skipped,
     )
@@ -2627,24 +3804,12 @@ mod tests {
     #[test]
     fn a_timestamptz_key_is_the_same_for_utc_and_the_zero_offset() {
         let keys = |zone: &str| {
-            let at = Field::new(
-                "at",
-                DataType::Timestamp(TimeUnit::Microsecond, Some(zone.into())),
-                true,
-            )
-            .with_metadata(HashMap::from([(
-                "PARQUET:field_id".to_string(),
-                "7".to_string(),
-            )]));
             let values = TimestampMicrosecondArray::from(vec![Some(1_704_164_645_123_456), None])
                 .with_timezone(zone);
-            let batch =
-                RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![at])), vec![Arc::new(values)])
-                    .unwrap();
-            row_keys(&batch, &[7]).unwrap()
+            row_keys(&[Some(Arc::new(values))], 2).unwrap()
         };
         assert_eq!(keys("UTC"), keys("+00:00"));
-        assert!(keys("UTC")[0].starts_with("2024-01-02T03:04:05.123456Z"));
+        assert!(keys("UTC")[0].contains("2024-01-02T03:04:05.123456Z"));
     }
 
     #[test]
@@ -2789,7 +3954,7 @@ mod tests {
     }
 
     /// The conservative direction, stated as a test because it is a deliberate asymmetry: an
-    /// undecoded slot (`None` — a null value, or a partition type this reader does not model) is
+    /// undecoded slot (`None`, a partition value of a type this reader does not decode) is
     /// "unknown", never "equal". Unknown keeps the delete, because resurfacing a deleted row is
     /// the failure this module refuses elsewhere, while dropping a live row is recoverable.
     #[test]
@@ -2812,11 +3977,84 @@ mod tests {
             size: None,
             deletes: BTreeSet::new(),
             seq: 1,
+            added: None,
             stats: FileStats::default(),
             partition,
             spec_id: spec,
             contents: None,
         }
+    }
+
+    /// An Avro file of one record: `(name, type, value)` of each field.
+    #[cfg(feature = "sql")]
+    fn avro(fields: &[(&str, &str, Value)]) -> Vec<u8> {
+        let of = fields
+            .iter()
+            .map(|(name, ty, _)| format!(r#"{{"name": "{name}", "type": {ty}}}"#));
+        let schema = format!(
+            r#"{{"type": "record", "name": "r", "fields": [{}]}}"#,
+            of.collect::<Vec<_>>().join(", ")
+        );
+        let schema = apache_avro::Schema::parse_str(&schema).unwrap();
+        let record = fields.iter().map(|(n, _, v)| (n.to_string(), v.clone()));
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(Value::Record(record.collect())).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    /// Nothing in a format version 1 table's metadata but its snapshot tells a file from one of the
+    /// same path and size that was in the table before it: the sequence numbers are all 0. A file
+    /// keeps its snapshot, and so its key, when its manifest is written again.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn a_file_with_the_path_of_an_earlier_one_has_a_key_of_its_own() {
+        let key = |entry: Option<i64>, manifest: i64| {
+            let dir = tempfile::tempdir().unwrap();
+            let metadata = dir.path().join("metadata");
+            std::fs::create_dir(&metadata).unwrap();
+            let (text, long) = (r#""string""#, r#""long""#);
+            let string = |s: &str| Value::String(s.to_string());
+            let entry = match entry {
+                None => Value::Union(0, Box::new(Value::Null)),
+                Some(id) => Value::Union(1, Box::new(Value::Long(id))),
+            };
+            let file = r#"{"type": "record", "name": "f", "fields": [
+                {"name": "file_path", "type": "string"},
+                {"name": "file_format", "type": "string"},
+                {"name": "record_count", "type": "long"},
+                {"name": "file_size_in_bytes", "type": "long"}]}"#;
+            let of_file = Value::Record(vec![
+                ("file_path".to_string(), string("data/000000_0.parquet")),
+                ("file_format".to_string(), string("PARQUET")),
+                ("record_count".to_string(), Value::Long(3)),
+                ("file_size_in_bytes".to_string(), Value::Long(731)),
+            ]);
+            let written = avro(&[
+                ("status", r#""int""#, Value::Int(1)),
+                ("snapshot_id", r#"["null", "long"]"#, entry),
+                ("data_file", file, of_file),
+            ]);
+            std::fs::write(metadata.join("m.avro"), written).unwrap();
+            let listed = avro(&[
+                ("manifest_path", text, string("metadata/m.avro")),
+                ("partition_spec_id", r#""int""#, Value::Int(0)),
+                ("added_snapshot_id", long, Value::Long(manifest)),
+            ]);
+            std::fs::write(metadata.join("list.avro"), listed).unwrap();
+            let table = r#"{"format-version": 1, "current-snapshot-id": 9,
+                "schema": {"type": "struct", "fields": [
+                    {"id": 1, "name": "id", "type": "long", "required": false}]},
+                "snapshots": [{"snapshot-id": 9, "manifest-list": "metadata/list.avro"}]}"#;
+            std::fs::write(metadata.join("v1.metadata.json"), table).unwrap();
+            let plan = plan(dir.path()).unwrap();
+            assert_eq!(plan.files.len(), 1);
+            // The folder is another each time.
+            let mut plan = plan;
+            plan.files[0].path = PathBuf::from("data/000000_0.parquet");
+            plan.file_keys(Default::default()).remove(0).hex()
+        };
+        assert_ne!(key(None, 1), key(None, 2));
+        assert_eq!(key(None, 1), key(Some(1), 2));
     }
 
     /// With both specs known, a partitioned delete reaches only files of its own spec, and of

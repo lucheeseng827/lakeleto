@@ -88,6 +88,11 @@ impl EngineRegistry {
         self.sql.is_some()
     }
 
+    /// Is there an SQL engine that reads files here, rather than asks a server for them?
+    pub fn has_sql_here(&self) -> bool {
+        self.sql.as_ref().is_some_and(|sql| sql.peer().is_none())
+    }
+
     /// Can SQL run at all: over files on the SQL engine, or over a database on its own engine?
     pub fn can_query(&self) -> bool {
         self.sql.is_some() || self.database.is_some()

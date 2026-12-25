@@ -154,12 +154,17 @@ impl Tools {
         self.root.as_deref()
     }
 
-    /// The tools this build and configuration can run. `query` needs an SQL engine, and
-    /// `catalog_ls` the `catalog` feature and no `--root`, which refuses every catalog reference.
+    /// The tools this build and configuration can run. `query` needs an SQL engine, `checksum`
+    /// one that reads files itself, as [`checksum`](crate::checksum) does, and `catalog_ls` the
+    /// `catalog` feature and no `--root`, which refuses every catalog reference.
     fn names(&self) -> Vec<&'static str> {
         let mut names = vec!["list", "describe", "preview", "profile"];
         if self.engines.can_query() {
             names.push("query");
+        }
+        #[cfg(feature = "sql")]
+        if self.engines.has_sql_here() {
+            names.push("checksum");
         }
         #[cfg(feature = "catalog")]
         if self.root.is_none() {
@@ -194,6 +199,11 @@ impl Tools {
         if self.engines.can_query() {
             s.push_str(" `query` runs SQL over the tables you name.");
         }
+        if self.offers("checksum") {
+            s.push_str(
+                " To find out whether two tables hold the same rows, call `checksum` with both.",
+            );
+        }
         s.push_str(" `list` shows a directory's tables.");
         if self.offers("catalog_ls") {
             s.push_str(" `catalog_ls` browses the configured Iceberg REST catalogs.");
@@ -222,6 +232,8 @@ impl Tools {
             "preview" => self.preview(ctx, args),
             "profile" => self.profile(ctx, args),
             "query" => self.query(ctx, args),
+            #[cfg(feature = "sql")]
+            "checksum" => self.checksum(ctx, args),
             #[cfg(feature = "catalog")]
             "catalog_ls" => self.catalog_ls(ctx, args),
             #[cfg(test)]
@@ -596,6 +608,91 @@ impl Tools {
         )
     }
 
+    /// `checksum`: a table's row count and the sum of its rows' digests, or, with `against`,
+    /// whether two tables hold the same rows.
+    #[cfg(feature = "sql")]
+    fn checksum(&self, ctx: &RequestContext, args: &Map<String, Value>) -> Outcome {
+        use crate::checksum::{checksum, compare};
+
+        let source = self.source(ctx, args)?;
+        let only = strings(args, "columns")?.unwrap_or_default();
+        // The command's option is an argument here.
+        let in_a_call = |e: EngineError| {
+            let refusal = Refusal::from(e);
+            Refusal {
+                message: refusal.message.replace("`--columns`", "`columns`"),
+                ..refusal
+            }
+        };
+        let (mut out, mut left_out) = (json!({}), 0);
+        let columns = match string(args, "against")? {
+            None => {
+                if let Some(of) = ["against_format", "against_json_path"]
+                    .into_iter()
+                    .find(|of| args.contains_key(*of))
+                {
+                    return Err(Refusal::invalid(format!(
+                        "`{of}` says how to read the table `against` names, and none is named"
+                    )));
+                }
+                let found = checksum(ctx, &self.engines, &source, &only).map_err(in_a_call)?;
+                out["source"] = json!(source.display());
+                out["row_count"] = json!(found.row_count);
+                out["sum"] = json!(found.sum);
+                found.columns
+            }
+            Some(_) => {
+                let against = self.open(
+                    ctx,
+                    required(args, "against")?,
+                    string(args, "against_format")?,
+                    string(args, "against_json_path")?,
+                )?;
+                let found =
+                    compare(ctx, &self.engines, &source, &against, &only).map_err(in_a_call)?;
+                out["same"] = json!(found.same());
+                out["source"] = json!(source.display());
+                out["row_count"] = json!(found.one.row_count);
+                out["sum"] = json!(found.one.sum.to_string());
+                out["against"] = json!({
+                    "source": against.display(),
+                    "row_count": found.other.row_count,
+                    "sum": found.other.sum.to_string(),
+                });
+                if !(found.only_in_one.is_empty() && found.only_in_other.is_empty()) {
+                    out["same_in_shared_columns"] = json!(found.same_rows());
+                    // Of the room that is left, a third for the one, and half of the rest for the
+                    // other: `columns` has what they leave.
+                    for (list, names, of) in [
+                        ("only_in_path", found.only_in_one, 3),
+                        ("only_in_against", found.only_in_other, 2),
+                    ] {
+                        let names = names.into_iter().map(Value::from).collect();
+                        out[list] = json!([]);
+                        let used = out.to_string().len() + NOTE_ROOM;
+                        let left = self.limits.max_bytes.saturating_sub(used);
+                        let cut;
+                        (out, cut) = fit(out, list, names, used + left / of)?;
+                        left_out += cut;
+                    }
+                }
+                found.columns
+            }
+        };
+        out["spec"] = json!(crate::row_digest::SPEC_VERSION);
+        out["digest"] = json!(crate::row_digest::DIGEST);
+        let columns = columns
+            .into_iter()
+            .map(|(name, form)| json!({ "name": name, "form": form }))
+            .collect();
+        let (mut out, cut) = fit(out, "columns", columns, self.limits.max_bytes)?;
+        left_out += cut;
+        if left_out > 0 {
+            cut_note(&mut out, left_out, "columns", self.limits.max_bytes);
+        }
+        Ok(out)
+    }
+
     #[cfg(feature = "catalog")]
     /// `catalog_ls`: the configured catalogs, a catalog's namespaces, or a namespace's
     /// namespaces and tables.
@@ -811,6 +908,39 @@ impl Tools {
                         "json_path": json_path,
                     },
                     "required": ["sql"],
+                }),
+            ),
+            "checksum" => (
+                "Checksum a table, or compare two",
+                "Whether two tables hold the same rows, each a file, a folder or a lakehouse table \
+                 in any format, but not a database's: `path` and `against`. Answers `same`, each \
+                 one's row count and sum, and the columns only one of them has. The order of rows \
+                 and of columns plays no part, and a duplicated row counts twice. Without \
+                 `against`, the row count and sum of `path` alone. No row is returned. It reads \
+                 every row of both, so on a large table it can run past the call's deadline: name \
+                 fewer `columns`. Not seen: a change smaller than a `form` of `rounded to 6 \
+                 place(s)` keeps, or than a microsecond; a timestamp with a zone and the same one \
+                 in UTC without; in a CSV, what its text loses as a number (`007` and `7`) or as \
+                 an empty field (`\"\"` and nothing); and in a JSON file, whether a value was in \
+                 quotes (`1` and `\"1\"`), in a column that has text or a whole number past 2^63 too.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": path,
+                        "against": {
+                            "type": "string",
+                            "description": "The table to compare it with, given as `path` is.",
+                        },
+                        "columns": {
+                            "type": "array", "items": { "type": "string" },
+                            "description": "Only these columns, which both must have.",
+                        },
+                        "format": format,
+                        "json_path": json_path,
+                        "against_format": format,
+                        "against_json_path": json_path,
+                    },
+                    "required": ["path"],
                 }),
             ),
             _ => (

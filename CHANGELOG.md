@@ -6,6 +6,264 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **`lakeleto checksum --state FILE` reads only the data files that are new or have other rows
+  deleted,** for an Iceberg, Delta or DuckLake table that is digested again and again. The file keeps
+  each data file's sum under a digest of all that it follows from, and no value, name or path of the table's
+  ([guide](docs/GUIDE.md#do-two-stores-hold-the-same-rows-checksum)). `-o json` has `files`, with how
+  many there are and how many were read.
+- **An agent can ask whether two tables hold the same rows:** `checksum`, a tool of `lakeleto mcp` and of
+  `POST /v1/mcp`. It takes `path` and `against`, of any two formats, and answers `same` with each one's
+  row count and sum, and no row. Each column is written in one form for both, so a `decimal(9,2)`
+  compares with a CSV's float. It reads every row of both, within the call's deadline.
+- **`lakeleto checksum --columns` takes a column's name in any capitals**, as the spec compares names,
+  unless two columns differ in nothing else.
+- **Notes.** A workspace holds notes: Markdown written beside the queries, about what a result
+  shows and why (protocol `1.17`).
+  - **In the web app:** a Notes section in the sidebar, grouped by folder as saved queries
+    are (title a note `folder/title`), and a tab to write a note in beside how it reads.
+    "Insert link…" writes a link to a saved query, a source or another note, and a click on
+    one opens it. A link to something deleted is drawn as broken.
+  - **A note is drawn as text.** Markup, a `<script>` and an image in a note are shown as
+    typed: nothing in a note runs, and nothing is fetched for one. A link is followed only to
+    `http:`, `https:`, `mailto:` or into the workspace.
+  - **On the server** a note is part of the workspace document, kept as given. A save from a
+    client that knows no notes keeps them, an export of a workspace with notes is a version 2
+    bundle that an older Lakeleto refuses, and an import keeps what a note's links name.
+  - **Two people in one note:** when both changed it, each keeps their own text in the note
+    and gets the other's as "(other version)" beside it, one for each note.
+  - **Before going back to an older Lakeleto** on the same workspace folder, export the
+    workspaces that have notes: an older server's next save writes the file without them.
+  - **A note about a column shows beside that column**, in Schema and Profile, however the
+    table was opened. "＋" beside a column, or above them for the whole dataset, starts a note
+    attached to it. A link to a column in any note's text (`lakeleto:conn/<id>#<column>`) counts
+    the same.
+  - **What a note is about says so.** A source and a saved query in the sidebar show how many
+    notes are about them and open them, and a note lists the notes that link to it. Notes are in
+    the command palette too.
+  - **Notes' tabs reopen with the workspace**, titled as the note is now.
+  - **A note can show results.** "Insert result…" puts a saved query's table or chart in a note,
+    with the queries laid over the chart, or the kept result of a past run as it was that day.
+    "Run note" runs the queries it shows, one after another; a query edited since its answer
+    says so. Opening a note runs nothing, and running one adds nothing to the run history.
+  - A note is attached to a saved source, or to a plain path. A table opened by a database or
+    bucket address is saved as a source first: a note is read by everyone in the workspace, and
+    such an address can hold a password.
+  See [CONFIG](docs/CONFIG.md#notes). The web bundle grew about 35 KB; no dependency was added.
+
+- **A teammate's change shows up without saving first.** The web app looks at the workspace
+  when its window comes back into view, and once a minute while it is in view (never more
+  than once in ten seconds). What someone else changed is merged in and said in a line at the
+  top; what is on screen and not yet saved stays there and is saved after. Before, an app
+  learned of another's change only when its own next save was refused. It is one `GET` of the
+  workspace, and one of the person's tabs where the server keeps them.
+
+### Changed
+- **Open tabs are kept beside the workspace, not in it** (protocol `1.16`). A workspace
+  document held the open tabs, so every tab opened, closed or typed in was a save of the whole
+  workspace, and two people in one workspace shared one tab list.
+  - **The server:** `GET` and `PUT /v1/workspaces/{id}/tabs` hold the caller's open tabs under
+    their own version, with `If-Match` as a workspace save has. `null` is "never saved", told
+    apart from `[]`. The workspace document, its `tabs` field and its version are not touched,
+    and an export carries the caller's tabs, which an import makes the importer's own.
+    `lakeleto serve` tells no caller from another, so it keeps one set per workspace.
+  - **The web app** saves its tabs there, and the workspace only when a source, a saved query,
+    a variable or its name changes. Two windows of one person merge their tabs when they
+    collide. A workspace from before opens on the tabs its document held, once. Against a
+    server without the route the app keeps tabs in the document as before, and where a server
+    lets a person read but not write, it keeps their tabs in the browser, with no error, stored
+    for that person alone. Tabs that were a person's own are never moved into the document.
+  - **The save loop is one module** (`frontend/src/saver.ts`), used for the workspace and for
+    the tabs, with its own tests.
+  - **For code that implements `WorkspaceStore`:** `tabs` and `save_tabs` are new and
+    provided: a store that leaves them out keeps no tabs, a server over it answers `501`, and
+    the web app falls back to the document.
+  See [CONFIG](docs/CONFIG.md#open-tabs-are-each-callers-own).
+- **`lakeleto checksum` follows version 1.0 of the row-digest spec**, and says `spec  1.0` where it
+  said `0.1-draft`. None of its numbers changes in any 1.x. They are the ones 0.7 gave, except for a
+  table with one of these:
+  - Some doubles from 8.5 billion up. Where two shortest decimals are equally close, as `.2` and `.3`
+    are to 1125899906842624.25, the even one is now taken. Postgres and DuckDB print that one, so a
+    file with such a value no longer differs from the table it was copied from.
+  - A capital letter past Z in a column's name. Only A to Z are lower-cased now, so `É` and `é` are
+    two columns, as they are to Postgres and DuckDB.
+- **`lakeleto checksum` sees every value of a CSV or JSON file.** It took a column's type from the first
+  rows, 1,000 of a CSV and 20,000 of a JSON file, and cut what came after to it: a time's milliseconds
+  where the first times had none, and a JSON field that no record had so far. Two files that differed
+  only there had one sum. It now reads the file through for its types first, so such a file is read
+  twice, and the sum of one that has such values is another. `query` still goes by the first rows.
+- **`lakeleto checksum` takes a CSV's column that has no value**, in all rows or in the first ones. It was
+  refused as of no type.
+- **`lakeleto checksum` refuses a folder of CSV files whose columns are not the same in each, in the same
+  order.** It read a file's values by their place under the names of another file, and gave the sum of
+  rows that are in neither. `query` still reads such a folder so.
+- **`lakeleto checksum` sees every digit of a JSON file's whole numbers past 2^63**, such as large ids. They
+  were read as floats, and two that are next to each other had one sum. They are compared as text, as
+  a CSV's are.
+- **`lakeleto checksum` refuses an infinite date or timestamp.** Arrow and Parquet have none, and
+  DuckDB writes one as the largest number of the type. It was summed as that number, a day in the
+  year 5881580, where a database refuses it. In a column of nanoseconds that number is also
+  2262-04-11 23:47:16.854775807, pandas' `Timestamp.max`, so a table that marks an open end with it
+  has no checksum either.
+- **`lakeleto checksum` takes a decimal of more than 38 digits' precision**, as BigQuery's
+  `BIGNUMERIC` is exported. It is compared at 18 places at most, and a value of more than 38 digits
+  once scaled is refused.
+
+### Fixed
+- **A far date in Parquet's old timestamp type is the date that was written.** Spark, Hive and Impala
+  write timestamps in 96 bits (`INT96`). Lakeleto read them as nanoseconds since 1970, which reach from
+  1677 to 2262, and showed any date outside of that as another one, with nothing said: the `9999-12-31`
+  that often stands for "no end" was `1816-03-29`. It was so in the grid, SQL, `profile`, `diff` and
+  `checksum`, for files, folders, stores and Delta tables (Iceberg tables have an entry of their own below).
+  - **They are read as microseconds now,** and shown as `Timestamp(µs)` where they were `Timestamp(ns)`.
+    The digits below a microsecond are left out, as DuckDB leaves them out. Where the writer noted another
+    unit or a time zone for the column, as PyArrow can, it is read as that says.
+  - **The `checksum` of a table with a far date in such a column is another one than before.** So can that
+    of a Delta table be whose files have digits below a microsecond: a time before 1970 was rounded up and
+    is rounded down, as in any other file, and a list of the old type, which is digested as text, has
+    them no more. Any other table's is the same.
+  - **A folder in which older files have the old type, and newer ones all microseconds or all nanoseconds,
+    is one table** in microseconds, where most were refused for a column of two types; `lakeleto drift`
+    finds no conflict in it either. If the newer ones are in UTC, so is the column. Where a writer noted
+    another unit or a time zone for the old ones, the newer ones must have the same, as before.
+  - **`lakeleto check` takes the two types for one** in a baseline of a Parquet file or folder that an
+    earlier version wrote. Such a baseline does not say which of its columns had the old type, so a column
+    of today's nanoseconds that is rewritten in microseconds passes too, until the baseline is written
+    again (`--update`). One that this version takes through a `--remote-url` server of an earlier one says
+    that the column changed, once that server is upgraded. `lakeleto diff` says that the types differ where
+    one file has the old type and the other has nanoseconds.
+  - **What is left:** SQL over files in a store, or over a pattern of local ones (`data/*.parquet`), still
+    reads a far date wrong inside a list whose parts have other names than the Parquet format gives them,
+    such as Hive's (`bag.array_element`). SQL over one local file or a folder reads it right, and so does
+    the grid, until it is told to sort or filter a file in a store, which SQL does.
+- **SQL compares a timestamp with a date before 1677 or after 2262.** `WHERE at < '9999-12-31'` was refused
+  ("Overflow converting 9999-12-31 00:00:00 to Nanosecond") for a table of any format, whatever the unit
+  of its column, and so was such a filter in the grid. It now finds the right rows, for `=`, `<>`, `<`, `<=`,
+  `>`, `>=`, `BETWEEN` and `IN`, with a text, a `TIMESTAMP` or a `DATE`.
+  - **A date column with such a date in it** compares with a timestamp too. It was refused as well.
+  - **A column in nanoseconds beside a time in another unit** that nanoseconds do not hold, such as
+    `at < arrow_cast('9999-12-31', 'Timestamp(µs)')`, found no row and said nothing.
+  - **A date beside a column that has a time zone** is compared whatever the season. `day <= at` was refused
+    ("Selectivity is out of limit") for some columns, whose times lie on both sides of a change of the clock.
+  - **A time with more digits than the column has is compared as it is written.** In a column of seconds
+    `at = '2024-05-06T00:00:00.5'` found the row of `00:00:00`, and `at < '2024-05-06T00:00:00.5'` did not.
+    The same was so of a digit below a millisecond or a microsecond in a column of those.
+    What a query rounds itself is still rounded, as in `at = '2024-05-06T00:00:00.5'::timestamp(0)`.
+  - **What is left:** such a date is refused as before where it is not itself compared with a column, as in
+    `SELECT TIMESTAMP '9999-12-31'`, `coalesce(at, TIMESTAMP '9999-12-31')`, `CASE at WHEN '9999-12-31'` or
+    `at < (SELECT DATE '9999-12-31')`: there, write `'9999-12-31'::timestamp(6)`. So are `to_timestamp()` of one
+    and a cast to `TIMESTAMP` of a column that has one. And where a column itself has such a date, so are:
+    `(SELECT max(at) FROM t) > '2024-01-01'`; `at IN ('9999-12-31', ns)` with a column `ns` in nanoseconds; a
+    date column beside a timestamp column in `JOIN … USING` and in most `IN (SELECT …)`, in
+    `at BETWEEN day AND '…'` if `at` has a time zone, and in some `ORDER BY` and `PARTITION BY`, such as by
+    `day < ns`; and a timestamp column that is a dictionary.
+- **A CSV file with line breaks inside quotes is no longer refused by a query.** The columns' types are inferred
+  from its first 1,000 rows, and these were cut in parts of some KB at any line break, so that a query of all but
+  the smallest of such files failed with "unequal lengths between records". Where it did, the types are now those
+  that the grid gives such a file, also for one in a store and for a folder. A file that has a row of another
+  length is still refused, by its line in the file.
+- **A large CSV file with line breaks inside quotes has the rows that it has.** Such a file of 10 MB or more,
+  or a folder of files that come to that, was cut in parts to be read by several cores, and a break inside
+  quotes could be taken for the end of a row. `query`, `checksum` and every other read by the SQL engine
+  then had a few rows too many, with parts of a value in the wrong columns, or were refused with
+  "incorrect number of fields". Such a table is now gone through for one first, once by a server and by each
+  command, which takes a second or two a GB where there are many quotes. If it has none it is read by all
+  cores, as before, and else by one, which takes longer. A CSV in a store is always read by one.
+- **The Files panel is no longer empty when a workspace reopens on a file at the top of
+  `--root`.** The web app listed the folder of the first open tab, and for a file named
+  without a folder (as one at the top of the root is, since protocol `1.13`) asked for a
+  folder of its sample data. The server refused it and the panel showed its "start the server
+  with a folder" hint. It now lists the server's own folder.
+- **A workspace save can no longer silently replace someone else's.** Two clients that loaded
+  one workspace and both saved it left only the second one's document, without a word to
+  either: an API client that added eight tabs lost them to the web app's next autosave.
+  - **The server** (protocol `1.15`): `GET /v1/workspaces/{id}` and every save answer with an
+    `ETag`, the document's `updated_at_ms` in quotes. A `PUT` that sends it in `If-Match` is
+    taken only while the workspace is still at that version. Otherwise it is a `409` that
+    writes nothing and carries the document as it now is. A `PUT` with no `If-Match` is taken
+    as before, and one whose `If-Match` cannot be read is a `400`. A save now moves
+    `updated_at_ms` strictly forward, also within one millisecond.
+  - **The web app** names its version on every save. Refused, it carries its own changes onto
+    the document it was handed, shows the result and saves that: each side's sources, saved
+    queries, tabs and variables are kept, an item only one side removed stays removed unless
+    the other edited it, and for an item both changed it keeps its own and names it. It also
+    sends one save at a time, and no longer replaces what was typed while a save was in
+    flight with the server's echo of it.
+  - **Through `--workspace-remote`** the precondition is passed on, and the far server's
+    refusal is the same `409`, where any far `409` used to come back as a `502`.
+  - **For code that implements `WorkspaceStore`:** the required method is now `save_if(id,
+    workspace, expected_version)`, a compare-and-set; `save` is provided from it. A store that
+    implemented `save` implements `save_if` in its place.
+  See [CONFIG](docs/CONFIG.md#a-save-that-names-the-version-it-replaces).
+- **An Iceberg data file without one of the table's columns is read as Iceberg reads it.** Such a
+  column read as null, and an equality delete that compares it missed its rows, which came back as
+  live ones. Now, in Iceberg's order:
+  - **The file's partition gives the value** of a column the table is partitioned by as it is: a
+    table migrated from Hive leaves it out of its files. Where Lakeleto cannot tell the value, the
+    column is refused by its name, and a query, a checksum or an unfiltered page of the grid that
+    asks for other columns is not.
+  - **The table's name mapping** (`schema.name-mapping.default`) says what the columns of a file
+    with no field ids are, so one renamed since the migration is found. A mapping that is not one is
+    refused where a file needs it.
+  - **The column's initial default** (format version 3) fills the files older than it. One of a list
+    or a map is not read: a file that needs it is refused by the column's name.
+  - A file's column that has a field id is read by that alone, never by its name. One added under
+    the name of one dropped before no longer shows the dropped one's values; and a file whose ids
+    are none of the table's, which was read by name, has nulls in every column, as in Iceberg.
+- **The fields inside an Iceberg struct, list or map are found as its columns are.** One added,
+  dropped, renamed, moved or given a wider type since a file was written could read as null, show
+  another field's values, or refuse the table, and which of them could depend on a filter. Now each
+  is found by its field id, or by the name mapping, and one a file is older than is its initial
+  default or null.
+  - The type shown for such a column is now the table's own, and not the one its first data file
+    has: a `LargeUtf8` or `LargeList` inside it is a `Utf8` or a `List`, and `"UTC"` is `"+00:00"`.
+    `lakeleto check` takes the two for one type in a baseline from an earlier version. Where the
+    fields themselves are others than in the first file (one added, dropped, widened, or required
+    in one of the two), it says that the column changed until that baseline is taken again. So it does
+    with a baseline taken by this version through a `--remote-url` server of an earlier one, once
+    that server is upgraded.
+  - The field ids inside such a column are in its type, so `lakeleto check` finds one that was
+    dropped and added again under its name, given a baseline that has them.
+- **An Iceberg file is read by its Parquet schema alone,** not by the Arrow schema some writers
+  leave beside it. Where that lacked the field ids the file has, its columns were read by name; and
+  a file of deleted positions whose paths a writer had as Arrow's large text was refused.
+- **The old 96-bit timestamps in an Iceberg table's files are the dates they are.** Spark and Hive
+  write them. One before 1677 or after 2262, such as `9999-12-31` for no end date, read as another
+  date where the file had no Arrow schema beside its own. A `timestamp_ns` column, which has no such
+  dates, keeps all its digits.
+- **An Iceberg file's column that is not of the table's type is refused, by its name,** unless
+  Iceberg widens the one to the other: an `int` to a `long`, a `float` to a `double`, a decimal to
+  one of more digits, or a date to a timestamp. A value that did not convert, such as text in a
+  column that is now a number, read as null.
+- **An Iceberg table partitioned by a `uuid`, or by two columns of one `fixed` or `decimal` type,
+  opens.** Its manifests, as some writers write them, were not read.
+- **Columns of Iceberg's `timestamp_ns`, `timestamptz_ns` and `unknown` types** (format version 3)
+  read in a table whose files do not have them yet, which was refused.
+- **An Iceberg equality delete reaches the rows it names, and no others.** A `float` column widened
+  to `double` is compared as the number it is; a delete of the null partition stays in it; and two
+  text keys no longer match by a separator inside one. A delete file that does not say which columns
+  it compares, or that has not one it says, is refused: the first was passed over, giving deleted
+  rows back, and the second read that column as null and deleted rows by it. So is a delete of a
+  field that no schema of the table has as a column, which deleted nothing. A delete file that
+  reaches none of the table's files, being older than they are or of another partition, is not read.
+- **A filter on an Iceberg table with a nested column no longer loses rows.** In a file of several
+  row groups with a struct, list or map before the filtered column, the row groups to skip were
+  chosen by another column's bounds.
+- **A partition field over several columns** (format version 3) keeps its place, so the fields
+  after it prune by their own values.
+- **`lakeleto check --update` keeps the baseline's permissions,** and two that write one baseline at
+  the same time in containers of their own no longer fail: each was process 1, and so gave its
+  temporary file the other's name.
+- **`--out` no longer replaces a device.** `--out /dev/null` or `--out /dev/stdout`, run as root (as
+  in most containers), renamed the finished file over the device, which was then gone for everything
+  else on the machine; run by anyone else it failed. A device or a named pipe is now written to as
+  it is, and `/dev/stdout` is the program's own stdout wherever that goes: with `>> log`, what is in
+  the log stays. A symbolic link is followed, where it was replaced by a file, but for another
+  user's in a folder like `/tmp`, which is refused as Linux refuses it. `check --update` follows a
+  link to its baseline by the same rule, and refuses one that is a device or an open file.
+- **Text a DuckLake catalog keeps in its database keeps its spaces.** Rows not yet written to Parquet,
+  and column defaults, were read with the spaces around a text value cut off.
+
 ## [0.7.4] - 2026-12-25
 
 One query could end the whole process, a server's too. This fixes that, and nothing else. **Upgrade any server

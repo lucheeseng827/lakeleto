@@ -19,7 +19,7 @@ Available on every subcommand (clap `global = true`).
 | Flag | Env | Default | What it does |
 |---|---|---|---|
 | `-o`, `--output <fmt>` | — | `table`, or what `--out`'s extension names | Output format: `table` \| `json` \| `ndjson` \| `csv` \| `tsv`, and for rows (`head`, `query`, `catalog ls`) also `arrow` (Arrow IPC file, Feather v2), `arrows` (Arrow IPC stream) or `parquet` (Snappy; needs `--features parquet-out`, which the release binaries have). In `csv` and `tsv` a nested value (a list, struct or map) is written into its cell as compact JSON; the binary formats keep it nested. A binary format is refused when stdout is a terminal. See [Output for other tools](GUIDE.md#output-for-other-tools). |
-| `--out <file>` | — | stdout | Write the output to this file (`-` is stdout). It appears only when the command succeeds, renamed into place from a hidden temporary file beside it, so a failed run leaves no half-written file and keeps the one that was there. A run killed outright can leave that file, `.lakeleto.<pid>-<hex>.tmp`, behind. On Unix the temporary file is readable only by you, and the result keeps the permission bits of the file it replaces (a new file gets what any new file gets); ownership and ACLs are not carried over. With no `-o`, the extension picks the format: `.parquet`; `.arrow`, `.feather` or `.ipc`; `.arrows`; `.csv`, `.tsv`, `.json`, `.ndjson` or `.jsonl`. |
+| `--out <file>` | — | stdout | Write the output to this file (`-` is stdout). It appears only when the command succeeds, renamed into place from a hidden temporary file beside it, so a failed run leaves no half-written file and keeps the one that was there. A run killed outright can leave that file, `.lakeleto.<pid>-<hex>.tmp`, behind. On Unix the temporary file is readable only by you, and the result keeps the permission bits of the file it replaces (a new file gets what any new file gets); ownership and ACLs are not carried over. A symbolic link is followed (another user's in a folder like `/tmp` is refused), and a device, a named pipe or `/dev/stdout` is written to as it is. With no `-o`, the extension picks the format: `.parquet`; `.arrow`, `.feather` or `.ipc`; `.arrows`; `.csv`, `.tsv`, `.json`, `.ndjson` or `.jsonl`. |
 | `--engine <choice>` | — | `auto` | Which engine reads: `auto` \| `local` \| `sql` \| `remote`. `auto` = local, unless `--remote-url` is set (then remote). |
 | `--remote-url <url>` | `LAKELETO_REMOTE_URL` | unset | A Lakeleto server speaking the `/v1/*` contract — in practice a `lakeleto serve` you run. Setting it implies `--engine remote`. Needs `--features remote`, which the release binaries have. |
 | `--remote-token <tok>` | `LAKELETO_REMOTE_TOKEN` | unset | Bearer token for the Lakeleto Cloud endpoint. |
@@ -218,7 +218,7 @@ concurrently, up to 16 at once (one more is refused as `busy`); `notifications/c
 one, and `ping` is answered during a long call.
 
 `tools/list` offers only what the build and flags can run: `query` needs `sql` (or a database
-driver, for a database's own SQL), and `catalog_ls`
+driver, for a database's own SQL), `checksum` needs `sql`, on the machine that has the tables, and `catalog_ls`
 needs `catalog` and no `--root`. A result is one text item holding compact JSON. Rows are arrays in
 the order of `columns`, with `null` for a null cell. A result that was cut has `"truncated": true`
 and a `note`.
@@ -230,6 +230,7 @@ and a `note`.
 | `preview` | `path`; `rows` (default 20), `offset`, `columns`; `format`, `json_path` | `offset`, `row_count` (when known), `columns`, `rows`. |
 | `profile` | `path`; `scan` (default `--default-scan`, at most 100,000 unless that is larger; `0` reads a Parquet footer only); `format`, `json_path` | The `/v1/profile` body: `row_count`, `scanned_rows`, `columns` (`null_count`, `null_fraction`, `distinct`, `min`, `max`, `sample`, …), without a column's distribution, so the reply's byte cap is spent on columns. |
 | `query` | `sql`; `path` (the table `t`) and/or `tables` (`[{name, path, format?, json_path?}]`); `rows` (default 100) | `columns`, `rows`. One `SELECT`, `WITH` or `EXPLAIN` statement; a database URI's SQL runs on the database. |
+| `checksum` | `path`; `against`; `columns`; `format`, `json_path`, and `against_format`, `against_json_path` | `source`, `row_count`, `sum`, `spec`, `digest`, `columns` (`name`, `form`), as [`checksum`](GUIDE.md#do-two-stores-hold-the-same-rows-checksum) gives them. With `against`: `same`, and `against` (`source`, `row_count`, `sum`), each column written in one form for both. Where one of them has a column alone, `same` is `false`, and `same_in_shared_columns`, `only_in_path` and `only_in_against` say the rest. Reads every row of both, and a text file (CSV, JSON and the like) twice: for the types of its columns, then for its rows. |
 | `catalog_ls` | `reference` (default `catalog://`) | At `catalog://`, `catalogs` (`name`, `type`, `uri`, `reference`), from configuration with no network call; below it, `entries` (`name`, `kind`: `namespace`\|`table`, `reference`). |
 
 A refused or failed call is a result with `"isError": true` and the text
@@ -253,8 +254,10 @@ since the transport answers every request.
   taken from the root, as over stdio and on every route.
 - **Limits.** Those of `lakeleto mcp` when no flag is given: 1,000 rows and 32 KiB of JSON a call,
   and a 30-second deadline. `profile` scans the server's `--default-scan`. Eight calls run at
-  once, and a ninth is answered `busy`. A `query` also takes one of the server's places for
-  queries, waiting up to 10 seconds, so an agent runs no more SQL at once than the web app may.
+  once, and a ninth is answered `busy`. A `query` and a `checksum` also take one of the server's
+  places for queries, waiting up to 10 seconds, so an agent runs no more calls of
+  SQL at once than the web app may. A `checksum` with `against` reads its two tables at the same time
+  in its one place.
 - **One message per request.** The body is one JSON-RPC message, as `Content-Type:
   application/json` (`415` otherwise). A request is answered `200` with its JSON-RPC response as
   `application/json`. A notification or a response is accepted `202` with no body. A message
@@ -675,7 +678,7 @@ and Arrow IPC), which always compiles fast with no C++ toolchain.
 |---|---|---|
 | *(default)* | `LocalReaderEngine` | Parquet (Snappy, gzip and LZ4 pages), CSV/TSV/JSON, plain-text tables (`.data`, `.txt`…), Weka ARFF, Arrow IPC (LZ4 included) and gzip-compressed text reads (schema/head/profile/info/grid). |
 | `sql` | `DataFusionEngine` (+ tokio) | Read-only SQL: the `query` command with `--engine sql`, and `POST /v1/query`. Pushes sort/filter/count into DataFusion. Reads Parquet, CSV/TSV and Arrow IPC natively; JSON and compressed text through the local reader, streamed a pass per query; Iceberg tables (a catalog's and a DuckLake's included) through the local reader, a data file at a time, for the columns a query names, skipping the files a filter's statistics rule out; Delta tables and Parquet directories likewise, skipping the files a filter on a partition column rules out. |
-| `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and, as Iceberg scopes them, by partition spec and partition: a delete reaches the files of its own spec and partition, or every file when its spec partitions nothing; where the reader cannot prove two partitions differ, as with null or undecodable partition values, a delete applies anyway and can over-delete), schema evolution, statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
+| `iceberg` | self-contained Iceberg reader (apache-avro) | Read Iceberg tables: current-snapshot Parquet via metadata + Avro manifests, merge-on-read positional + equality deletes (scoped by sequence number, and, as Iceberg scopes them, by partition spec and partition: a delete reaches the files of its own spec and partition, or every file when its spec partitions nothing; where the reader cannot prove two partitions differ, as with a value it does not decode, or a manifest that leaves a file's partition spec unsaid on a table that has had several, a delete applies anyway and can over-delete), schema evolution (columns, and the fields inside a struct, a list or a map, matched by field id and read in the current schema's types; one a file leaves out taken from its identity partition, the table's name mapping, its v3 initial default (a list's or a map's is refused), or null), statistics/partition pruning. Reads compressed manifests, and zstd data files, Iceberg's default since 1.4, through the zstd that reads the manifests. |
 | `catalog` | Iceberg REST catalogs and DuckLakes (reqwest + toml; implies `iceberg` and `object-store`) | `catalog://` tables read through the catalogs in [`catalogs.toml`](#catalogs-catalogstoml), with the credentials a catalog vends; `lakeleto catalog ls`; catalogs in the file browser. A DuckLake's catalog database needs `sqlite` or `postgres` too, as the release binaries have. |
 | `object-store` | BYO-credential `s3://`/`gs://`/`az://` reads (object_store + url + futures + tokio) | Every read op over a remote URI with *your own* env credentials, zero hosted compute. Ranged Parquet reads (footer + touched row groups); JSON and CSV streamed, a request per read, and a located JSON records member by its range. With `iceberg`, a table in a store is read in place: the current snapshot's metadata and manifests are fetched, and its data files are read by ranged requests. Nothing is copied to disk. |
 | `serve` | `lakeleto serve` / `lakeleto open` (axum + rust-embed + tokio) | The HTTP/JSON `/v1/*` API and the embedded SPA (bundled via rust-embed — air-gapped). Add `sql` too for a working `POST /v1/query`. |
@@ -1361,7 +1364,7 @@ provenance.
 
 #### The protocol version, and `/v1/engines`
 
-The HTTP contract is versioned as `major.minor`, today `1.14`. The major is the path: a change
+The HTTP contract is versioned as `major.minor`, today `1.17`. The major is the path: a change
 that would break a client is served under `/v2`, beside `/v1`, and doesn't change what `/v1`
 means. The minor counts additions: it goes up when `/v1` gains an endpoint, a field or a
 parameter, so a client written against `1.0` works against any `1.x` and ignores fields it
@@ -1370,7 +1373,7 @@ than adding to it: `1.5`; `1.12`, from which a relative path under `--root` is t
 route (and `1.13` names listed files from the root, so that a name read back is that file again);
 and `1.14`, from which an export that was cut short is a `413` where it was a `200`.
 
-The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.14`: answers,
+The server sends its version on **every response**, as `X-Lakeleto-Protocol: 1.17`: answers,
 errors, `401`s, `/healthz` and the page alike, so a client learns it from whatever it asked
 first. A server that sends no version predates versioning (Lakeleto 0.3 and earlier), and speaks
 a subset of `1.0`. `1.1` added the [new-table](#new-tables) endpoints, `writes` below, and
@@ -1397,8 +1400,12 @@ directory's, and [`GET /v1/mart`](#a-marts-versions) names a mart and its versio
 `1.13` names the other paths a server under `--root` sends back from the root too: a listing's
 folder, parent and entries, `/v1/info`'s `path` and `/v1/drift`'s `dataset`, where they were
 absolute. `1.14` makes [an export the whole view or refused](#an-export-is-the-whole-view-or-refused):
-a `413` where it sent the first rows and said nothing. Each part is a number: `1.10` is after
-`1.9`.
+a `413` where it sent the first rows and said nothing. `1.15` lets a workspace save
+[name the version it replaces](#a-save-that-names-the-version-it-replaces): a stale one is a
+`409`, where it overwrote. `1.16` keeps
+[open tabs apart from the workspace](#open-tabs-are-each-callers-own), and `1.17` gives a
+workspace [notes](#notes). Each part is a number:
+`1.10` is after `1.9`.
 
 `GET /v1/engines` says what the server is and does:
 
@@ -1553,7 +1560,8 @@ Persisted through a `WorkspaceStore` (local JSON + Parquet result cache by defau
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` / `POST` | `/v1/workspaces` | List / create a workspace. |
-| `GET` / `PUT` / `DELETE` | `/v1/workspaces/{id}` | Fetch / save / delete a workspace. |
+| `GET` / `PUT` / `DELETE` | `/v1/workspaces/{id}` | Fetch / save / delete a workspace. A save can [name the version it replaces](#a-save-that-names-the-version-it-replaces). |
+| `GET` / `PUT` | `/v1/workspaces/{id}/tabs` | The caller's [open tabs](#open-tabs-are-each-callers-own), kept beside the workspace. |
 | `GET` / `POST` | `/v1/workspaces/{id}/history` | Run history (newest first) / sync-append a record. |
 | `POST` | `/v1/workspaces/{id}/runs` | Run SQL/scan (root-confined), record it + cache the result (row cap 100,000). |
 | `GET` | `/v1/workspaces/{id}/runs/{run_id}?offset=&limit=` | A window over a cached run result. |
@@ -1568,6 +1576,171 @@ The local store lives under `$LAKELETO_HOME` (`~/.lakeleto/workspaces/<id>/` —
 
 A run record carries `truncated`: `false` when its result is the whole answer, `true` when the
 run stopped at its row cap with more rows to give. Records from before protocol `1.1` have none.
+
+#### A save that names the version it replaces
+
+Two clients that load one workspace and both save it would, by default, leave only the second
+one's document: the last writer wins. From protocol `1.15` a save can refuse to do that.
+
+- `GET /v1/workspaces/{id}` answers with an `ETag`: the document's `updated_at_ms` in double
+  quotes (`"1797960485944"`). So does every `PUT` that is taken. A save moves `updated_at_ms`
+  strictly forward, so the tag names one state of the document.
+- `PUT /v1/workspaces/{id}` with that tag in `If-Match` is taken only while the workspace is
+  still at it. Otherwise it is a **`409`** and nothing is written:
+
+  ```json
+  { "error": "workspace ws-1 has changed since it was loaded: …", "current": { …the document as it is now… } }
+  ```
+
+  The response's `ETag` is the current document's. A client carries its own changes onto
+  `current` and saves again with that tag; the web app does this by item (a source, a saved
+  query, a tab, a variable), keeps its own copy of an item both sides changed, and says which.
+- `If-Match: *` asks only that the workspace exists. A list of tags matches if any does, and a
+  weak tag (`W/"…"`) is read like a strong one, since a proxy that compresses a response
+  weakens its tag. Anything else in `If-Match` is a `400`: a precondition the server cannot
+  read is never taken for none.
+- **A `PUT` with no `If-Match` is taken as before**, so a script or an older client is
+  unchanged, and can still overwrite. A server before `1.15` ignores the header and takes the
+  save. A client that needs the guard checks the server's protocol first
+  (`X-Lakeleto-Protocol`, or `/v1/engines`).
+
+The web app also looks at the workspace when its window comes back into view, and once a
+minute while it is in view, and merges in what someone else changed the same way, so a person
+who is only reading sees it too. It sends nothing to do so.
+
+The compare and the write are one step inside one server process. Through
+`--workspace-remote` the precondition is sent on to the far server and its refusal comes back
+as the same `409`, so it holds only when that server is at `1.15` or later: the near server
+states its own protocol and stamps its own `ETag`, whichever the far one is.
+
+#### Open tabs are each caller's own
+
+A workspace document has a `tabs` field, and until protocol `1.16` the web app kept its open
+tabs there. Two people in one workspace then shared one tab list, and every tab either of them
+opened or typed in was a save of the whole document. From `1.16` the open tabs are kept beside
+the document, under a version of their own:
+
+- `GET /v1/workspaces/{id}/tabs` answers `{ "tabs": [...], "updated_at_ms": N }` with an
+  `ETag` (`"N"`). For a caller who has saved none it is `{ "tabs": null, "updated_at_ms": 0 }`.
+  `null` is not `[]`: the web app seeds a `null` once from the document's `tabs`, so a
+  workspace from before opens as it was, and leaves `[]` empty, so closing every tab sticks.
+- `PUT /v1/workspaces/{id}/tabs` with `{ "tabs": [...] }` replaces them. `If-Match` works as it
+  does [for the workspace](#a-save-that-names-the-version-it-replaces): `"0"` for a first
+  save, a `409` with `{ "error", "current" }` for a stale one, a `400` for one that cannot be
+  read. Two windows of one person merge their tabs this way.
+- Neither touches the workspace document or its `ETag`, so a tab click never makes anyone's
+  save of the workspace stale. The document's own `tabs` is kept as it is given and the web
+  app sends it back unchanged, for a client from before `1.16` on the same workspace.
+- `GET /v1/workspaces/{id}/export` carries the caller's tabs as the bundle's `tabs`, and
+  `POST /v1/workspaces/import` makes a bundle's `tabs` the importer's own, leaving the new
+  document's empty: what one person had open is not handed to everyone the workspace is
+  shared with. Where a server that knows its callers cannot keep them, the import is refused.
+
+**Whose tabs.** `lakeleto serve` has one token or none and tells no caller from another, so it
+keeps **one set of tabs per workspace**: one person on two machines sees the same tabs, and
+two people sharing one server still share them. A server that knows its callers keeps a set
+for each.
+
+**When a server keeps none.** A server before `1.16` answers `404` for the route, and a
+workspace store that keeps no tabs (a far server before `1.16` behind `--workspace-remote`, or
+a store built on the library without them) answers `501`. The web app then keeps its tabs in
+the document, as before. If a server refuses the `PUT` with a `403` or `402` (a caller it lets
+read but not write), or stops keeping tabs while a workspace is open, the web app keeps that
+person's tabs in the browser and shows no error. Tabs that were a person's own are never moved
+into the document.
+
+**In a shared browser.** Tabs kept in the browser are stored for the caller the server names in
+`GET /v1/engines` (`caller`), so the next person to sign in there is not shown them. A Cloud
+plane that names none gets none stored. They stay in that browser until the server takes a
+save of that person's tabs.
+
+Each tab set is bounded by the request body limit, like a workspace.
+
+#### Notes
+
+A workspace holds notes (protocol `1.17`): Markdown a person writes beside the queries, about
+what a result shows and why. They are part of the workspace document:
+
+```json
+"notes": [{ "id": "note-1f3a", "title": "first look", "folder": "runbook", "pinned": true,
+            "body_md": "Revenue is in [this query](lakeleto:query/q-9c2e).",
+            "created_at_ms": 1797960000000, "updated_at_ms": 1797960500000 }]
+```
+
+- **The server keeps `body_md` as it is given and never reads or renders it.** A field of a
+  note it does not name is kept too.
+- **A `PUT` whose document has no `notes` key keeps the notes there are.** Such a document
+  comes from a client from before notes, which dropped the field it did not know and is
+  writing the rest back. `"notes": []` removes them. A workspace that never had a note has no
+  `notes` key.
+- **A bundle of a workspace with notes is `bundle_version` 2.** A Lakeleto from before notes
+  refuses to import it, where it would otherwise import it and drop them. A bundle of a
+  workspace without notes is still version 1. An import keeps every item's id, so a note's
+  links hold.
+
+**Links.** A Markdown link whose address starts `lakeleto:` leads into the workspace:
+`lakeleto:query/<saved query id>`, `lakeleto:conn/<connection id>` (with `#<column>` for a
+column), `lakeleto:note/<note id>`, `lakeleto:run/<run id>` and `lakeleto:table/<path>`, the
+path percent-encoded and subject to `--root` like any other. A table link is to a path only:
+an address with a scheme (`postgres://`, `s3://`) is not followed from a note, since a note
+can label a link anything, and is opened from a saved source instead. A link to something
+that is gone is drawn as a broken link.
+
+**Two people in one note.** When a save is refused and both sides changed the same note, the
+web app keeps its own text in the note and the other writer's as one more note beside it,
+"(other version)", and says so. There is one such note for each note, rewritten each time, so
+it does not pile up. The "(other version)" note itself gets no copy: if both sides change that
+one, each app keeps its own and names it, as for any other item.
+
+**Through `--workspace-remote`,** a far server from before `1.17` would drop `notes` and answer
+`200`. The near server asks which protocol it speaks (`/v1/engines`) before it first sends any,
+and refuses the save with a `501` that says so, with nothing saved. If the far server does not
+say, and drops them, the save fails after the fact and the message says the rest was saved.
+
+**Going back to an older Lakeleto.** A server from before `1.17` started on the same workspace
+folder does not know `notes`, and its next save of a workspace writes the file without them.
+Export the workspaces that have notes first: a newer Lakeleto imports them back.
+
+**Results in a note.** A fenced block shows a result where it is written:
+
+````
+```lakeleto query=q-9c2e view=chart
+```
+```lakeleto run=run-18f3
+```
+````
+
+- `query=<saved query id>` shows what the query answers, over the source it was saved with, up to
+  its first 200 rows. It runs when a person presses Run on the note or the block, never because
+  the note was opened: a note and its queries can come in a bundle someone sent. It is asked
+  through `POST /v1/query`, so it is not in the run history. The answer is not saved in the note.
+- `run=<run id>` shows the result kept of a past run ("Save result rows" in the History panel),
+  as it was, and runs nothing. A run whose result was not kept says so, as does every run in an
+  imported workspace, since a bundle does not carry results.
+- `view=table` or `view=chart`, else as the query was saved. `kind=`, `x=` and `y=` pick another
+  chart, and any left out is filled in to fit; a chart the answer has no columns for says so and
+  shows one that fits. A value with a space in it is written in double quotes.
+- An answer to a query that changed since, by its SQL, source or a variable, says so. A changed
+  query laid over a chart is not drawn until the block runs again.
+
+A note shows its first 30 results. An app from before this shows the block as the code it is.
+
+**What a note is attached to.** `anchors`, a list on the note, attaches it to a dataset or a
+column: `{ "conn": "<connection id>", "column": "city" }`, or `{ "path": "sales/2026.parquet" }`
+for a table that is not a saved source; `column` is left out for the whole. The web app shows the
+note beside the column in Schema and Profile. The server keeps `anchors` as it keeps any field of
+a note it does not name, so this needs no protocol step, and the web app leaves an entry of a
+kind it does not know as it is. It writes no address with a scheme there, since everyone the
+workspace is shared with reads the note.
+
+**A note is untrusted text.** A bundle is a file someone sends, and a note on a shared server
+is opened by everyone the workspace is shared with. The web app reads a note into a small tree
+and draws that; it never sets HTML. So markup, a `<script>`, an entity or an event handler is
+shown as the text it is. A link is followed only to `http:`, `https:`, `mailto:` or
+`lakeleto:`, as the browser's own URL parser reads the scheme; any other is left as typed.
+An image is not drawn, so opening a note calls no third party.
+
+The web app shows notes only against a server at `1.17` or later.
 
 #### A saved query's chart
 

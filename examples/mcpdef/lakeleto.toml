@@ -30,7 +30,7 @@ max_inflight = 8
 # Every Lakeleto tool reads; none writes. `catalog_ls` is left off: a server
 # started with --root offers none, and one started without it browses every
 # configured catalog with the server's own credentials.
-tools = ["list", "describe", "preview", "profile", "query"]
+tools = ["list", "describe", "preview", "profile", "query", "checksum"]
 
 [server.auth]
 kind  = "bearer"
@@ -39,26 +39,48 @@ token = { env = "LAKELETO_TOKEN" }
 # Start Lakeleto with --root: it is what keeps every read inside one directory,
 # a `query`'s `tables` included, and refuses every object-store, database and
 # catalog reference. These rules say the same of each tool's `path`, so a
-# refusal is in MCPdef's audit log under its name. They don't reach the paths a
-# `query` names in `tables`, so they don't stand in for --root: a Lakeleto
-# started without it still reads, through `tables`, any file the server can.
+# refusal is in MCPdef's audit log under its name, and of the table a `checksum`
+# names in `against`. They don't reach the paths a `query` names in `tables`, so
+# they don't stand in for --root: a Lakeleto started without it still reads,
+# through `tables`, any file the server can.
 [[policy]]
 name    = "lakeleto-no-references"
 effect  = "deny"
 servers = ["lakeleto"]
-tools   = ["list", "describe", "preview", "profile", "query"]
+tools   = ["list", "describe", "preview", "profile", "query", "checksum"]
 args    = [{ path = "path", contains = "://" }]
 
 [[policy]]
 name    = "lakeleto-no-absolute-paths"
 effect  = "deny"
 servers = ["lakeleto"]
-tools   = ["list", "describe", "preview", "profile", "query"]
+tools   = ["list", "describe", "preview", "profile", "query", "checksum"]
 args    = [{ path = "path", glob = "/*" }]
 
 [[policy]]
 name    = "lakeleto-no-parent-paths"
 effect  = "deny"
 servers = ["lakeleto"]
-tools   = ["list", "describe", "preview", "profile", "query"]
+tools   = ["list", "describe", "preview", "profile", "query", "checksum"]
 args    = [{ path = "path", contains = ".." }]
+
+[[policy]]
+name    = "lakeleto-against-no-references"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["checksum"]
+args    = [{ path = "against", contains = "://" }]
+
+[[policy]]
+name    = "lakeleto-against-no-absolute-paths"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["checksum"]
+args    = [{ path = "against", glob = "/*" }]
+
+[[policy]]
+name    = "lakeleto-against-no-parent-paths"
+effect  = "deny"
+servers = ["lakeleto"]
+tools   = ["checksum"]
+args    = [{ path = "against", contains = ".." }]
