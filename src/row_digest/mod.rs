@@ -50,10 +50,9 @@
 //! * A float is rounded from its shortest decimal form, not from the value it stores:
 //!   0.5000005 is stored just under the tie and rounds up, as its text does. Stores do
 //!   not convert a float to a decimal the same way, and nearly always print the same
-//!   shortest form, so this is what makes them agree. For the few large floats that Postgres
-//!   or DuckDB prints otherwise, the SQL makes the form another way. Postgres and DuckDB are
-//!   run; Redshift, Snowflake, BigQuery and Databricks still cast a float to a decimal
-//!   directly and have not been run.
+//!   shortest form, so this is what makes them agree. For the large floats that a store
+//!   prints otherwise, the SQL makes the form another way. Redshift and Snowflake still cast a
+//!   float to a decimal directly, and have not been run.
 //! * That form can stop short of the number the float holds, when that has more than 15
 //!   digits, so such a float does not always equal the same number in an exact column.
 //! * On Postgres the shortest form is what a float's text is only while
@@ -69,9 +68,11 @@
 //! ## Status
 //!
 //! Version 1.0. No canonical text, no order and no digest changes in any 1.x; a type that
-//! 1.0 refuses may be given a text. Postgres and DuckDB are run against the reference; the
-//! other stores' SQL is pinned as text and has never been run, and does not follow the spec
-//! for a float yet: it casts one to a decimal directly.
+//! 1.0 refuses may be given a text. Postgres and DuckDB are run against the reference. So is
+//! the SQL for Databricks and for BigQuery, on Apache Spark and on GoogleSQL's reference
+//! evaluator and not on those stores. The SQL for Redshift and Snowflake is pinned as text and
+//! has never been run, and does not follow the spec for a float yet: it casts one to a decimal
+//! directly.
 
 pub mod arrow;
 pub mod native;
@@ -152,6 +153,9 @@ pub enum Family {
         zoned: bool,
     },
     Text,
+    /// Text of a fixed width, on a store that gives it with the spaces that pad it: a
+    /// Databricks `char(n)`. It is compared as any text is, without them.
+    Padded,
 }
 
 impl fmt::Display for Family {
@@ -165,6 +169,7 @@ impl fmt::Display for Family {
             Family::Timestamp { zoned: true } => f.write_str("timestamp (with a time zone)"),
             Family::Timestamp { zoned: false } => f.write_str("timestamp (with no time zone)"),
             Family::Text => f.write_str("text"),
+            Family::Padded => f.write_str("text (padded to a width)"),
         }
     }
 }
@@ -257,6 +262,8 @@ pub fn classify(dialect: Dialect, data_type: &str, scale: Option<u32>) -> Option
         | (Dialect::DuckDb, "timestamp_s" | "timestamp_ms" | "timestamp_ns") => {
             Family::Timestamp { zoned: false }
         }
+        // The other stores that have the type drop its padding themselves.
+        (Dialect::Databricks, "char" | "character") => Family::Padded,
         (
             _,
             "text" | "character varying" | "varchar" | "character" | "char" | "string" | "bpchar"
@@ -328,7 +335,7 @@ pub fn compare_as(a: Family, b: Family, float_digits: u32) -> Option<CompareAs> 
         (Family::Boolean, Family::Boolean) => CompareAs::Boolean,
         (Family::Date, Family::Date) => CompareAs::Date,
         (Family::Timestamp { .. }, Family::Timestamp { .. }) => CompareAs::Timestamp,
-        (Family::Text, Family::Text) => CompareAs::Text,
+        (Family::Text | Family::Padded, Family::Text | Family::Padded) => CompareAs::Text,
         _ => return None,
     })
 }
@@ -447,6 +454,22 @@ mod tests {
             Some(Family::Timestamp { zoned: false })
         );
         assert_eq!(classify(Postgres, "uuid", None), Some(Family::Text));
+        // Databricks gives a fixed-width text with its padding, and a string has none.
+        for name in [
+            "char(4)",
+            "CHAR(4)",
+            "character(4)",
+            "char(4) collate UTF8_LCASE",
+        ] {
+            assert_eq!(classify(Databricks, name, None), Some(Family::Padded));
+            assert_ne!(classify(Postgres, name, None), Some(Family::Padded));
+        }
+        assert_eq!(classify(Databricks, "varchar(4)", None), Some(Family::Text));
+        for other in [Family::Text, Family::Padded] {
+            let how = compare_as(Family::Padded, other, 6);
+            assert_eq!(how, Some(CompareAs::Text));
+        }
+        assert_eq!(compare_as(Family::Padded, Family::Date, 6), None);
         for (name, family) in [
             ("HUGEINT", Family::Exact { scale: Some(0) }),
             ("UBIGINT", Family::Exact { scale: Some(0) }),

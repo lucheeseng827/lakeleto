@@ -38,6 +38,53 @@ pub fn quoted(d: Dialect, name: &str) -> String {
     }
 }
 
+/// What is said of a number that has no text, on a store whose SQL has to say it.
+const TOO_WIDE: &str = "a number of more than 38 digits";
+
+/// The doubles that an end of their shortest form is not found for by writing them with 15
+/// digits, with 16 and with 17 and taking the first that reads back: 2^89 and 2^122, of those
+/// under 10^38 that this could show for. Below a power of two doubles lie half as far apart as
+/// above it, so the closest text of 16 digits, which is less than these, is another double's.
+/// The next one up is theirs.
+const POWERS: [&str; 2] = ["6.189700196426902E26", "5.316911983139664E36"];
+
+/// The digits of the shortest decimal form of the double `f`, a whole number from 2^54 up to
+/// 10^38, in the SQL of Databricks.
+///
+/// Its `format_string` is Java's, and Java 17's writes some doubles that large with a last
+/// digit that is not the closest. So the digits are made in whole numbers. The double is a
+/// multiple of 4, so what is over a multiple of 2^64 fits a BIGINT once it is divided by 4,
+/// and neither division loses a bit. No such double is halfway between two texts.
+fn databricks_digits(f: &str) -> String {
+    let all = format!(
+        "CAST(CAST(CAST(ABS({f}) / 1.8446744073709551616E19 AS BIGINT) AS DECIMAL(38,0)) * 18446744073709551616 + \
+         CAST(CAST(ABS({f}) % 1.8446744073709551616E19 / 4 AS BIGINT) AS DECIMAL(38,0)) * 4 AS STRING)"
+    );
+    // The first so many, rounded, and a 0 for each that is left.
+    let first = |n: u32| {
+        format!(
+            "CONCAT(CAST(CAST(SUBSTR(rd_digits, 1, {n}) AS BIGINT) + CASE WHEN SUBSTR(rd_digits, {}, 1) >= '5' THEN 1 ELSE \
+             0 END AS STRING), REPEAT('0', LENGTH(rd_digits) - {n}))",
+            n + 1
+        )
+    };
+    let try_first = |n: u32| {
+        let text = first(n);
+        format!("WHEN CAST({text} AS DOUBLE) = ABS({f}) THEN {text}")
+    };
+    let powers = POWERS
+        .map(|p| format!("WHEN ABS({f}) = {p} THEN '{p}'"))
+        .join(" ");
+    // A function of one value is how a name is given to it inside an expression. The name hides
+    // a table's of the same name, so it is one that no table has.
+    format!(
+        "TRANSFORM(ARRAY({all}), rd_digits -> CASE {} {} {powers} ELSE {} END)[0]",
+        try_first(15),
+        try_first(16),
+        first(17)
+    )
+}
+
 /// `v`'s canonical text in this store's SQL. NULL stays NULL; [`cell`] encodes it.
 ///
 /// `v` is an expression for the column, such as `t."amount"`. `family` is the
@@ -57,15 +104,50 @@ pub fn canonical(d: Dialect, v: &str, compare: CompareAs, family: Family) -> Str
                 // only, so `CAST(... AS BIGNUMERIC(38, p))` is refused. Its BIGNUMERIC
                 // holds 38 places, and ROUND to `places` takes a 5 away from zero, as a
                 // cast to a decimal does elsewhere. The text of a whole BIGNUMERIC is
-                // cut at a point if BigQuery writes one. Not run on BigQuery; it does
-                // not hold the scaled value to 38 digits, as the other forms do.
+                // cut at a point if BigQuery writes one. It holds some numbers of 39
+                // digits, which every other form refuses, so this one is told to.
                 if d == Dialect::BigQuery {
                     let rounded = format!("ROUND(CAST({v} AS BIGNUMERIC), {places})");
                     let whole = match places {
                         0 => rounded,
                         _ => format!("{rounded} * 1{}", "0".repeat(places as usize)),
                     };
-                    return format!("REGEXP_REPLACE(CAST({whole} AS {t}), r'\\.0*$', '')");
+                    let text = format!("REGEXP_REPLACE(CAST({whole} AS {t}), r'\\.0*$', '')");
+                    // A float is held to the 38 digits before it is a text.
+                    return match family {
+                        Family::Float => text,
+                        _ => format!(
+                            "IF(ABS({whole}) >= CAST('1e38' AS BIGNUMERIC), ERROR('{TOO_WIDE}'), {text})"
+                        ),
+                    };
+                }
+                // Databricks computes the product of a DECIMAL(38, places) with as many places,
+                // six at most, and what they leave of 38 digits before the point. A number of
+                // more digits than that, as the integer it is written as, is lost. The
+                // point is taken out of the text instead, as on DuckDB. But a session that is
+                // not ANSI writes 0.0000001 at 18 places as 1.00000000000E-7, and those are
+                // small enough to multiply. In such a session a cast that fails is NULL too,
+                // and that is what a missing value digests as. So the casts are TRY_CAST in
+                // every session, and what they leave out is an error.
+                if d == Dialect::Databricks {
+                    let decimal = format!("TRY_CAST({v} AS {})", dec(places));
+                    let no_point =
+                        format!("CAST(REPLACE(CAST({decimal} AS {t}), '.', '') AS {})", dec(0));
+                    let whole = match places {
+                        0 => decimal,
+                        1..=6 => no_point,
+                        _ => format!(
+                            "CASE WHEN ABS({decimal}) < 1 THEN CAST({decimal} * 1{} AS {}) ELSE {no_point} END",
+                            "0".repeat(places as usize),
+                            dec(0)
+                        ),
+                    };
+                    let text = format!("COALESCE(CAST({whole} AS {t}), raise_error('{TOO_WIDE}'))");
+                    // A float is held to be a number before it is a text.
+                    return match family {
+                        Family::Float => text,
+                        _ => format!("CASE WHEN {v} IS NOT NULL THEN {text} END"),
+                    };
                 }
                 if places == 0 {
                     return format!("CAST(CAST({v} AS {}) AS {t})", dec(0));
@@ -94,7 +176,9 @@ pub fn canonical(d: Dialect, v: &str, compare: CompareAs, family: Family) -> Str
             // of them, as 1e23 is. Postgres prints none of those forms, and DuckDB about half.
             // Each has 16 digits at most. So a double that large is written with 15 digits
             // and with 16, and the first of the two that reads back is its form. Where neither
-            // does, the form is what the store prints.
+            // does, the form is what the store prints. A Spark on Java 17 prints some doubles
+            // that large with a digit too many, and BigQuery prints any that 15 digits are not
+            // enough for with 17, so there every form is tried.
             let large = 1u64 << 54;
             match (d, family) {
                 // The cast to a numeric gives 15 digits, and `to_char` 16. A session whose
@@ -160,6 +244,41 @@ pub fn canonical(d: Dialect, v: &str, compare: CompareAs, family: Family) -> Str
                         scaled(&shortest)
                     )
                 }
+                (Dialect::Databricks, Family::Float) => {
+                    let f = format!("CAST({v} AS DOUBLE)");
+                    let text = format!(
+                        "CASE WHEN ABS({f}) < {large} THEN CAST({f} AS {t}) ELSE CONCAT(CASE WHEN {f} < 0 THEN '-' \
+                         ELSE '' END, {}) END",
+                        databricks_digits(&f)
+                    );
+                    format!(
+                        "CASE WHEN {f} IS NULL THEN NULL WHEN isnan({f}) THEN 'NaN' WHEN {f} = CAST('Infinity' AS \
+                         DOUBLE) THEN 'Infinity' WHEN {f} = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' WHEN \
+                         ABS({f}) >= 1E{} THEN raise_error('{TOO_WIDE}') ELSE {} END",
+                        38 - places,
+                        scaled(&text)
+                    )
+                }
+                (Dialect::BigQuery, Family::Float) => {
+                    let try_digits = |n: u32| {
+                        let text = format!("FORMAT('%.{}e', {v})", n - 1);
+                        format!("WHEN CAST({text} AS FLOAT64) = {v} THEN {text}")
+                    };
+                    let powers = POWERS
+                        .map(|p| format!("WHEN ABS({v}) = {p} THEN IF({v} < 0, '-{p}', '{p}')"))
+                        .join(" ");
+                    let text = format!(
+                        "CASE {} {} {powers} ELSE FORMAT('%.16e', {v}) END",
+                        try_digits(15),
+                        try_digits(16)
+                    );
+                    format!(
+                        "CASE WHEN IS_NAN({v}) THEN 'NaN' WHEN IS_INF({v}) THEN IF({v} > 0, 'Infinity', '-Infinity') \
+                         WHEN ABS({v}) >= CAST('1e{}' AS FLOAT64) THEN ERROR('{TOO_WIDE}') ELSE {} END",
+                        38 - places,
+                        scaled(&text)
+                    )
+                }
                 _ => scaled(v),
             }
         }
@@ -201,7 +320,7 @@ pub fn canonical(d: Dialect, v: &str, compare: CompareAs, family: Family) -> Str
             // reading, and a cast to TIMESTAMP would read it in the session's time zone,
             // so its microseconds are counted from its own date and fields, which no
             // zone enters. `minute` is an INT, and an INT times this literal would be one
-            // too, which 36 minutes overflows. Not run on Databricks.
+            // too, which 36 minutes overflows.
             Dialect::Databricks => match family {
                 Family::Timestamp { zoned: false } => format!(
                     "CAST(unix_date(CAST({v} AS DATE)) * 86400000000 + hour({v}) * 3600000000 + CAST(minute({v}) AS \
@@ -240,6 +359,14 @@ pub fn canonical(d: Dialect, v: &str, compare: CompareAs, family: Family) -> Str
             // DuckDB's `LENGTH` does not take a `UUID`. A text keeps its column's collation,
             // and DuckDB does not join two texts that have different ones.
             Dialect::DuckDb => format!("CAST({v} AS {t}) COLLATE \"binary\""),
+            // A text on Databricks can hold bytes that are not UTF-8, and its LENGTH takes the
+            // first byte's word for how many follow. So X'E2' beside `1:y` had the row text of
+            // X'E2333A' beside `y`. The check is on Databricks SQL, and on its runtime from 15.4.
+            // A `char(n)` comes with its padding, and RTRIM takes off spaces alone.
+            Dialect::Databricks => match family {
+                Family::Padded => format!("RTRIM(validate_utf8({v}))"),
+                _ => format!("validate_utf8({v})"),
+            },
             _ => v.to_string(),
         },
     }
@@ -274,10 +401,10 @@ pub fn row_text(d: Dialect, cells: &[String]) -> String {
         return "''".to_string();
     }
     match d {
-        // DuckDB nests `a || b || c` one level a column and stops at 1,000, so a table
-        // of more columns than that could not be digested. No cell is NULL, which is
-        // where the two differ.
-        Dialect::DuckDb => format!("CONCAT({})", cells.join(", ")),
+        // DuckDB nests `a || b || c` one level a column and stops at 1,000, and Spark finds
+        // that many too complex to parse, so a table of more columns than that could not be
+        // digested. No cell is NULL, which is where the two differ.
+        Dialect::DuckDb | Dialect::Databricks => format!("CONCAT({})", cells.join(", ")),
         _ => cells.join(" || "),
     }
 }
@@ -503,57 +630,112 @@ mod tests {
         );
     }
 
-    /// BigQuery refuses a parameterized type in a CAST, and a Databricks TIMESTAMP_NTZ
-    /// must not pass through the session's time zone. Neither store has been run.
+    /// The forms run on GoogleSQL's reference evaluator. BigQuery refuses a parameterized type
+    /// in a CAST, which that does not.
     #[test]
-    fn bigquery_and_databricks_avoid_what_their_stores_refuse_or_shift() {
+    fn bigquery_has_its_own_forms_where_it_needs_them() {
         let d = Dialect::BigQuery;
-        let two = CompareAs::Scaled {
-            places: 2,
+        let at = |places| CompareAs::Scaled {
+            places,
             round: false,
         };
+        let refused =
+            |n| format!("IF(ABS({n}) >= CAST('1e38' AS BIGNUMERIC), ERROR('{TOO_WIDE}'), ");
+        let two = "ROUND(CAST(v AS BIGNUMERIC), 2) * 100";
         assert_eq!(
-            canonical(d, "v", two, Family::Exact { scale: Some(2) }),
-            r"REGEXP_REPLACE(CAST(ROUND(CAST(v AS BIGNUMERIC), 2) * 100 AS STRING), r'\.0*$', '')"
+            canonical(d, "v", at(2), Family::Exact { scale: Some(2) }),
+            refused(two) + &format!(r"REGEXP_REPLACE(CAST({two} AS STRING), r'\.0*$', ''))")
         );
-        let zero = CompareAs::Scaled {
-            places: 0,
-            round: false,
-        };
+        let zero = "ROUND(CAST(v AS BIGNUMERIC), 0)";
         assert_eq!(
-            canonical(d, "v", zero, Family::Exact { scale: Some(0) }),
-            r"REGEXP_REPLACE(CAST(ROUND(CAST(v AS BIGNUMERIC), 0) AS STRING), r'\.0*$', '')"
+            canonical(d, "v", at(0), Family::Exact { scale: Some(0) }),
+            refused(zero) + &format!(r"REGEXP_REPLACE(CAST({zero} AS STRING), r'\.0*$', ''))")
+        );
+        let float = |places| canonical(d, "v", at(places), Family::Float);
+        assert_eq!(
+            float(6),
+            "CASE WHEN IS_NAN(v) THEN 'NaN' WHEN IS_INF(v) THEN IF(v > 0, 'Infinity', '-Infinity') WHEN ABS(v) >= \
+             CAST('1e32' AS FLOAT64) THEN ERROR('a number of more than 38 digits') ELSE \
+             REGEXP_REPLACE(CAST(ROUND(CAST(CASE WHEN CAST(FORMAT('%.14e', v) AS FLOAT64) = v THEN FORMAT('%.14e', \
+             v) WHEN CAST(FORMAT('%.15e', v) AS FLOAT64) = v THEN FORMAT('%.15e', v) WHEN ABS(v) = \
+             6.189700196426902E26 THEN IF(v < 0, '-6.189700196426902E26', '6.189700196426902E26') WHEN ABS(v) = \
+             5.316911983139664E36 THEN IF(v < 0, '-5.316911983139664E36', '5.316911983139664E36') ELSE \
+             FORMAT('%.16e', v) END AS BIGNUMERIC), 6) * 1000000 AS STRING), r'\\.0*$', '') END"
         );
         for places in [0, 2, 6, 18] {
-            let sql = canonical(
-                d,
-                "v",
-                CompareAs::Scaled {
-                    places,
-                    round: true,
-                },
-                Family::Float,
-            );
-            assert!(
-                !sql.contains("BIGNUMERIC("),
-                "a parameterized type at {places} places: {sql}"
-            );
+            assert!(!float(places).contains("NUMERIC("), "at {places} places");
         }
+    }
 
+    /// The forms run on Apache Spark 4.3.0. A number that cannot be written is an error in
+    /// them, in a session where a cast that fails is NULL too.
+    #[test]
+    fn databricks_has_its_own_forms_where_it_needs_them() {
         let d = Dialect::Databricks;
+        let at = |places| CompareAs::Scaled {
+            places,
+            round: false,
+        };
+        let exact = |places| {
+            let family = Family::Exact {
+                scale: Some(places),
+            };
+            canonical(d, "v", at(places), family)
+        };
+        let or_refused = |whole: &str| {
+            format!(
+                "CASE WHEN v IS NOT NULL THEN COALESCE(CAST({whole} AS STRING), raise_error('a number of more than 38 \
+                 digits')) END"
+            )
+        };
+        assert_eq!(exact(0), or_refused("TRY_CAST(v AS DECIMAL(38, 0))"));
         assert_eq!(
-            canonical(
-                d,
-                "v",
-                CompareAs::Timestamp,
-                Family::Timestamp { zoned: true }
-            ),
+            exact(2),
+            or_refused(
+                "CAST(REPLACE(CAST(TRY_CAST(v AS DECIMAL(38, 2)) AS STRING), '.', '') AS DECIMAL(38, 0))"
+            )
+        );
+        // From 7 places a session that is not ANSI writes a small number with an exponent.
+        assert_eq!(
+            exact(7),
+            or_refused(
+                "CASE WHEN ABS(TRY_CAST(v AS DECIMAL(38, 7))) < 1 THEN CAST(TRY_CAST(v AS DECIMAL(38, 7)) * 10000000 \
+                 AS DECIMAL(38, 0)) ELSE CAST(REPLACE(CAST(TRY_CAST(v AS DECIMAL(38, 7)) AS STRING), '.', '') AS \
+                 DECIMAL(38, 0)) END"
+            )
+        );
+        let float = canonical(d, "v", at(6), Family::Float);
+        let f = "CAST(v AS DOUBLE)";
+        let names = format!(
+            "CASE WHEN {f} IS NULL THEN NULL WHEN isnan({f}) THEN 'NaN' WHEN {f} = CAST('Infinity' AS DOUBLE) THEN \
+             'Infinity' WHEN {f} = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' WHEN ABS({f}) >= 1E32 THEN \
+             raise_error('a number of more than 38 digits') ELSE COALESCE("
+        );
+        assert!(float.starts_with(&names), "{float}");
+        let small =
+            format!("CASE WHEN ABS({f}) < 18014398509481984 THEN CAST({f} AS STRING) ELSE ");
+        assert!(float.contains(&small), "{float}");
+        // Java's own printing of a large one is not in it.
+        assert!(!float.contains("format_string"), "{float}");
+
+        // A TIMESTAMP_NTZ must not pass through the session's time zone.
+        let zoned = |zoned| {
+            let family = Family::Timestamp { zoned };
+            canonical(d, "v", CompareAs::Timestamp, family)
+        };
+        assert_eq!(
+            zoned(true),
             "CAST(unix_micros(CAST(v AS TIMESTAMP)) AS STRING)"
         );
         assert_eq!(
-            canonical(d, "v", CompareAs::Timestamp, Family::Timestamp { zoned: false }),
+            zoned(false),
             "CAST(unix_date(CAST(v AS DATE)) * 86400000000 + hour(v) * 3600000000 + CAST(minute(v) AS BIGINT) * 60000000 + \
              CAST(extract(SECOND FROM v) * 1000000 AS BIGINT) AS STRING)"
+        );
+        let text = |family| canonical(d, "v", CompareAs::Text, family);
+        assert_eq!(
+            (&*text(Family::Text), &*text(Family::Padded)),
+            ("validate_utf8(v)", "RTRIM(validate_utf8(v))")
         );
     }
 
@@ -562,6 +744,7 @@ mod tests {
         let two = ["a".to_string(), "b".to_string()];
         assert_eq!(row_text(Dialect::Postgres, &two), "a || b");
         assert_eq!(row_text(Dialect::DuckDb, &two), "CONCAT(a, b)");
+        assert_eq!(row_text(Dialect::Databricks, &two), "CONCAT(a, b)");
         for d in [Dialect::Postgres, Dialect::DuckDb] {
             assert_eq!(row_text(d, &[]), "''");
         }
