@@ -34,6 +34,15 @@ cargo run --features sql --bin lakeleto -- \
 > (`duckdb -c "COPY (SELECT * FROM 'people.csv') TO 'people.parquet'"`) or pandas to
 > produce a Parquet fixture, then `lakeleto schema people.parquet`.
 
+## Agents behind MCPdef
+
+[`mcpdef/lakeleto.toml`](mcpdef/lakeleto.toml) puts
+[MCPdef](https://github.com/lucheeseng827/mcpdef), an MCP gateway, in front of `lakeleto serve`'s
+`POST /v1/mcp`. It holds Lakeleto's token, gives each agent a key of its own, serves only the read
+tools, and records each call. The comments in the file have the steps.
+[`mcpdef/check.sh`](mcpdef/check.sh) runs the two together and checks what an agent gets:
+`bash ./examples/mcpdef/check.sh <mcpdef> <lakeleto>`.
+
 ## A mart refreshed by dagron
 
 [`dagron/orders_mart.yaml`](dagron/orders_mart.yaml) is a dagron workflow of three `lakeleto`

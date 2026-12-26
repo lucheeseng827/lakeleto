@@ -291,8 +291,10 @@ since the transport answers every request.
   [names it answers](#which-names-a-server-with-no-token-answers).
 
 `examples/mcpdef/lakeleto.toml` puts [MCPdef](https://github.com/lucheeseng827/mcpdef) in front
-of the route. MCPdef holds the server's token, allows only the read tools, and keeps its own audit
-log of each call. It has not yet been run through `mcpdef validate`.
+of the route. MCPdef holds the server's token, takes a key from each agent instead, allows only the
+read tools, and keeps its own audit log of each call, under the agent's name. All the agents share
+one session, so that the ninth call at once waits in MCPdef and is not answered `busy`.
+`examples/mcpdef/check.sh` runs the two together, and CI runs it.
 
 ## Supported inputs
 

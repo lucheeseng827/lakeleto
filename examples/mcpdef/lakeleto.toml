@@ -1,17 +1,47 @@
 # MCPdef in front of `lakeleto serve`'s POST /v1/mcp: the agents talk to MCPdef,
 # and MCPdef to Lakeleto, with the token Lakeleto was started with. The agents
-# never hold it.
+# never hold it. Each has a key of its own instead, which opens MCPdef alone,
+# names it in the audit log, and is revoked by taking its [[key]] out.
 #
 #   export LAKELETO_TOKEN=...      # both read it: serve's --token falls back to it
 #   lakeleto serve --root /data
+#
+#   mcpdef keys create --name alice --role reader   # once an agent: prints its key,
+#                                                   # and the [[key]] to put below
 #   mcpdef run --http --config lakeleto.toml
 #
-# Written against MCPdef's configuration reference (docs/CONFIG.md in MCPdef),
-# but not yet run through `mcpdef validate` or against a live MCPdef: check it
-# with `mcpdef validate --config lakeleto.toml` before relying on it.
+#   claude mcp add --transport http lakeleto http://127.0.0.1:7878/mcp \
+#     --header "Authorization: Bearer mcpdef_key_..."
+#
+# It needs MCPdef 0.7.0 or later, which lists each tool under its server's name:
+# `query` is `lakeleto__query` to an agent. The rules below, and the audit log,
+# say `query`. What the agents asked, and what MCPdef decided:
+#
+#   mcpdef audit tail --path mcpdef-audit/audit.log
+#
+# check.sh, beside this file, runs the two together.
 
 [gateway]
+# This machine alone. A key is as good as a password, so to serve other machines
+# give MCPdef TLS first: [gateway.tls], in its docs/CONFIG.md.
 listen = "127.0.0.1:7878"
+
+# Without this, whatever can reach the port could read what Lakeleto's token
+# guards.
+[gateway.auth]
+enabled = true
+methods = ["key"]
+
+[[role]]
+name   = "reader"
+grants = ["lakeleto:*"]   # of the tools below, not of all Lakeleto has
+
+# A [[key]] for each agent, as `mcpdef keys create` prints it. This one opens
+# nothing: no key has this hash.
+[[key]]
+name   = "alice"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+roles  = ["reader"]
 
 [[server]]
 id        = "lakeleto"
@@ -19,13 +49,12 @@ transport = "streamable-http"
 url       = "http://127.0.0.1:8080/v1/mcp"
 # Lakeleto speaks 2025-03-26 to 2025-11-25 over HTTP.
 spec      = "2025-11-25"
-# Lakeleto's session only scopes a client's calls: a cancellation reaches the
-# calls of its own session, and an `id` still running in a session is refused.
-# It keeps no other state per session, so a session each costs it nothing, and
-# callers that shared one could cancel, or collide with, each other's calls.
-isolation = "per-caller"
-# Lakeleto runs 8 tool calls at once and answers a ninth `busy`. Holding the
-# ninth here makes it wait instead.
+# Lakeleto runs 8 tool calls at once, whoever asks, and answers a ninth `busy`.
+# Holding the ninth here makes it wait instead. That takes one session for all
+# the agents, as here: under `isolation = "per-caller"` each agent would have a
+# limit of its own, and two of them could be 16. They lose nothing by sharing
+# it: Lakeleto keeps no state in a session but which calls are running, and
+# MCPdef gives each call an id of its own in it.
 max_inflight = 8
 # Every Lakeleto tool reads; none writes. `catalog_ls` is left off: a server
 # started with --root offers none, and one started without it browses every

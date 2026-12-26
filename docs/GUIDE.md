@@ -1499,9 +1499,20 @@ or in `.mcp.json`:
 
 A call there has the limits `lakeleto mcp` has with no flags: 1,000 rows, 32 KiB
 and 30 seconds. To keep the token from the agents altogether, put
-[MCPdef](https://github.com/lucheeseng827/mcpdef) in front:
-`examples/mcpdef/lakeleto.toml` gives it the token, allows only the read tools,
-and records each call in MCPdef's audit log.
+[MCPdef](https://github.com/lucheeseng827/mcpdef) (0.7.0 or later) in front:
+[`examples/mcpdef/lakeleto.toml`](../examples/mcpdef/lakeleto.toml) gives it the
+token, allows only the read tools, and records each call in MCPdef's audit log
+under the agent that made it. Each agent has a key of its own:
+
+```bash
+mcpdef keys create --name alice --role reader   # prints alice's key, and the [[key]] for the config
+mcpdef run --http --config lakeleto.toml        # with LAKELETO_TOKEN set, as for `lakeleto serve`
+
+claude mcp add --transport http lakeleto http://127.0.0.1:7878/mcp \
+  --header "Authorization: Bearer mcpdef_key_..."
+```
+
+The tools have their server's name in front there: `query` is `lakeleto__query`.
 
 ---
 

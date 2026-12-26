@@ -7,7 +7,8 @@
 #
 #   rust               fmt; clippy and tests on the default build, on the release feature set (which
 #                      has `flight`), and on the database drivers without `sql`; the Flight SQL
-#                      server under Python's ADBC driver (pinned).
+#                      server under Python's ADBC driver (pinned); the MCP endpoint behind MCPdef
+#                      (examples/mcpdef).
 #   macos              clippy on the default build and the --root confinement's tests on macOS, whose
 #                      own path (src/confine.rs: O_NOFOLLOW_ANY, F_GETPATH) a Linux runner cannot run.
 #   frontend-dist-gate the committed SPA bundle (frontend/dist, embedded by rust-embed) must match
@@ -127,6 +128,16 @@ jobs:
           python -m venv "$RUNNER_TEMP/adbc"
           "$RUNNER_TEMP/adbc/bin/pip" install --quiet -r ops/flight_adbc_requirements.txt
           "$RUNNER_TEMP/adbc/bin/python" ops/flight_adbc_smoke.py target/debug/lakeleto
+
+      # An agent's calls through MCPdef, with the config in examples/mcpdef/: the published MCPdef
+      # it is written for, as its image has it, in front of the binary built above. Seconds.
+      - name: Lakeleto behind MCPdef (examples/mcpdef)
+        run: |
+          set -euo pipefail
+          docker create --name mcpdef mancube/mcpdef:v0.7.0 >/dev/null
+          docker cp mcpdef:/usr/local/bin/mcpdef "$RUNNER_TEMP/mcpdef"
+          docker rm mcpdef >/dev/null
+          bash examples/mcpdef/check.sh "$RUNNER_TEMP/mcpdef" target/debug/lakeleto
 
       # The database engine without `sql`: its own SQL, and MCP's `query` offered on it alone,
       # with no DataFusion in the build. `object-store` is here too, so it is also built and tested

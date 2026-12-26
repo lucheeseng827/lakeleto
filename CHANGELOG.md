@@ -119,6 +119,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once scaled is refused.
 
 ### Fixed
+- **`examples/mcpdef/lakeleto.toml` no longer has MCPdef 0.7.0 refuse every tool call.** It asked for a
+  session for each agent and took nothing that says which agent is calling. Each agent now has a
+  key, which also names it in MCPdef's audit log, and they share one session: with one each, two
+  agents could be answered `busy` where the config said a call waits. `examples/mcpdef/check.sh`
+  runs the two together, in CI.
 - **On macOS, a folder that is written to while it is read under `--root` no longer fails with "Invalid
   argument" now and then.** A link deleted just as it was looked at gave that error; it is passed over,
   as any file deleted meanwhile is.
